@@ -57,8 +57,21 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
 - Seam `MatchSession` (ADR 0002): pemilik tunggal simulasi + rules
   dengan `submit_shot`, dengan suite
   `tests/core/run_match_session_tests.gd` yang ditambahkan sprint
-  ini. Seam ini **belum terintegrasi ke playable** dan bukan server
-  Phase 5.
+  ini. Setelah migrasi sprint ini seam tersebut dipakai playable
+  sebagai pemilik tunggal simulasi + rules lokal, dan tetap bukan
+  server Phase 5.
+- Migrasi playable ke `MatchSession`: playable kini memakai
+  `MatchSession` sebagai pemilik tunggal simulasi + rules lokal
+  dengan satu jalur tembak. Jalur animasi lokal `step_frame` hanya
+  untuk tampilan lokal dan tidak kompetitif; `submit_shot` adalah
+  jalur kanonik untuk replay/server. Multiplayer online dan
+  dedicated server Phase 5 **belum diimplementasikan**.
+- `config_version` pada `MatchSession`: konfigurasi pertandingan
+  ditandai versinya agar replay lama dapat terdeteksi tidak
+  kompatibel. Kuantisasi parameter tembakan ke grid tetap
+  **belum** dikerjakan.
+- Cache pocket untuk rollout AI: `ShotPlanner` memakai cache pocket
+  pada evaluasi rollout kandidat tembakan.
 - Mode **Lawan AI** (prototype): tombol di menu utama beserta
   pilihan kesulitan Pemula/Mudah/Normal/Sulit/Pakar/Master, memakai
   `ShotPlanner` pada giliran AI (lihat `docs/PLAYTEST.md`).
@@ -66,6 +79,7 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
 Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
 lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
 terverifikasi headless); AI kini ada sebagai **prototype Phase 4
-sprint ini, belum produksi**, `MatchSession` masih seam yang belum
-terintegrasi ke playable, dan multiplayer serta domain backend
+sprint ini, belum produksi**, `MatchSession` kini dipakai playable
+sebagai pemilik tunggal simulasi + rules lokal (bukan server
+Phase 5), dan multiplayer serta domain backend
 **belum diimplementasikan**.

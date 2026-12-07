@@ -75,6 +75,12 @@ jobs:
         run: |
           chmod +x tools/run-core-tests.sh
           ./tools/run-core-tests.sh
+      - name: Jalankan suite integrasi sesi
+        env:
+          GODOT_BIN: /tmp/godot/Godot_v4.7.2-stable_linux.x86_64
+        run: |
+          chmod +x tools/run-session-integration-tests.sh
+          ./tools/run-session-integration-tests.sh
 
   validasi-backend:
     name: validasi-backend
