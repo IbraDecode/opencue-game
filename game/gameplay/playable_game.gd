@@ -19,7 +19,11 @@ extends Node3D
 ## rules: gameplay hanya mengirim parameter tembakan lewat
 ## begin_shot(), memajukan langkah lewat step_frame(), menyelesaikan
 ## tembakan lewat complete_shot(), dan membaca snapshot sesi untuk
-## visual/HUD. Bukan multiplayer jaringan (Phase 5 menyusul).
+## visual/HUD. Mode "Multiplayer (Loopback)" memakai
+## MultiplayerClient (game/server/multiplayer_client.gd): proses
+## server otoritatif yang mensimulasikan dan memutuskan rules;
+## sesi lokal di mode itu hanya mirror presentasi dari snapshot
+## server (load_snapshot_data), tanpa complete_shot lokal.
 
 enum Phase { AIMING, ROLLING, BALL_IN_HAND, GAME_OVER, AI_THINKING }
 
@@ -27,7 +31,11 @@ var _config: PhysicsConfig
 ## Satu-satunya pemilik state pertandingan (simulasi + rules).
 ## Gameplay tidak pernah menulis langsung ke BallState milik sesi;
 ## semua mutasi lewat begin_shot/step_frame/complete_shot/
-## place_cue_ball/reset_match pada objek ini.
+## place_cue_ball/reset_match pada objek ini. Pengecualian mode
+## Multiplayer (Loopback): sesi lokal hanya mirror presentasi dari
+## snapshot server (load_snapshot_data), bukan pemilik hasil;
+## tembakan/penempatan dikirim lewat MultiplayerClient ke server
+## otoritatif dan fase hanya berubah dari hasil server.
 var _session: MatchSession
 ## Referensi BACA ke simulasi milik _session (dipasang ulang di
 ## _setup_rack setelah reset_match). Dipakai hanya untuk membaca
@@ -78,6 +86,29 @@ var _ai_shot_count: int = 0
 var _ai_think_timer: float = 0.0
 var _ai_level_option: OptionButton
 var _shot_planner: RefCounted
+## Mode multiplayer loopback (server otoritatif di proses server):
+## _mp_client adalah lapisan jaringan klien; _session lokal hanya
+## mirror presentasi yang dimuat dari snapshot server lewat
+## load_snapshot_data(). _mp_my_player adalah slot dari server
+## (1/2); _mp_my_turn dan _mp_waiting dikelola HANYA dari event
+## server (match_started berarti Pemain 1 mulai; shot_resolved
+## membawa next_player rules di dalam amplop result server), bukan
+## dari rules sesi lokal yang
+## selalu mulai di Pemain 1. _mp_pending_action menandai aksi yang
+## sedang menunggu jawaban server ("shot"/"place") agar error
+## server bisa memulihkan keadaan tunggu yang benar.
+var _mode_mp: bool = false
+var _mp_client: MultiplayerClient = null
+var _mp_my_player: int = 0
+var _mp_my_turn: bool = false
+var _mp_waiting: bool = false
+var _mp_animating: bool = false
+var _mp_anim_t: float = 0.0
+var _mp_anim_from: Dictionary = {}
+var _mp_anim_to: Dictionary = {}
+var _mp_pending_result: Dictionary = {}
+var _mp_pending_action: String = ""
+var _mp_server_error_seen: bool = false
 
 const PLAYER1_COLOR := Color(0.13, 0.48, 0.95)
 const PLAYER2_COLOR := Color(0.95, 0.52, 0.13)
@@ -87,6 +118,9 @@ const AI_LEVEL_NAMES: Array[String] = [
 	"Pemula", "Mudah", "Normal", "Sulit", "Pakar", "Master",
 ]
 const AI_THINK_DELAY := 0.7
+## Durasi animasi node bola multiplayer menuju posisi snapshot
+## hasil tembakan server (detik).
+const MP_ANIM_DURATION := 0.45
 
 const SOLID_COLORS: Array[Color] = [
 	Color(0.95, 0.80, 0.15), Color(0.15, 0.30, 0.85), Color(0.85, 0.15, 0.15),
@@ -107,9 +141,14 @@ func _ready() -> void:
 
 
 func _physics_process(delta: float) -> void:
+	# Animasi hasil tembakan multiplayer: node digerakkan menuju
+	# posisi snapshot server (posisi sim mirror sudah final sejak
+	# snapshot dimuat). Sesi lokal TIDAK disimulasikan di mode MP.
+	if _mode_mp and _mp_animating:
+		_step_mp_shot_anim(delta)
 	# Simulasi tetap berjalan/digambar walau menu terbuka; menu hanya
 	# memblokir bidikan, charge, dan tembakan dari input pemain.
-	if _phase == Phase.ROLLING and _session != null:
+	if _phase == Phase.ROLLING and _session != null and not _mode_mp:
 		var settled := bool(_session.step_frame(minf(delta, 0.05)))
 		_sync_nodes()
 		_rotate_balls_visual(delta)
@@ -149,13 +188,16 @@ func _unhandled_input(event: InputEvent) -> void:
 		var mp := _mouse_table_pos(event.position)
 		if not mp.is_finite():
 			return
-		if _phase == Phase.BALL_IN_HAND:
+		if _phase == Phase.BALL_IN_HAND and not (_mode_mp and _mp_waiting):
 			# Hanya node pratinjau yang bergerak; posisi sim tidak
-			# ditulis. Penempatan resmi terjadi saat klik lewat
-			# _session.place_cue_ball().
+			# ditulis. Penempatan resmi terjadi saat klik: lokal
+			# lewat _session.place_cue_ball(), multiplayer lewat
+			# _mp_send_place() ke server. Saat penempatan MP sedang
+			# menunggu jawaban server, pratinjau dibekukan.
 			_cue_preview_pos = _clamp_free_pos(mp, 0)
 			_show_cue_preview()
-		elif _phase == Phase.AIMING and not _charging:
+		elif _phase == Phase.AIMING and not _charging \
+				and not _mp_input_blocked():
 			var cue2 := _sim.get_ball(0)
 			if cue2 != null:
 				var d: Vector2 = mp - cue2.position
@@ -172,6 +214,11 @@ func _unhandled_input(event: InputEvent) -> void:
 				var target_pos := _clamp_free_pos(mp_click, 0)
 				_cue_preview_pos = target_pos
 				_show_cue_preview()
+				if _mode_mp:
+					# Penempatan resmi adalah keputusan server;
+					# klik hanya mengirim posisi ke server.
+					_mp_send_place(target_pos)
+					return
 				if _session == null:
 					_message = "Penempatan bola putih ditolak: sesi pertandingan belum tersedia."
 					return
@@ -206,13 +253,26 @@ func _unhandled_input(event: InputEvent) -> void:
 				_cam_mode = 1 - _cam_mode
 			KEY_ENTER, KEY_KP_ENTER:
 				if _phase == Phase.GAME_OVER:
-					_setup_rack()
+					if _mode_mp:
+						_message = "Multiplayer: pertandingan selesai di server. Kembali ke menu (Esc)."
+					else:
+						_setup_rack()
 
 
 # Jalur charge/tembak bersama: dipakai klik mouse maupun tombol
 # sentuh TEMBAK (button_down/button_up) agar perilakunya identik.
 func _begin_charge() -> void:
 	if _menu_open or _phase != Phase.AIMING:
+		return
+	if _mp_input_blocked():
+		# Mode MP saat menunggu server/lawan: charge mati total,
+		# sama seperti bidik keyboard/mouse yang diblokir guard fase.
+		if _mp_animating:
+			_message = "Menunggu animasi tembakan server selesai."
+		elif not _mp_my_turn:
+			_message = "Bukan giliranmu; menunggu lawan."
+		else:
+			_message = "Menunggu hasil dari server."
 		return
 	_charging = true
 	_charge = 0.0
@@ -229,7 +289,7 @@ func _release_charge() -> void:
 
 
 func _adjust_strike_offset(delta_offset: Vector2) -> void:
-	if _menu_open or _phase != Phase.AIMING:
+	if _menu_open or _phase != Phase.AIMING or _mp_input_blocked():
 		return
 	_strike_offset.x = clampf(_strike_offset.x + delta_offset.x, -0.75, 0.75)
 	_strike_offset.y = clampf(_strike_offset.y + delta_offset.y, -0.75, 0.75)
@@ -248,6 +308,10 @@ func _shoot() -> void:
 ## step_frame() sampai settled lalu complete_shot().
 func _shoot_with(direction: Vector2, speed: float, offset: Vector2) -> bool:
 	_charge = 0.0
+	if _mode_mp:
+		# Jalur MP terpisah total: TANPA begin_shot lokal (server
+		# otoritatif yang memvalidasi dan mensimulasikan).
+		return _mp_send_shot(direction, speed, offset)
 	if _session == null:
 		_message = "Tembakan ditolak: sesi pertandingan belum tersedia."
 		return false
@@ -268,7 +332,8 @@ func _shoot_with(direction: Vector2, speed: float, offset: Vector2) -> bool:
 ## True bila giliran saat ini milik AI: mode AI aktif, Pemain 2 yang
 ## bermain menurut rules, dan pertandingan belum selesai.
 func _is_ai_turn() -> bool:
-	return _mode_ai and _session != null and _session.current_player_id() == 2 \
+	return _mode_ai and not _mode_mp and _session != null \
+		and _session.current_player_id() == 2 \
 		and not _session.is_game_over()
 
 
@@ -485,6 +550,10 @@ func _place_cue_for_ai() -> bool:
 func _finish_shot() -> void:
 	if _session == null:
 		return
+	if _mode_mp:
+		# Mode MP tidak pernah memakai complete_shot/evaluate lokal:
+		# rules dan hasil akhir adalah milik server.
+		return
 	var done: Dictionary = _session.complete_shot()
 	if not bool(done.get("ok", false)):
 		# Belum settled (atau sesi menolak penyelesaian): abaikan
@@ -603,6 +672,9 @@ func _setup_rack() -> void:
 	_ai_shot_count = 0
 	_ai_think_timer = 0.0
 	_ai_blocked = false
+	_mp_animating = false
+	_mp_pending_action = ""
+	_mp_pending_result = {}
 	_strike_offset = Vector2.ZERO
 	_aim_dir = Vector2.RIGHT
 	_cue_preview_pos = Vector2.ZERO
@@ -731,7 +803,8 @@ func _update_camera(delta: float) -> void:
 
 
 func _update_aim_visuals() -> void:
-	var show := _phase == Phase.AIMING and _sim != null and not _menu_open
+	var show := _phase == Phase.AIMING and _sim != null and not _menu_open \
+		and not _mp_input_blocked()
 	_aim_beam.visible = show
 	_obj_beam.visible = false
 	_ghost.visible = false
@@ -822,22 +895,56 @@ func _refresh_hud() -> void:
 		_power_fill.color = Color(0.25, 0.85, 0.30).lerp(Color(0.95, 0.25, 0.18), _charge)
 	if _turn_chip != null and _turn_label != null and _session != null:
 		var p := _session.current_player_id()
-		_turn_chip.color = PLAYER1_COLOR if p == 1 else PLAYER2_COLOR
+		# Di mode MP rules sesi lokal hanya mirror (selalu mulai
+		# Pemain 1), jadi warna/label giliran diambil dari keadaan
+		# MP yang dikelola dari event server.
+		var chip_pid := p
+		if _mode_mp and _mp_my_player in [1, 2]:
+			chip_pid = _mp_my_player if _mp_my_turn else 3 - _mp_my_player
+		_turn_chip.color = PLAYER1_COLOR if chip_pid == 1 else PLAYER2_COLOR
 		if _phase == Phase.GAME_OVER:
 			_turn_label.text = "Permainan Selesai"
+		elif _mode_mp:
+			if _mp_my_player == 0:
+				_turn_label.text = "Menunggu slot..."
+			elif _mp_animating or _mp_pending_action == "shot":
+				_turn_label.text = "Menunggu server..."
+			elif _phase == Phase.BALL_IN_HAND and _mp_my_turn:
+				_turn_label.text = "Bola di tangan · Pemain %d" % _mp_my_player
+			elif _mp_pending_action == "place":
+				_turn_label.text = "Menunggu server..."
+			elif _mp_my_turn and not _mp_waiting:
+				_turn_label.text = "Giliranmu · Pemain %d" % _mp_my_player
+			else:
+				_turn_label.text = "Lawan · Pemain %d" % (3 - _mp_my_player)
 		elif _mode_ai and p == 2:
 			_turn_label.text = "AI · %s" % _ai_level_name()
 		else:
 			_turn_label.text = "Pemain %d" % p
 	var lines: Array[String] = []
-	if _mode_ai:
+	if _mode_mp:
+		if _mp_my_player != 0:
+			lines.append("OpenCue - Multiplayer loopback | Kamu: Pemain %d"
+				% _mp_my_player)
+		else:
+			lines.append("OpenCue - Multiplayer loopback | Menunggu slot...")
+	elif _mode_ai:
 		lines.append("OpenCue - Lawan AI level %s" % _ai_level_name())
 	else:
 		lines.append("OpenCue - Phase 3 (lokal 2 pemain)")
 	var g1 := _session.group_of_player_id(1) if _session != null else ""
 	var g2 := _session.group_of_player_id(2) if _session != null else ""
 	var current_pid := _session.current_player_id() if _session != null else 1
-	if _session != null and _session.groups_are_assigned():
+	if _mode_mp:
+		# Grup/giliran rules lokal tidak dipakai di MP (mirror tidak
+		# pernah mengevaluasi rules); status diambil dari keadaan MP.
+		var mp_status := "menunggu server/lawan"
+		if _mp_my_turn and not _mp_waiting and not _mp_animating:
+			mp_status = "giliranmu"
+		elif _phase == Phase.BALL_IN_HAND:
+			mp_status = "bola di tangan (giliranmu)"
+		lines.append("Multiplayer server-authoritative | %s" % mp_status)
+	elif _session != null and _session.groups_are_assigned():
 		lines.append("Pemain 1: %s | Pemain 2: %s | Giliran: Pemain %d"
 			% [g1, g2, current_pid])
 	else:
@@ -848,7 +955,10 @@ func _refresh_hud() -> void:
 		Phase.AIMING:
 			lines.append("Power: %d%% | Spin samping=%+.1f atas/bawah=%+.1f"
 				% [int(round(_charge * 100.0)), _strike_offset.x, _strike_offset.y])
-			lines.append("Mouse: bidik | Tahan LMB/TEMBAK: power, lepas: tembak | Q/E/R/F spin | C kamera | Esc menu")
+			if _mode_mp and _mp_input_blocked():
+				lines.append("Menunggu server/lawan... (bidik & tembak terkunci) | Esc menu")
+			else:
+				lines.append("Mouse: bidik | Tahan LMB/TEMBAK: power, lepas: tembak | Q/E/R/F spin | C kamera | Esc menu")
 		Phase.ROLLING:
 			lines.append("Bola bergulir...")
 		Phase.BALL_IN_HAND:
@@ -856,7 +966,10 @@ func _refresh_hud() -> void:
 		Phase.AI_THINKING:
 			lines.append("AI berpikir... (level %s)" % _ai_level_name())
 		Phase.GAME_OVER:
-			lines.append("Tekan Enter untuk tanding ulang.")
+			if _mode_mp:
+				lines.append("Tekan Esc untuk kembali ke menu.")
+			else:
+				lines.append("Tekan Enter untuk tanding ulang.")
 	_hud.text = "\n".join(lines)
 
 
@@ -1055,6 +1168,14 @@ func _build_menu() -> void:
 	ai_btn.pressed.connect(_on_ai_pressed)
 	vbox.add_child(ai_btn)
 
+	# Mode multiplayer loopback: butuh proses server terpisah
+	# (godot --headless --path game res://server/server_main.tscn).
+	var mp_btn := _make_button("Multiplayer (Loopback)", 22)
+	mp_btn.custom_minimum_size = Vector2(320.0, 52.0)
+	mp_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	mp_btn.pressed.connect(_on_mp_pressed)
+	vbox.add_child(mp_btn)
+
 	var lab_btn := _make_button("Physics Laboratory", 22)
 	lab_btn.custom_minimum_size = Vector2(320.0, 52.0)
 	lab_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
@@ -1091,6 +1212,11 @@ func _build_menu() -> void:
 
 
 func _open_menu() -> void:
+	if _mode_mp:
+		# Esc dari permainan MP: putuskan klien dan matikan mode MP
+		# sebelum menu lama tampil (jalur hotseat/AI tetap seperti
+		# semula sesudahnya).
+		_teardown_mp()
 	_menu_open = true
 	_charging = false
 	_charge = 0.0
@@ -1173,6 +1299,371 @@ func _on_lab_pressed() -> void:
 func _on_about_pressed() -> void:
 	if _about_label != null:
 		_about_label.visible = not _about_label.visible
+
+
+## --- Mode multiplayer loopback (server otoritatif) ---
+##
+## Alur: tombol menu membuat MultiplayerClient sebagai anak,
+## menghubungkan sinyalnya, lalu connect_to_server("127.0.0.1",
+## 7000). Server menentukan slot, memulai pertandingan dengan
+## snapshot, dan menjadi satu-satunya penentu hasil tembakan/
+## penempatan. Di sini sesi lokal hanya dimuat ulang dari snapshot
+## server (load_snapshot_data) untuk presentasi node/bidikan/HUD;
+## complete_shot/evaluate TIDAK pernah dipanggil untuk MP.
+## Giliran TIDAK dibaca dari rules sesi lokal (mirror selalu mulai
+## Pemain 1): _mp_my_turn dikelola dari event match_started
+## (Pemain 1/host mulai) dan result.next_player pada shot_resolved.
+
+## True bila input bidik/charge/spin/tembak harus mati di mode MP:
+## sedang animasi hasil server, menunggu jawaban server, atau
+## memang bukan giliran saya. Selalu false di luar mode MP sehingga
+## jalur tunggal/AI tidak berubah sama sekali.
+func _mp_input_blocked() -> bool:
+	if not _mode_mp:
+		return false
+	if _mp_animating or _mp_waiting:
+		return true
+	if _phase == Phase.AIMING and not _mp_my_turn:
+		return true
+	return false
+
+
+## Matikan mode MP: putuskan klien, bebaskan node klien, dan
+## nolkan seluruh keadaan MP. Dipakai _open_menu (Esc) dan awal
+## _on_mp_pressed (pembersihan sesi MP sebelumnya bila ada).
+func _teardown_mp() -> void:
+	_mode_mp = false
+	_mp_my_player = 0
+	_mp_my_turn = false
+	_mp_waiting = false
+	_mp_animating = false
+	_mp_anim_t = 0.0
+	_mp_anim_from.clear()
+	_mp_anim_to.clear()
+	_mp_pending_result = {}
+	_mp_pending_action = ""
+	_mp_server_error_seen = false
+	if _mp_client != null:
+		_mp_client.disconnect_client()
+		_mp_client.queue_free()
+		_mp_client = null
+
+
+## Tombol "Multiplayer (Loopback)" di menu utama.
+func _on_mp_pressed() -> void:
+	_teardown_mp()
+	_mode_ai = false
+	_mode_mp = true
+	_mp_my_player = 0
+	_mp_my_turn = false
+	_mp_waiting = true
+	_phase = Phase.AIMING
+	_charging = false
+	_charge = 0.0
+	_mp_client = MultiplayerClient.new()
+	add_child(_mp_client)
+	_mp_client.connected_to_server.connect(_on_mp_connected)
+	_mp_client.disconnected_from_server.connect(_on_mp_disconnected)
+	# slot_assigned dan match_started adalah user signal di
+	# MultiplayerClient (namanya sama dengan fungsi penerima RPC,
+	# lihat header multiplayer_client.gd), jadi dihubungkan dengan
+	# bentuk string, bukan properti .connect().
+	_mp_client.connect("slot_assigned", _on_mp_slot_assigned)
+	_mp_client.connect("match_started", _on_mp_match_started)
+	_mp_client.shot_resolved.connect(_on_mp_shot_resolved)
+	_mp_client.place_resolved.connect(_on_mp_place_resolved)
+	_mp_client.opponent_gone.connect(_on_mp_opponent_gone)
+	_mp_client.server_error.connect(_on_mp_server_error)
+	_menu_open = false
+	if _menu_layer != null:
+		_menu_layer.visible = false
+	if _hud_layer != null:
+		_hud_layer.visible = true
+	_message = "Menghubungkan ke server loopback... jalankan server: godot --headless --path game res://server/server_main.tscn"
+	var err := _mp_client.connect_to_server("127.0.0.1", 7000)
+	if err != OK:
+		_message = "Gagal menghubungkan ke server loopback (error %d). Jalankan server: godot --headless --path game res://server/server_main.tscn" % err
+	if get_viewport() != null:
+		get_viewport().gui_release_focus()
+
+
+func _on_mp_connected() -> void:
+	if not _mode_mp:
+		return
+	_mp_server_error_seen = false
+	_message = "Terhubung ke server loopback. Menunggu slot & lawan..."
+
+
+func _on_mp_disconnected() -> void:
+	if not _mode_mp:
+		return
+	_mp_animating = false
+	_mp_pending_action = ""
+	_mp_pending_result = {}
+	_mp_my_turn = false
+	_mp_waiting = true
+	_sync_nodes()
+	if not _mp_server_error_seen:
+		_message = "Terputus dari server. Kembali ke menu (Esc)."
+	_mp_server_error_seen = false
+
+
+func _on_mp_slot_assigned(player: int) -> void:
+	_mp_my_player = player
+	if _mode_mp:
+		_message = "Slot Pemain %d diterima. Menunggu pertandingan dimulai..." % player
+
+
+func _on_mp_match_started(snapshot: Array) -> void:
+	if not _mode_mp:
+		return
+	if _session == null:
+		_message = "Snapshot awal MP ditolak: sesi lokal belum tersedia."
+		return
+	# Mirror lokal hanya untuk presentasi: reset lalu muat snapshot
+	# server. Rules sesi lokal sengaja tidak disentuh; giliran
+	# diturunkan dari event ini (Pemain 1/host yang mulai), karena
+	# current_player_id() sesi lokal sesudah reset selalu 1.
+	_session.reset_match()
+	_sim = _session.sim
+	if not _session.load_snapshot_data(snapshot):
+		_message = "Snapshot awal dari server tidak sah."
+		_mp_waiting = true
+		return
+	_mp_server_error_seen = false
+	_mp_my_turn = _mp_my_player == 1
+	_mp_waiting = not _mp_my_turn
+	_mp_animating = false
+	_mp_pending_action = ""
+	_mp_pending_result = {}
+	_charging = false
+	_charge = 0.0
+	_strike_offset = Vector2.ZERO
+	_aim_dir = Vector2.RIGHT
+	_phase = Phase.AIMING
+	_sync_nodes()
+	if _mp_my_turn:
+		_message = "Pertandingan dimulai. Break adalah giliranmu."
+	else:
+		_message = "Pertandingan dimulai. Lawan (Pemain 1) break; kamu menunggu."
+
+
+## Kirim tembakan MP ke server. Mengembalikan true bila tembakan
+## terkirim dan sedang menunggu shot_result; false bila ditolak
+## lokal (bukan giliran / masih menunggu / animasi) atau pengiriman
+## gagal (pesan server_error dari klien memulihkan keadaan tunggu
+## lewat _on_mp_server_error).
+func _mp_send_shot(direction: Vector2, speed: float,
+		offset: Vector2) -> bool:
+	if _mp_animating:
+		_message = "Menunggu animasi tembakan server selesai."
+		return false
+	if not _mp_my_turn or _mp_waiting:
+		_message = "Tembakan ditolak: bukan giliranmu atau masih menunggu server."
+		return false
+	if _mp_client == null:
+		_message = "Tembakan ditolak: klien multiplayer belum tersedia."
+		return false
+	_mp_pending_action = "shot"
+	_mp_waiting = true
+	_mp_client.send_shot(direction, speed, offset)
+	if _mp_pending_action == "shot":
+		_message = "Tembakan dikirim ke server; menunggu hasil..."
+		return true
+	return false
+
+
+## Kirim penempatan bola cue ball-in-hand MP ke server. Posisi
+## sudah di-clamp bebas secara lokal sebagai pratinjau, tetapi
+## keputusan resmi tetap milik server (place_result).
+func _mp_send_place(pos: Vector2) -> void:
+	if _mp_client == null:
+		_message = "Penempatan tidak dikirim: klien multiplayer belum tersedia."
+		return
+	if _mp_pending_action == "place":
+		_message = "Menunggu penempatan bola putih dari server..."
+		return
+	_mp_pending_action = "place"
+	_mp_waiting = true
+	_mp_client.send_place(pos)
+	if _mp_pending_action == "place":
+		_message = "Mengirim penempatan bola putih ke server..."
+
+
+## Ambil dictionary rules dari result server. Server mengirim
+## JSON.stringify(hasil submit_shot()), yaitu amplop
+## {"ok", "result": {rules...}, "shot_events", ...}, jadi kunci
+## rules ada di result["result"] (kunci "rules" juga ditoleransi).
+## Bila server suatu saat mengirim rules polos top-level, fallback
+## adalah dictionary itu sendiri.
+func _mp_rules_result(result: Dictionary) -> Dictionary:
+	var inner: Variant = result.get("result", null)
+	if inner is Dictionary:
+		var inner_dict: Dictionary = inner
+		return inner_dict
+	var rules_inner: Variant = result.get("rules", null)
+	if rules_inner is Dictionary:
+		var rules_dict: Dictionary = rules_inner
+		return rules_dict
+	return result
+
+
+func _on_mp_shot_resolved(snapshot: Array, result: Dictionary,
+		shooter: int) -> void:
+	if not _mode_mp or _session == null:
+		return
+	_mp_server_error_seen = false
+	_mp_pending_action = ""
+	# Titik awal animasi adalah posisi node SAAT INI, ditangkap
+	# sebelum snapshot dimuat ke mirror (snapshot = posisi final).
+	_mp_anim_from.clear()
+	_mp_anim_to.clear()
+	for ball_id in range(0, 16):
+		var node: MeshInstance3D = _nodes.get(ball_id, null)
+		if node != null:
+			_mp_anim_from[ball_id] = node.position
+	if not _session.load_snapshot_data(snapshot):
+		_message = "Snapshot hasil tembakan dari server tidak sah; posisi tidak diubah."
+		_mp_waiting = true
+		return
+	for entry_value in snapshot:
+		if not (entry_value is Dictionary):
+			continue
+		var entry: Dictionary = entry_value
+		var bid := int(entry.get("id", -1))
+		var p_raw: Variant = entry.get("p", null)
+		if bid < 0 or bid > 15 or not (p_raw is Array):
+			continue
+		var p_arr: Array = p_raw
+		if p_arr.size() != 2:
+			continue
+		_mp_anim_to[bid] = _to_world(
+			Vector2(float(p_arr[0]), float(p_arr[1])))
+	_mp_anim_t = 0.0
+	_mp_animating = true
+	_mp_pending_result = result.duplicate()
+	_mp_waiting = true
+	_charging = false
+	_charge = 0.0
+	var rules_res := _mp_rules_result(result)
+	var msg := str(rules_res.get("message", ""))
+	_message = msg if msg != "" \
+		else "Hasil tembakan dari server diterima (oleh Pemain %d)." % shooter
+
+
+## Satu langkah animasi menuju snapshot server, dipanggil dari
+## _physics_process selama _mp_animating. Pada t selesai, node
+## disinkronkan penuh dari mirror lalu fase/giliran diterapkan
+## dari result server yang tertunda.
+func _step_mp_shot_anim(delta: float) -> void:
+	_mp_anim_t += delta
+	var t := clampf(_mp_anim_t / MP_ANIM_DURATION, 0.0, 1.0)
+	for ball_id in _mp_anim_from.keys():
+		var node: MeshInstance3D = _nodes.get(ball_id, null)
+		if node == null or not _mp_anim_to.has(ball_id):
+			continue
+		var from_pos: Vector3 = _mp_anim_from[ball_id]
+		var to_pos: Vector3 = _mp_anim_to[ball_id]
+		node.position = from_pos.lerp(to_pos, t)
+	if t >= 1.0:
+		_mp_animating = false
+		_sync_nodes()
+		_mp_apply_shot_result(_mp_pending_result)
+		_mp_pending_result = {}
+
+
+## Terapkan fase/giliran dari result server sesudah animasi.
+## TIDAK memanggil complete_shot/evaluate lokal: result ini sudah
+## keputusan rules server yang otoritatif.
+func _mp_apply_shot_result(result: Dictionary) -> void:
+	# result adalah amplop submit_shot() server; kunci yang dibaca
+	# di bawah (next_player/game_over/ball_in_hand/message) adalah
+	# kunci rules di dalamnya.
+	result = _mp_rules_result(result)
+	_strike_offset = Vector2.ZERO
+	if not result.is_empty():
+		var msg := str(result.get("message", ""))
+		if msg != "":
+			_message = msg
+	var next_player := int(result.get("next_player", 0))
+	_mp_my_turn = _mp_my_player != 0 and next_player == _mp_my_player
+	if bool(result.get("game_over", false)):
+		_phase = Phase.GAME_OVER
+		_mp_waiting = false
+		_mp_my_turn = false
+		_sync_nodes()
+	elif bool(result.get("ball_in_hand", false)) and _mp_my_turn:
+		_phase = Phase.BALL_IN_HAND
+		_mp_waiting = false
+		_sync_nodes()
+		_begin_cue_preview()
+	else:
+		_phase = Phase.AIMING
+		_mp_waiting = not _mp_my_turn
+		_sync_nodes()
+
+
+func _on_mp_place_resolved(ok: bool, error: String,
+		snapshot: Array) -> void:
+	if not _mode_mp:
+		return
+	# place_result di-broadcast server ke KEDUA klien, dan protokol
+	# tidak membawa nomor pemain. Hanya klien yang sedang mengirim
+	# penempatan (_mp_pending_action == "place") yang berubah fase;
+	# klien lawan hanya memuat snapshot mirror diam-diam.
+	var was_my_place := _mp_pending_action == "place"
+	if was_my_place:
+		_mp_pending_action = ""
+		_mp_waiting = false
+	if not ok:
+		if was_my_place:
+			_message = "Penempatan bola putih ditolak server: %s" % error
+		return
+	var loaded := _session != null and not snapshot.is_empty() \
+		and _session.load_snapshot_data(snapshot)
+	if was_my_place and not loaded:
+		_message = "Snapshot penempatan dari server tidak sah; tetap bola di tangan."
+		return
+	if loaded and not _mp_animating:
+		_sync_nodes()
+	if was_my_place:
+		_phase = Phase.AIMING
+		_mp_my_turn = true
+		_message = "Bola di tangan ditempatkan server. Bidik lalu tembak."
+		_sync_nodes()
+
+
+func _on_mp_opponent_gone() -> void:
+	if not _mode_mp:
+		return
+	_mp_animating = false
+	_mp_pending_action = ""
+	_mp_pending_result = {}
+	_mp_my_turn = false
+	_mp_waiting = true
+	_phase = Phase.AIMING
+	_sync_nodes()
+	_message = "Lawan terputus. Kembali ke menu (Esc)."
+
+
+## Error dari server (error_notice, parse JSON gagal, belum
+## terhubung, lobby penuh, dst). Bila ada aksi yang sedang menunggu
+## jawaban server, keadaan tunggu dipulihkan agar pemain bisa
+## mencoba lagi; pesan error selalu tampil di HUD.
+func _on_mp_server_error(message: String) -> void:
+	if not _mode_mp:
+		return
+	_message = message
+	_mp_server_error_seen = true
+	if _mp_pending_action == "shot":
+		_mp_pending_action = ""
+		_mp_waiting = false
+		_mp_my_turn = _mp_my_player != 0
+		_phase = Phase.AIMING
+	elif _mp_pending_action == "place":
+		_mp_pending_action = ""
+		_mp_waiting = false
+		# Fase tetap BALL_IN_HAND: pemain mencoba klik lain.
 
 
 func _build_environment() -> void:

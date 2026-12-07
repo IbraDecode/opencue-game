@@ -1,12 +1,16 @@
 # 06 — Multiplayer
 
-**Status: RANCANGAN (Phase 5). Multiplayer online BELUM berfungsi
-dan dedicated server beserta lapisan RPC Phase 5 BELUM dibangun.**
-Seam `MatchSession` sudah ada dan, setelah migrasi sprint ini,
-dipakai playable sebagai pemilik tunggal simulasi + rules lokal.
-Itu adalah fondasi sesi lokal/replay, bukan multiplayer yang sudah
-berjalan. Fitur berikut dirancang sejak awal agar arsitektur client
-tidak mengasumsikan permainan lokal abadi.
+**Status: Phase 5 BERLANGSUNG — prototype dedicated server loopback
+SUDAH dibangun sprint ini. Dokumen ini tidak menyatakan hasil uji
+lulus; verifikasi dinyatakan oleh pemimpin tim. Multiplayer internet
+tetap BELUM berfungsi.** Seam `MatchSession` sudah ada dan, setelah
+migrasi sprint ini, dipakai playable sebagai pemilik tunggal simulasi
++ rules lokal. Di atas seam itulah prototype server-authoritative
+loopback sprint ini dibangun: server headless di
+`game/server/server_main.tscn`, lobby 2 pemain, tembakan divalidasi
+sesi server, dan snapshot otoritatif disiarkan ke klien. Fitur berikut
+dirancang sejak awal agar arsitektur client tidak mengasumsikan
+permainan lokal abadi.
 
 ## Status implementasi (jujur)
 
@@ -14,9 +18,20 @@ tidak mengasumsikan permainan lokal abadi.
   simulasi dan satu rules untuk satu pertandingan. Setelah migrasi
   sprint ini, playable memakainya untuk permainan lokal, sehingga
   jalur tembak lokal tidak lagi tersebar di luar sesi.
-- **Belum dibangun:** dedicated server headless, lobby, dan lapisan
-  RPC Phase 5. Karena itu pertandingan online **belum** dapat
-  dimainkan dan tidak ada klaim multiplayer yang sudah berfungsi.
+- **Sudah dibangun sprint ini (prototype loopback):** dedicated server
+  Godot headless di `game/server/server_main.tscn` dengan port dari
+  env `OPENCUE_PORT` (default 7000), lobby 2 pemain, dan jalur
+  tembakan server-authoritative: klien mengirim parameter tembakan,
+  sesi server memvalidasi dan mensimulasikannya, lalu snapshot
+  otoritatif (JSON dari sesi server) disiarkan ke klien. Klien tidak
+  mensimulasikan hasil pertandingan. Dokumen ini **tidak** mengklaim
+  hasil uji lulus — pemimpin tim yang menyatakan verifikasinya.
+  Cakupannya loopback/LAN saja, bukan multiplayer internet.
+- **Belum ada:** lobby publik, matchmaking, dan ranking backend,
+  reconnect, spectator, multiplayer internet-ready (prototype ini
+  loopback/LAN saja), serta enkripsi dan autentikasi. Dengan kata
+  lain, prototype loopback ini bukan berarti Phase 5 selesai dan
+  bukan berarti pertandingan online publik sudah dapat dimainkan.
 - **Parsial:** `config_version` sudah ada untuk menandai konfigurasi
   pertandingan/replay, tetapi kuantisasi parameter tembakan ke grid
   tetap **belum** dikerjakan (lihat ADR 0002). Penolakan parameter
@@ -29,7 +44,10 @@ tidak mengasumsikan permainan lokal abadi.
 - **Jalur kanonik (`submit_shot`):** tembakan dijalankan sampai
   selesai lewat langkah substep bilangan bulat (`advance_steps`)
   di dalam `MatchSession`. Jalur inilah yang dirancang sebagai
-  jalur replay/server menurut ADR 0002.
+  jalur replay/server menurut ADR 0002, dan prototype dedicated
+  server loopback sprint ini memakainya di sisi server: hasil akhir
+  datang dari snapshot otoritatif sesi server, bukan dari simulasi
+  di klien.
 
 ## Fitur target
 

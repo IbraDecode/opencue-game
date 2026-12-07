@@ -81,6 +81,17 @@ wajib=(
   "tools/run-ai-timing.sh"
   "tests/core/run_session_integration_tests.gd"
   "tools/run-session-integration-tests.sh"
+  "game/server/server_main.gd"
+  "game/server/server_main.tscn"
+  "game/server/lobby.gd"
+  "game/server/multiplayer_client.gd"
+  "tests/server/run_lobby_tests.gd"
+  "tests/server/probe_client.gd"
+  "tests/server/probe_client.tscn"
+  "tests/physics/run_serialization_tests.gd"
+  "tools/run-lobby-tests.sh"
+  "tools/run-loopback-test.sh"
+  "tools/run-serialization-tests.sh"
 )
 
 for f in "${wajib[@]}"; do

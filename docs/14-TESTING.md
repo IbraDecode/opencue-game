@@ -68,10 +68,20 @@
   manual via `tools/run-ai-timing.sh`, tidak di CI): mencetak durasi
   `choose_shot` per level tanpa assertion milidetik. Angka terbaru
   ada di `docs/08-AI-SYSTEM.md`.
-- **Suite integrasi sesi** (`tests/core/run_session_integration_tests.gd`):
-  **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
-  Suite ini menguji integrasi `MatchSession` pada jalur playable
-  sebagai pemilik tunggal simulasi + rules lokal.
+- **Suite Lobby** (`tests/server/run_lobby_tests.gd`, 17 pemeriksaan):
+  lobby prototype dedicated server loopback di `game/server/`
+  (server headless Phase 5, lihat `docs/06-MULTIPLAYER.md`) termasuk
+  round-trip snapshot-data sesi. Hasil verifikasi pemimpin tim
+  7 Des 2026: 17 lulus, 0 gagal.
+- **Suite serialisasi** (`tests/physics/run_serialization_tests.gd`,
+  20 pemeriksaan): serialisasi `BallState` yang dipakai protokol
+  loopback, termasuk penolakan semua data buruk dan presisi JSON
+  pada build yang sama. Hasil verifikasi pemimpin tim: 20 lulus.
+- **Uji loopback server+klien nyata** (`tools/run-loopback-test.sh`):
+  menjalankan server otoritatif sungguhan plus dua proses klien
+  (P1 aktif mengirim break, P2 pasif) pada jalur loopback Phase 5 —
+  kedua klien menerima snapshot akhir yang identik dari server.
+  Hasil verifikasi pemimpin tim 7 Des 2026: lulus (exit 0 kedua probe).
 
 ## Target performa (target engineering — BUKAN hasil terukur)
 

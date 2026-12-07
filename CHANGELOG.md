@@ -75,11 +75,26 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
 - Mode **Lawan AI** (prototype): tombol di menu utama beserta
   pilihan kesulitan Pemula/Mudah/Normal/Sulit/Pakar/Master, memakai
   `ShotPlanner` pada giliran AI (lihat `docs/PLAYTEST.md`).
+- Dedicated server loopback prototype Phase 5 (sprint ini): server
+  Godot headless di `game/server/server_main.tscn` dengan port dari
+  env `OPENCUE_PORT` (default 7000) dan lobby 2 pemain. Tembakan
+  divalidasi sesi server dan snapshot otoritatif disiarkan ke klien;
+  klien tidak mensimulasikan hasil. Lihat `docs/06-MULTIPLAYER.md`;
+  hasil verifikasi dinyatakan oleh pemimpin tim.
+- Klien multiplayer prototype (sprint ini): mode loopback di
+  permainan dengan menu **Multiplayer Loopback** untuk bergabung ke
+  server loopback pada instance game kedua (dua jendela). Panduan
+  menjalankannya ada di `docs/PLAYTEST.md`.
+- Serialisasi snapshot (sprint ini): `BallState` dapat
+  diserialisasikan menjadi snapshot JSON dari sesi otoritatif server
+  yang disiarkan ke klien pada jalur loopback di atas.
 
 Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
 lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
 terverifikasi headless); AI kini ada sebagai **prototype Phase 4
 sprint ini, belum produksi**, `MatchSession` kini dipakai playable
 sebagai pemilik tunggal simulasi + rules lokal (bukan server
-Phase 5), dan multiplayer serta domain backend
-**belum diimplementasikan**.
+Phase 5), dan prototype multiplayer loopback di atas adalah
+loopback/LAN saja — multiplayer internet, lobby publik/matchmaking,
+ranking backend, reconnect, spectator, enkripsi, autentikasi, dan
+domain backend **belum diimplementasikan**.

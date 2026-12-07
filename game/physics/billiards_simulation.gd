@@ -121,6 +121,13 @@ func run_until_rest(max_seconds: float = 60.0) -> bool:
 	return all_settled()
 
 
+## Bola dinyatakan settled bila translasi dan slip titik kontaknya
+## berhenti. Sidespin yang tersisa TIDAK menahan status settled:
+## model peluruhan spin linear terhadap spin awal sangat besar
+## (english penuh yang sah) menghasilkan ekor puluhan detik sim yang
+## membekukan tembakan tanpa gerakan apa pun. Saat settle, spin.z
+## dinolkan oleh _check_settled (keputusan model integrasi Phase 5;
+## dibuktikan regresi fisika/benchmark).
 func all_settled() -> bool:
 	var r := config.ball_radius
 	for b in balls:
@@ -129,8 +136,6 @@ func all_settled() -> bool:
 		if b.speed() > config.stop_speed:
 			return false
 		if b.slip_velocity(r).length() > 0.01:
-			return false
-		if absf(b.spin.z) > 0.5:
 			return false
 	return true
 
@@ -332,10 +337,7 @@ func _check_settled(b: BallState) -> void:
 				"position": b.position,
 			})
 		b.velocity = Vector2.ZERO
-		b.spin.x = 0.0
-		b.spin.y = 0.0
-		if absf(b.spin.z) <= 0.5:
-			b.spin.z = 0.0
+		b.spin = Vector3.ZERO
 
 
 func _signf(x: float) -> float:

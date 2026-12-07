@@ -39,12 +39,10 @@ extends RefCounted
 ## diimplementasikan sebagai begin_shot + loop step_once sampai
 ## settled + complete_shot.
 ##
-## CATATAN KEJUJURAN: berkas ini adalah seam yang belum diintegrasikan
-## ke playable_game.gd maupun jaringan multiplayer sungguhan. Jalur
-## manusia di playable masih jalur lama sampai integrasi dilakukan
-## pemimpin tim pada tugas berikutnya; upgrade ini menyiapkan API
-## sesi agar migrasi tersebut bisa memakai sesi sebagai satu-satunya
-## jalur.
+## CATATAN STATUS: berkas ini kini menjadi satu-satunya jalur tembak
+## di playable (manusia dan AI) serta jalur otoritatif server
+## loopback Phase 5. Jaringan internet-facing, lobby publik, dan
+## reconnect belum ada — lihat docs/06-MULTIPLAYER.md.
 
 ## Versi konfigurasi pertandingan yang dibekukan sesi ini. Naikkan
 ## setiap perubahan fisika/config yang memengaruhi hasil replay
@@ -113,10 +111,10 @@ func _frozen_config_copy(source: PhysicsConfig) -> PhysicsConfig:
 ## Mulai pertandingan baru: simulasi baru dari RackLayout.break_positions
 ## dan rules yang di-reset. Tembakan berikutnya dianggap break dan
 ## tidak ada bola di tangan yang tertunda.
+## Restart otoritatif pertandingan: selalu berhasil dan membatalkan
+## tembakan aktif apa pun (jalur pemulihan kegagalan tembakan).
+## Pemanggil tidak boleh memakainya sebagai reset biasa di tengah laga.
 func reset_match() -> void:
-	if _shot_active:
-		# Jangan pernah membatalkan tembakan aktif secara diam-diam.
-		return
 	if config == null:
 		config = PhysicsConfig.new()
 	sim = BilliardsSimulation.new(config)
@@ -442,6 +440,121 @@ func snapshot_balls() -> Array[BallState]:
 		if b != null:
 			out.append(b.duplicate_state())
 	return out
+
+
+## Snapshot bola sebagai data polos siap-JSON (Phase 5): dari
+## snapshot_balls() terurut id menaik, tiap bola menjadi
+## {"id": int, "p": [x, y], "v": [x, y], "s": [sx, sy, sz],
+## "a": active, "pocketed": pocketed}. Server mengirim bentuk ini
+## lewat JSON.stringify(snapshot_balls_data()); klien memuatnya
+## kembali lewat load_snapshot_data(). Fungsi ini tidak mengubah
+## sesi dan tidak mengubah perilaku snapshot_balls() lama.
+func snapshot_balls_data() -> Array:
+	var out: Array = []
+	for ball_value in snapshot_balls():
+		var b: BallState = ball_value
+		out.append({
+			"id": b.id,
+			"p": [b.position.x, b.position.y],
+			"v": [b.velocity.x, b.velocity.y],
+			"s": [b.spin.x, b.spin.y, b.spin.z],
+			"a": b.active,
+			"pocketed": b.pocketed,
+		})
+	return out
+
+
+## Muat snapshot data dari snapshot_balls_data() (langsung atau
+## hasil JSON.parse_string atas JSON.stringify-nya) ke bola-bola
+## simulasi sesi ini. Validasi dua tahap tanpa mutasi bila gagal:
+## data harus tepat 16 entri Dictionary; tiap entri wajib punya
+## kunci "id"/"p"/"v"/"s"/"a"/"pocketed"; id bilangan bulat 0..15
+## dan unik (angka JSON pecahan bulat diterima); "p"/"v" array
+## tepat 2 angka finite, "s" tepat 3 angka finite; "a"/"pocketed"
+## bool; dan semua bola sim 0..15 harus ada. Bila satu syarat pun
+## gagal, fungsi mengembalikan false TANPA mengubah bola mana pun
+## (semua entri diparsing ke tabel sementara dulu). Bila valid,
+## tulis posisi/kecepatan/spin/active/pocketed tiap bola dan
+## kembalikan true. Rules, flag tembakan, dan akumulator frame
+## tidak disentuh; pemanggil bertanggung jawab memuat snapshot
+## hanya di antara tembakan (bukan saat tembakan aktif).
+func load_snapshot_data(data: Array) -> bool:
+	if sim == null:
+		return false
+	if data.size() != 16:
+		return false
+	var parsed: Dictionary = {}
+	for entry_value in data:
+		if typeof(entry_value) != TYPE_DICTIONARY:
+			return false
+		var entry: Dictionary = entry_value
+		for required_key in ["id", "p", "v", "s", "a", "pocketed"]:
+			if not entry.has(required_key):
+				return false
+		var raw_id: Variant = entry["id"]
+		if not _is_finite_number(raw_id):
+			return false
+		var id_number := float(raw_id)
+		if id_number != floorf(id_number) or id_number < 0.0 \
+				or id_number > 15.0:
+			return false
+		var ball_id := int(id_number)
+		if parsed.has(ball_id):
+			return false
+		if typeof(entry["a"]) != TYPE_BOOL \
+				or typeof(entry["pocketed"]) != TYPE_BOOL:
+			return false
+		var p_conv := _snapshot_number_array(entry["p"], 2)
+		if not bool(p_conv[0]):
+			return false
+		var v_conv := _snapshot_number_array(entry["v"], 2)
+		if not bool(v_conv[0]):
+			return false
+		var s_conv := _snapshot_number_array(entry["s"], 3)
+		if not bool(s_conv[0]):
+			return false
+		parsed[ball_id] = {
+			"p": p_conv[1],
+			"v": v_conv[1],
+			"s": s_conv[1],
+			"a": bool(entry["a"]),
+			"pocketed": bool(entry["pocketed"]),
+		}
+	if parsed.size() != 16:
+		return false
+	for ball_id in range(0, 16):
+		if not parsed.has(ball_id) or sim.get_ball(ball_id) == null:
+			return false
+	# Semua validasi lulus; baru sekarang tulis ke bola sim.
+	for ball_id in range(0, 16):
+		var ball := sim.get_ball(ball_id)
+		var values: Dictionary = parsed[ball_id]
+		var p_arr: Array = values["p"]
+		var v_arr: Array = values["v"]
+		var s_arr: Array = values["s"]
+		ball.position = Vector2(float(p_arr[0]), float(p_arr[1]))
+		ball.velocity = Vector2(float(v_arr[0]), float(v_arr[1]))
+		ball.spin = Vector3(
+			float(s_arr[0]), float(s_arr[1]), float(s_arr[2]))
+		ball.active = bool(values["a"])
+		ball.pocketed = bool(values["pocketed"])
+	return true
+
+
+## Ubah Variant menjadi array float tepat expected_size bila semua
+## elemennya angka finite. Mengembalikan [berhasil, Array[float]].
+func _snapshot_number_array(raw: Variant, expected_size: int) -> Array:
+	if typeof(raw) != TYPE_ARRAY:
+		return [false, []]
+	var arr: Array = raw
+	if arr.size() != expected_size:
+		return [false, []]
+	var out: Array = []
+	for value in arr:
+		if not _is_finite_number(value):
+			return [false, []]
+		out.append(float(value))
+	return [true, out]
 
 
 func _reject(message: String) -> Dictionary:
