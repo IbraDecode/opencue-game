@@ -1,5 +1,6 @@
 extends Node3D
-## OpenCue — permainan Phase 3 (visual & UX), lokal 2 pemain hotseat.
+## OpenCue — permainan Phase 3 (visual & UX), lokal 2 pemain hotseat,
+## ditambah mode "Lawan AI" lokal (Phase 4).
 ##
 ## Bermain: gerakan mouse untuk membidik, tahan klik kiri untuk power
 ## lalu lepas untuk menembak. Q/E spin samping, R/F atas/bawah,
@@ -8,13 +9,16 @@ extends Node3D
 ## lepas = tembak) dan tombol spin di kanan bawah memakai jalur
 ## charge/tembak yang sama dengan mouse.
 ## Permainan dibuka lewat menu awal (CanvasLayer): belum bisa
-## menembak sampai "Mulai Pertandingan" ditekan, sedangkan simulasi
-## tetap digambar di belakang menu.
+## menembak sampai "Mulai Pertandingan" (hotseat 2 pemain lokal)
+## atau "Lawan AI" ditekan, sedangkan simulasi tetap digambar di
+## belakang menu. Pada mode AI, Pemain 2 dikendalikan ShotPlanner
+## (game/ai/shot_planner.gd, kontrak choose_shot) lewat fase
+## AI_THINKING dan jalur tembakan yang sama dengan manusia.
 ## Seluruh gerak berasal dari BilliardsSimulation; seluruh keputusan
 ## aturan berasal dari EightBallRules (ringkasan tembakan dibangun
 ## dari event simulasi). Bukan multiplayer (Phase 5).
 
-enum Phase { AIMING, ROLLING, BALL_IN_HAND, GAME_OVER }
+enum Phase { AIMING, ROLLING, BALL_IN_HAND, GAME_OVER, AI_THINKING }
 
 var _config: PhysicsConfig
 var _sim: BilliardsSimulation
@@ -45,10 +49,26 @@ var _turn_chip: ColorRect
 var _turn_label: Label
 var _cam_target_smooth: Vector3 = Vector3.ZERO
 var _cam_ready: bool = false
+## Mode lawan AI lokal: false = hotseat 2 pemain (tombol "Mulai
+## Pertandingan"), true = Pemain 2 adalah AI (tombol "Lawan AI").
+## _ai_level 1-6 mengikuti OptionButton kesulitan; _ai_shot_count
+## adalah seed berurutan yang diteruskan ke ShotPlanner dan
+## direset setiap _setup_rack.
+var _mode_ai: bool = false
+var _ai_level: int = 3
+var _ai_shot_count: int = 0
+var _ai_think_timer: float = 0.0
+var _ai_level_option: OptionButton
+var _shot_planner: RefCounted
 
 const PLAYER1_COLOR := Color(0.13, 0.48, 0.95)
 const PLAYER2_COLOR := Color(0.95, 0.52, 0.13)
 const POWER_BAR_WIDTH := 340.0
+## Item OptionButton kesulitan AI, urut level 1-6 (default Normal=3).
+const AI_LEVEL_NAMES: Array[String] = [
+	"Pemula", "Mudah", "Normal", "Sulit", "Pakar", "Master",
+]
+const AI_THINK_DELAY := 0.7
 
 const RACK: Array = [
 	[1], [10, 2], [3, 8, 14], [9, 4, 15, 5], [6, 13, 7, 12, 11],
@@ -80,6 +100,12 @@ func _physics_process(delta: float) -> void:
 		_rotate_balls_visual(delta)
 		if _sim.all_settled():
 			_finish_shot()
+	# Giliran AI: hitung mundur singkat (~0,7 detik) lalu tembak lewat
+	# ShotPlanner. Timer berhenti selama menu terbuka (mis. Esc).
+	if _phase == Phase.AI_THINKING and not _menu_open:
+		_ai_think_timer -= delta
+		if _ai_think_timer <= 0.0:
+			_execute_ai_shot()
 	if _charging and not _menu_open:
 		_charge += _charge_dir * delta / 1.1
 		if _charge >= 1.0:
@@ -177,11 +203,191 @@ func _adjust_strike_offset(delta_offset: Vector2) -> void:
 
 func _shoot() -> void:
 	var speed := lerpf(1.0, 8.0, _charge)
-	if _sim.cue_strike(0, _aim_dir, speed, _strike_offset):
+	_shoot_with(_aim_dir, speed, _strike_offset)
+
+
+## Jalur tembakan bersama manusia dan AI: parameter eksplisit
+## (direction/speed/strike_offset), lalu cue_strike, pencatatan
+## _shot_start_event, dan fase ROLLING yang sama persis.
+func _shoot_with(direction: Vector2, speed: float, offset: Vector2) -> bool:
+	var struck := false
+	if _sim != null and _sim.cue_strike(0, direction, speed, offset):
 		_shot_start_event = _sim.events.size()
 		_phase = Phase.ROLLING
 		_message = "Bola meluncur..."
+		struck = true
 	_charge = 0.0
+	return struck
+
+
+## True bila giliran saat ini milik AI: mode AI aktif, Pemain 2 yang
+## bermain menurut rules, dan pertandingan belum selesai.
+func _is_ai_turn() -> bool:
+	return _mode_ai and _rules != null and _rules.current_player == 2 \
+		and not _rules.game_over
+
+
+func _ai_level_name() -> String:
+	var idx := clampi(_ai_level - 1, 0, AI_LEVEL_NAMES.size() - 1)
+	return AI_LEVEL_NAMES[idx]
+
+
+## Masuk fase berpikir AI dengan jeda singkat agar transisi giliran
+## terbaca pemain. Selama fase ini input bidik/charge/spin manusia
+## terblokir oleh guard fase AIMING yang sudah ada.
+func _begin_ai_turn() -> void:
+	_phase = Phase.AI_THINKING
+	_ai_think_timer = AI_THINK_DELAY
+	_charging = false
+	_charge = 0.0
+	_message = "AI berpikir..."
+
+
+## Ambil instance ShotPlanner sesuai kontrak Phase 4:
+## class_name ShotPlanner extends RefCounted;
+## choose_shot(balls, legal_targets, level, shot_seed) -> Dictionary
+## dengan kunci direction/speed/strike_offset/target_id/pocket/
+## score/candidate_count/level_name. Script dimuat lewat path
+## res://ai/shot_planner.gd agar scene tetap dapat dibuka saat
+## berkas planner belum ada (dikerjakan paralel); bila tidak ada
+## atau tidak memiliki choose_shot, kembalikan null dan pemanggil
+## memakai tembakan cadangan sederhana.
+func _get_shot_planner() -> RefCounted:
+	if _shot_planner != null:
+		return _shot_planner
+	var path := "res://ai/shot_planner.gd"
+	if not ResourceLoader.exists(path):
+		return null
+	var script_res: Resource = load(path)
+	if script_res == null:
+		return null
+	var inst: Variant = script_res.call("new")
+	if inst is RefCounted and (inst as RefCounted).has_method("choose_shot"):
+		_shot_planner = inst as RefCounted
+		return _shot_planner
+	return null
+
+
+## Eksekusi satu tembakan AI: klon bola lewat duplicate_state(),
+## legal_targets() rules, level dari OptionButton, dan seed
+## _ai_shot_count yang kemudian dinaikkan.
+func _execute_ai_shot() -> void:
+	if not _is_ai_turn():
+		if _phase == Phase.AI_THINKING:
+			_phase = Phase.AIMING
+		return
+	if _sim == null:
+		return
+	var cloned_balls: Array = []
+	for b in _sim.balls:
+		cloned_balls.append(b.duplicate_state())
+	var planner := _get_shot_planner()
+	var direction := Vector2.RIGHT
+	var speed := 3.0
+	var offset := Vector2.ZERO
+	var used_planner := false
+	if planner != null:
+		var shot_raw: Variant = planner.call("choose_shot", cloned_balls,
+			_rules.legal_targets(), _ai_level, _ai_shot_count)
+		var shot: Dictionary = shot_raw if shot_raw is Dictionary else {}
+		_ai_shot_count += 1
+		if not shot.is_empty():
+			var dir_raw: Variant = shot.get("direction", Vector2.RIGHT)
+			if dir_raw is Vector2 and (dir_raw as Vector2).length() > 0.000001:
+				direction = (dir_raw as Vector2).normalized()
+			var speed_raw: Variant = shot.get("speed", 3.0)
+			if speed_raw is float or speed_raw is int:
+				speed = float(speed_raw)
+			if speed <= 0.0:
+				speed = 3.0
+			var off_raw: Variant = shot.get("strike_offset", Vector2.ZERO)
+			if off_raw is Vector2:
+				offset = off_raw as Vector2
+			used_planner = true
+	else:
+		_ai_shot_count += 1
+	if not used_planner:
+		# Cadangan sederhana hanya bila planner belum tersedia /
+		# hasil kosong: arahkan ke target legal terdekat dari cue.
+		direction = _fallback_ai_direction()
+		speed = 3.0
+		offset = Vector2.ZERO
+	_aim_dir = direction
+	_strike_offset = offset
+	if _shoot_with(direction, speed, offset):
+		if used_planner:
+			_message = "AI (%s) menembak..." % _ai_level_name()
+		else:
+			_message = "AI menembak (cadangan sederhana)..."
+	else:
+		# cue_strike gagal (mis. cue tidak aktif): kembali ke fase
+		# berpikir agar tidak terjebak; pesannya tetap jujur.
+		_begin_ai_turn()
+		_message = "AI berpikir..."
+
+
+## Arah cadangan ke bola target legal terdekat dari bola putih;
+## Vector2.RIGHT bila tidak ada target legal.
+func _fallback_ai_direction() -> Vector2:
+	var cue := _sim.get_ball(0) if _sim != null else null
+	if cue == null:
+		return Vector2.RIGHT
+	var best: BallState = null
+	var best_dist := INF
+	for tid in _rules.legal_targets():
+		var tb := _sim.get_ball(int(tid))
+		if tb == null or not tb.active:
+			continue
+		var d := tb.position.distance_to(cue.position)
+		if d < best_dist:
+			best_dist = d
+			best = tb
+	if best == null:
+		return Vector2.RIGHT
+	var dir := best.position - cue.position
+	if dir.length() < 0.000001:
+		return Vector2.RIGHT
+	return dir.normalized()
+
+
+## Penempatan bola putih otomatis untuk ball-in-hand AI: spot di
+## garis dari target legal terdekat menjauh dari pocket terdekat
+## target itu, sejauh ~0,35 m dari target (di belakang target
+## terhadap pocket tujuannya), lalu di-clamp bebas dengan
+## _clamp_free_pos/_find_free_spot yang sudah ada.
+func _place_cue_for_ai() -> void:
+	var cue := _sim.get_ball(0)
+	if cue == null:
+		return
+	cue.active = true
+	cue.pocketed = false
+	cue.velocity = Vector2.ZERO
+	cue.spin = Vector3.ZERO
+	var spot := Vector2(_config.table_width * 0.25, _config.table_height * 0.5)
+	var target: BallState = null
+	var best_dist := INF
+	for tid in _rules.legal_targets():
+		var tb := _sim.get_ball(int(tid))
+		if tb == null or not tb.active:
+			continue
+		var d := tb.position.distance_to(cue.position)
+		if d < best_dist:
+			best_dist = d
+			target = tb
+	if target != null:
+		var pocket := _config.pocket_positions()[0]
+		var pocket_dist := INF
+		for p in _config.pocket_positions():
+			var pd := target.position.distance_to(p)
+			if pd < pocket_dist:
+				pocket_dist = pd
+				pocket = p
+		var away := target.position - pocket
+		if away.length() < 0.000001:
+			away = Vector2.RIGHT
+		spot = target.position + away.normalized() * 0.35
+	cue.position = _find_free_spot(0, [_clamp_free_pos(spot, 0)])
+	_sync_nodes()
 
 
 func _finish_shot() -> void:
@@ -224,9 +430,16 @@ func _finish_shot() -> void:
 		_respot_eight()
 	if bool(result.get("game_over", false)):
 		_phase = Phase.GAME_OVER
+	elif bool(result.get("ball_in_hand", false)) and _is_ai_turn():
+		# Ball-in-hand untuk AI ditempatkan otomatis, bukan fase
+		# BALL_IN_HAND manusia, lalu AI berpikir dan menembak.
+		_place_cue_for_ai()
+		_begin_ai_turn()
 	elif bool(result.get("ball_in_hand", false)):
 		_phase = Phase.BALL_IN_HAND
 		_activate_cue_placement()
+	elif _is_ai_turn():
+		_begin_ai_turn()
 	else:
 		_phase = Phase.AIMING
 	_sync_nodes()
@@ -303,6 +516,10 @@ func _setup_rack() -> void:
 	_phase = Phase.AIMING
 	_charging = false
 	_charge = 0.0
+	# Seed AI direset per rack; mode (_mode_ai/_ai_level) TIDAK
+	# diubah di sini — mode ditentukan tombol menu pemicu.
+	_ai_shot_count = 0
+	_ai_think_timer = 0.0
 	_strike_offset = Vector2.ZERO
 	_aim_dir = Vector2.RIGHT
 	var cy := _config.table_height * 0.5
@@ -527,9 +744,17 @@ func _refresh_hud() -> void:
 	if _turn_chip != null and _turn_label != null and _rules != null:
 		var p := _rules.current_player
 		_turn_chip.color = PLAYER1_COLOR if p == 1 else PLAYER2_COLOR
-		_turn_label.text = "Permainan Selesai" if _phase == Phase.GAME_OVER else "Pemain %d" % p
+		if _phase == Phase.GAME_OVER:
+			_turn_label.text = "Permainan Selesai"
+		elif _mode_ai and p == 2:
+			_turn_label.text = "AI · %s" % _ai_level_name()
+		else:
+			_turn_label.text = "Pemain %d" % p
 	var lines: Array[String] = []
-	lines.append("OpenCue - Phase 3 (lokal 2 pemain)")
+	if _mode_ai:
+		lines.append("OpenCue - Lawan AI level %s" % _ai_level_name())
+	else:
+		lines.append("OpenCue - Phase 3 (lokal 2 pemain)")
 	var g1 := _rules.group_of(1)
 	var g2 := _rules.group_of(2)
 	if _rules.groups_assigned:
@@ -548,6 +773,8 @@ func _refresh_hud() -> void:
 			lines.append("Bola bergulir...")
 		Phase.BALL_IN_HAND:
 			lines.append("Gerakkan mouse & klik untuk menempatkan bola putih.")
+		Phase.AI_THINKING:
+			lines.append("AI berpikir... (level %s)" % _ai_level_name())
 		Phase.GAME_OVER:
 			lines.append("Tekan Enter untuk tanding ulang.")
 	_hud.text = "\n".join(lines)
@@ -722,6 +949,32 @@ func _build_menu() -> void:
 	start_btn.pressed.connect(_on_start_pressed)
 	vbox.add_child(start_btn)
 
+	# Mode lawan AI lokal: tombol "Lawan AI" + OptionButton kesulitan
+	# (item persis Pemula..Master; default Normal = level 3).
+	var ai_label := Label.new()
+	ai_label.text = "Kesulitan AI:"
+	ai_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	ai_label.add_theme_font_size_override("font_size", 14)
+	ai_label.add_theme_color_override("font_color", Color(0.75, 0.82, 0.95))
+	vbox.add_child(ai_label)
+
+	_ai_level_option = OptionButton.new()
+	for level_name in AI_LEVEL_NAMES:
+		_ai_level_option.add_item(level_name)
+	_ai_level_option.selected = _ai_level - 1
+	_ai_level_option.focus_mode = Control.FOCUS_NONE
+	_ai_level_option.custom_minimum_size = Vector2(320.0, 52.0)
+	_ai_level_option.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	_ai_level_option.add_theme_font_size_override("font_size", 22)
+	_ai_level_option.item_selected.connect(_on_ai_level_selected)
+	vbox.add_child(_ai_level_option)
+
+	var ai_btn := _make_button("Lawan AI", 22)
+	ai_btn.custom_minimum_size = Vector2(320.0, 52.0)
+	ai_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	ai_btn.pressed.connect(_on_ai_pressed)
+	vbox.add_child(ai_btn)
+
 	var lab_btn := _make_button("Physics Laboratory", 22)
 	lab_btn.custom_minimum_size = Vector2(320.0, 52.0)
 	lab_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
@@ -770,6 +1023,8 @@ func _open_menu() -> void:
 
 
 func _on_start_pressed() -> void:
+	# "Mulai Pertandingan" = hotseat 2 pemain lokal.
+	_mode_ai = false
 	_menu_open = false
 	_charging = false
 	if _menu_layer != null:
@@ -778,6 +1033,41 @@ func _on_start_pressed() -> void:
 		_hud_layer.visible = true
 	if _phase == Phase.GAME_OVER:
 		_setup_rack()
+	elif _phase == Phase.AI_THINKING:
+		# Berpindah dari mode AI saat berpikir: batalkan AI.
+		_phase = Phase.AIMING
+		_ai_think_timer = 0.0
+		_message = "Mode 2 pemain lokal. Bidik lalu tembak."
+	if get_viewport() != null:
+		get_viewport().gui_release_focus()
+
+
+func _on_ai_level_selected(index: int) -> void:
+	_ai_level = clampi(index + 1, 1, AI_LEVEL_NAMES.size())
+
+
+## "Lawan AI" = Pemain 2 dikendalikan AI dengan level pilihan
+## OptionButton. Dari GAME_OVER, rack direset seperti "Mulai";
+## saat melanjutkan dari menu di tengah giliran AI, AI langsung
+## masuk AI_THINKING.
+func _on_ai_pressed() -> void:
+	_mode_ai = true
+	if _ai_level_option != null:
+		_ai_level = clampi(_ai_level_option.selected + 1, 1,
+			AI_LEVEL_NAMES.size())
+	_menu_open = false
+	_charging = false
+	if _menu_layer != null:
+		_menu_layer.visible = false
+	if _hud_layer != null:
+		_hud_layer.visible = true
+	if _phase == Phase.GAME_OVER:
+		_setup_rack()
+	elif _phase == Phase.BALL_IN_HAND and _is_ai_turn():
+		_place_cue_for_ai()
+		_begin_ai_turn()
+	elif _phase == Phase.AIMING and _is_ai_turn():
+		_begin_ai_turn()
 	if get_viewport() != null:
 		get_viewport().gui_release_focus()
 
