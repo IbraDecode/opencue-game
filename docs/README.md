@@ -9,7 +9,7 @@ berarti dicantumkan di masterplan tetapi belum ditulis.
 | `00-PRODUCT-VISION.md` | Visi, identitas, mode permainan | Ada |
 | `01-MASTER-PLAN.md` | Keputusan final dan urutan pembangunan | Ada |
 | `02-GAME-DESIGN.md` | Desain gameplay rinci | Direncanakan |
-| `03-GAME-RULES.md` | Aturan 8-ball, 9-ball, snooker, carom | Direncanakan |
+| `03-GAME-RULES.md` | Aturan 8-ball (varian Phase 2); mode lain menyusul | Ada (ringkas) |
 | `04-PHYSICS-ENGINE.md` | Fisika billiard dan physics laboratory | Ada |
 | `05-GAME-ARCHITECTURE.md` | Arsitektur modular client | Ada |
 | `06-MULTIPLAYER.md` | Server-authoritative, matchmaking, ranking | Ada |

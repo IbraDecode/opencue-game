@@ -14,17 +14,25 @@ Pembangunan bertahap per milestone. Setiap phase punya kriteria selesai
 
 ## Phase 1 — Physics Prototype (BERLANGSUNG)
 
-- Simulasi bola: dinamika, tabrakan, spin, gesekan, cushion, pocket.
-  **Prototype selesai** di `game/physics/` + laboratoarium visual di
-  `game/physics_lab/` + 11 pengujian regresi lulus.
-- Belum selesai menuju exit penuh: kalibrasi konstanta dari nilai
-  literatur awal, throw antarbola, dan model rahang pocket.
+- Simulasi bola: dinamika, tabrakan (+throw/transfer spin), spin,
+  gesekan, cushion, pocket (+rahang Diamond).
+  **Prototype selesai** di `game/physics/` + laboratorium visual di
+  `game/physics_lab/` + 13 pengujian regresi lulus.
+- Exit criteria simulasi dasar: **terpenuhi untuk prototype**
+  (tervalidasi regression tests). Kalibrasi konstanta terhadap
+  pengukuran lab tetap pekerjaan berkelanjutan, bukan klaim selesai.
 - Exit criteria: simulasi dasar tervalidasi dengan regression tests.
 
-## Phase 2 — Core Gameplay
+## Phase 2 — Core Gameplay (BERLANGSUNG — prototype lokal)
 
 - Meja, cue, susunan bola, aiming, kontrol power, kamera, aturan
   8-ball, manajemen giliran.
+- **Prototype lokal 2 pemain sudah dapat dimainkan** di
+  `game/scenes/game.tscn` (scene utama): rack break, aiming mouse,
+  power tahan-lepas, spin, ball-in-hand sederhana, HUD teks.
+  Interaksi mouse/visual **belum terverifikasi headless** (hanya
+  scene terbukti berjalan tanpa error); penyempurnaan visual/UX
+  adalah Phase 3.
 - Exit criteria: satu pertandingan 8-ball utuh dapat dimainkan.
 
 ## Phase 3 — Visual & UX

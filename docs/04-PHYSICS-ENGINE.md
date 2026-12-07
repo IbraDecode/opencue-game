@@ -3,7 +3,7 @@
 **Status: PROTOTYPE Phase 1 SUDAH DIIMPLEMENTASIKAN** di `game/physics/`
 (`PhysicsConfig`, `BallState`, `BilliardsSimulation`) dengan physics
 laboratory di `game/physics_lab/` dan suite regresi di
-`tests/physics/run_tests.gd` (11 pengujian lulus pada 7 Des 2026).
+`tests/physics/run_tests.gd` (13 pengujian lulus pada 7 Des 2026).
 **Belum dikalibrasi** terhadap pengukuran lab; konstanta masih nilai
 awal literatur (lihat `docs/RESEARCH.md`).
 
@@ -73,20 +73,22 @@ Rincian bukti ada di `docs/RESEARCH.md` (verifikasi 7 Desember 2026):
 
 ## Status implementasi Phase 1 (prototype)
 
-Sudah berjalan dan teruji regresi (11 pengujian di
+Sudah berjalan dan teruji regresi (13 pengujian di
 `tests/physics/run_tests.gd`, lulus 7 Des 2026): dinamika bola,
 gesekan sliding→rolling beserta spin horizontal, pukulan cue dengan
-offset (follow/draw/sidespin), tabrakan normal antarbola, pantulan
-cushion termasuk efek sidespin, tangkap pocket sederhana, dan
-determinisme penuh (input sama → hasil sama persis).
+offset (follow/draw/sidespin), tabrakan antarbola **termasuk throw
+gesekan tangensial (TP A.14) dan transfer spin (TP B.5)**, pantulan
+cushion termasuk efek sidespin, **geometri rahang pocket Diamond**
+(capture sesudah resolusi segmen rail+rahang; pantulan jaw tip
+teruji), dan determinisme penuh (input sama → hasil sama persis).
 
-**Keterbatasan yang diakui (belum dimodelkan):**
+**Keterbatasan yang diakui (belum dimodelkan / belum dikalibrasi):**
 
-- Throw antarbola (gesekan tangensial saat tabrakan, mu_b 0.03–0.08)
-  dan transfer spin antarbola.
-- Geometri rahang pocket (capture radius saat ini penyederhanaan).
 - Kontak cushion memakai model Coulomb + grip Phase 1; perlu
-  kalibrasi terhadap literatur (mis. HSV B.15) dan lab.
+  kalibrasi terhadap literatur lanjutan (mis. HSV B.15) dan lab.
+  Dinamika bola "menggantung" di rahang (jaw hang) belum ada.
+- Kurva trajectory akibat spin follow/draw sesudah tabrakan
+  diabaikan (TP A.24 menunjukkan besarnya ~0,06 derajat — kecil).
 - Semua konstanta adalah nilai awal literatur Dr. Dave
   (lihat `RESEARCH.md`), **belum** hasil kalibrasi pengukuran.
 

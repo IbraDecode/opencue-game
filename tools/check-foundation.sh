@@ -52,6 +52,11 @@ wajib=(
   "game/physics_lab/lab.tscn"
   "tests/physics/run_tests.gd"
   "tools/run-physics-tests.sh"
+  "game/rules/eight_ball_rules.gd"
+  "game/gameplay/playable_game.gd"
+  "game/scenes/game.tscn"
+  "tests/rules/run_tests.gd"
+  "tools/run-rules-tests.sh"
 )
 
 for f in "${wajib[@]}"; do

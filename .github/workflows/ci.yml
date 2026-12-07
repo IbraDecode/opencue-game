@@ -56,3 +56,9 @@ jobs:
         run: |
           chmod +x tools/run-physics-tests.sh
           ./tools/run-physics-tests.sh
+      - name: Jalankan suite aturan 8-ball
+        env:
+          GODOT_BIN: /tmp/godot/Godot_v4.7.2-stable_linux.x86_64
+        run: |
+          chmod +x tools/run-rules-tests.sh
+          ./tools/run-rules-tests.sh

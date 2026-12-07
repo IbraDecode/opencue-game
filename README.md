@@ -7,18 +7,20 @@ Dikembangkan oleh **ANOMALYID**
 
 ## Status proyek
 
-Proyek berada pada **Phase 1 — Physics Prototype (berlangsung)**:
-Phase 0 (fondasi repositori, dokumentasi, aturan, tim agent/skill,
-CI) selesai; prototype simulasi billiard kustom sudah berjalan di
-`game/physics/` dengan physics laboratory (`game/physics_lab/`) dan
-11 pengujian regresi yang lulus (`tests/physics/`).
+Proyek berada pada **Phase 2 — Core Gameplay (prototype berlangsung)**:
+Phase 0 fondasi selesai; Phase 1 physics prototype selesai untuk
+cakupan dasar (simulasi kustom di `game/physics/` termasuk throw
+antarbola dan rahang pocket, physics laboratory, 13 pengujian
+regresi lulus); Phase 2 kini berjalan dengan rules engine 8-ball
+(`game/rules/`, 12 pengujian lulus) dan scene permainan lokal
+2 pemain yang dapat dimainkan (`game/scenes/game.tscn`).
 
-Pada tahap ini **gameplay 8-ball belum diimplementasikan** dan fisika
-masih prototype yang **belum dikalibrasi lab**. Langkah berikutnya
-menurut `docs/17-ROADMAP.md`: kalibrasi Phase 1 lalu Phase 2
-(core gameplay). Dokumen di repositori ini membedakan dengan jelas
-mana yang sudah dibuat, mana yang baru direncanakan, dan mana yang
-belum terverifikasi — tidak ada klaim palsu.
+Pada tahap ini fisika masih prototype yang **belum dikalibrasi lab**,
+dan gameplay masih prototype lokal — belum multiplayer, AI lawan,
+atau visual final (Phase 3–5 mengikuti `docs/17-ROADMAP.md`).
+Dokumen di repositori ini membedakan dengan jelas mana yang sudah
+dibuat, mana yang baru direncanakan, dan mana yang belum
+terverifikasi — tidak ada klaim palsu.
 
 ## Prinsip produk
 
