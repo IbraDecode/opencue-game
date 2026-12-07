@@ -45,15 +45,22 @@ Pembangunan bertahap per milestone. Setiap phase punya kriteria selesai
   (`docs/PLAYTEST.md`). Audio belum dikerjakan.
 - Exit criteria: pengalaman bermain nyaman dan konsisten.
 
-## Phase 4 — AI Opponent
+## Phase 4 — AI Opponent (BERLANGSUNG — prototype)
 
 - Shot planner, evaluasi kandidat, level kesulitan, training mode.
+- Prototype selesai secara kode: `ShotPlanner` rollout deterministik
+  6 level + mode Lawan AI di permainan lokal (suite AI 5 + uji tepi
+  5 lulus). Rasa bermain AI dan biaya rollout per giliran di perangkat
+  **belum terverifikasi** — menunggu playtest manusia.
 - Exit criteria: AI bermain sesuai aturan dan tingkat kesulitannya.
 
 ## Phase 5 — Multiplayer
 
 - Dedicated server, lobby, private room, matchmaking, reconnect,
   validasi server.
+- Gerbang wajib sebelum RPC Phase 5 (audit arsitek): playable
+  bermigrasi penuh ke `MatchSession` (seam sudah ada dan teruji,
+  belum terintegrasi ke playable) dengan jalur tembak kanonik tunggal.
 - Exit criteria: pertandingan online stabil dan tervalidasi server.
 
 ## Phase 6 — Backend Ecosystem

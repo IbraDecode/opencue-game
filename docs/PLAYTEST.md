@@ -12,8 +12,12 @@ bidikan, power, spin, kamera, dan penempatan bola di tangan.
 >   `game/gameplay/playable_game.gd`.
 > - Ini **bukan** multiplayer (Phase 5), **bukan** tampilan final
 >   Phase 3, dan fisika masih **prototype yang belum dikalibrasi lab**
->   (lihat catatan kejujuran di `CHANGELOG.md`). AI dan backend
->   **belum diimplementasikan** — jangan diuji seolah sudah ada.
+>   (lihat catatan kejujuran di `CHANGELOG.md`). Backend **belum
+>   diimplementasikan**. Lawan AI kini ada sebagai **prototype Phase 4
+>   sprint ini** (mode "Lawan AI" di menu): ujilah sebagai prototype,
+>   bukan sebagai AI produksi, dan catat perilaku per level apa adanya.
+>   Hasil verifikasi sprint dinyatakan oleh pemimpin tim, bukan oleh
+>   panduan ini.
 > - Interaksi mouse belum terverifikasi secara headless; sesi
 >   playtest manusia justru cara untuk memeriksanya secara nyata.
 >   Laporkan apa yang benar-benar Anda amati, bukan apa yang
@@ -64,7 +68,9 @@ tabel ini, itu temuan playtest — catat dan laporkan.
 | Klik LMB saat bola di tangan | Menempatkan bola putih, lalu kembali membidik | Gerakkan mouse dulu ke posisi yang diinginkan, lalu klik. Posisi dijepit tetap di atas meja dan tidak menembus bola lain. |
 | `C` | Ganti kamera | Bergantian antara kamera meja penuh (overview) dan kamera di belakang bola putih searah bidikan. |
 | `Enter` (atau keypad `Enter`) | Tanding ulang | Hanya bekerja setelah pertandingan selesai (`GAME_OVER`); di fase lain tidak melakukan apa-apa. |
-| `Esc` | Buka menu utama | Menampilkan menu (Mulai/Laboratory/Tentang) dan membatalkan charge. Catatan: simulasi **tidak** berhenti di belakang menu (belum ada pause) — laporkan sebagai masukan playtest bila membingungkan. |
+| `Esc` | Buka menu utama | Menampilkan menu utama (Mulai/Laboratory/Tentang, ditambah Lawan AI) dan membatalkan charge. Catatan: simulasi **tidak** berhenti di belakang menu (belum ada pause) — laporkan sebagai masukan playtest bila membingungkan. |
+| Klik tombol **Lawan AI** di menu utama | Mulai mode lawan AI (prototype Phase 4) | Pada giliran AI, tembakan dijalankan sendiri oleh AI prototype (`ShotPlanner`, lihat `docs/08-AI-SYSTEM.md`); Anda mengamati, bukan membidik. Bila tombol tidak ada/tidak berfungsi, catat sebagai temuan. |
+| Pilihan kesulitan di menu Lawan AI | Memilih level AI: Pemula / Mudah / Normal / Sulit / Pakar / Master | Catat level yang dipilih untuk setiap sesi/giliran yang Anda amati. Urutan dan tampilan pilihan mengikuti menu di layar — laporkan bila berbeda dari daftar ini. |
 
 Bantuan kontrol juga ditampilkan HUD saat membidik:
 
@@ -128,6 +134,26 @@ tembakan tidak cukup untuk ditindaklanjuti.
 - Apakah klik untuk menempatkan terjadi tepat pada lepas/klik yang
   Anda maksud, tanpa langsung menembak?
 
+### 6. Lawan AI (prototype Phase 4)
+
+Mode ini baru di sprint ini, jadi tujuan playtest-nya adalah mencatat
+perilaku teramati per level, bukan menyatakan AI sudah baik/buruk
+secara umum. Untuk setiap level yang dicoba (Pemula, Mudah, Normal,
+Sulit, Pakar, Master), catat:
+
+- Level yang dipilih dan giliran AI ke-berapa yang Anda amati.
+- **Legalitas kontak:** apakah kontak pertama bola putih dengan bola
+  objek legal menurut grup/giliran saat itu, atau justru foul
+  (salah bola / tanpa kontak / tanpa rail)?
+- **Scratch:** apakah giliran AI berakhir dengan bola putih masuk
+  kantong (scratch)?
+- **Kewajaran posisi akhir:** seberapa alami posisi akhir bola putih
+  dan bola objek setelah giliran AI — apakah menyisakan tembakan yang
+  wajar bagi pemain berikutnya, atau justru posisi yang terasa janggal
+  (mis. bola putih menempel cushion/bola lain tanpa alasan)?
+- Apakah AI tampak menargetkan kantong tertentu, atau bermain aman
+  (*safety shot*) ketika pot sulit?
+
 ## Sesi yang disarankan (±15–20 menit)
 
 Tidak wajib urut, tetapi urutan ini memudahkan perbandingan antar
@@ -150,6 +176,13 @@ penguji.
 8. **Penutup:** mainkan beberapa giliran normal sampai ada bola yang
    masuk / grup terbentuk (bila sempat), lalu catat kesan HUD dan
    pesan aturan (foul, ganti giliran, bola 8).
+9. **Lawan AI (prototype Phase 4, bila sempat):** dari menu utama,
+   pilih **Lawan AI**, lalu pilih satu kesulitan (mis. mulai dari
+   Normal). Amati minimal beberapa giliran AI secara berurutan dan
+   catat untuk tiap giliran: level, legalitas kontak pertama, ada
+   tidaknya scratch, dan kewajaran posisi akhir. Bila waktu cukup,
+   ulangi pada satu level rendah (Pemula/Mudah) dan satu level tinggi
+   (Pakar/Master) untuk membandingkan perilaku antarlevel.
 
 ## Checklist per sesi
 
@@ -180,6 +213,16 @@ Kamera & ball-in-hand
 - [ ] Ball-in-hand dicoba bila muncul (mouse gerak + klik LMB)
 - [ ] Enter dicoba setelah pertandingan selesai (bila sampai selesai)
 
+Lawan AI (prototype Phase 4)
+- [ ] Mode Lawan AI dibuka dari tombol menu dan permainan dimulai
+- [ ] Level kesulitan dicatat: [Pemula / Mudah / Normal / Sulit / Pakar / Master]
+- [ ] Minimal beberapa giliran AI diamati berurutan pada level di atas
+- [ ] Untuk tiap giliran AI yang dicatat: kontak pertama legal atau foul (tanpa rail / salah bola / tanpa kontak)
+- [ ] Untuk tiap giliran AI yang dicatat: terjadi scratch atau tidak
+- [ ] Posisi akhir bola putih/bola objek setelah giliran AI dicatat (seberapa alami / menyulitkan / memudahkan tembakan berikutnya)
+- [ ] Kesan apakah AI menargetkan pot atau bermain safety dicatat (atau tidak teramati)
+- [ ] Perbandingan antarlevel dicatat bila lebih dari satu level dicoba (level: [...] perilaku berbeda: [...])
+
 Penutup
 - [ ] Tidak ada crash / error yang menghentikan permainan (atau dicatat)
 - [ ] Setiap anomali ditulis sebagai laporan dengan formulir di bawah
@@ -197,7 +240,7 @@ tuliskan sebagai skenario pada tabel kalibrasi di bawah.
 
 - Tanggal & penguji:
 - Perangkat / OS / versi Godot:
-- Jenis: bug fungsi / bug rasa / keterbacaan HUD / kamera / spin / power / ball-in-hand
+- Jenis: bug fungsi / bug rasa / keterbacaan HUD / kamera / spin / power / ball-in-hand / lawan AI (sebutkan levelnya)
 - Langkah reproduksi:
   1. [...]
   2. [...]
@@ -248,8 +291,11 @@ Apa yang terjadi pada masukan Anda setelah terkumpul:
 
 ## Hal yang belum ada (bukan bug playtest)
 
-- Multiplayer, matchmaking, akun/backend, dan lawan AI: **belum
-  diimplementasikan** (Phase 4–6).
+- Multiplayer, matchmaking, dan akun/backend: **belum
+  diimplementasikan** (Phase 5–6). Lawan AI bukan multiplayer:
+  ia adalah prototype Phase 4 lokal sprint ini (lihat
+  `docs/08-AI-SYSTEM.md` untuk keterbatasannya, termasuk belum ada
+  kurva masse lanjutan dan evaluasi satu tembakan greedy).
 - Menu pause / `Esc`: menu utama sudah ada, tetapi simulasi tidak berhenti (belum ada pause sungguhan) di prototipe ini.
 - Tampilan final Phase 3: meja, bola, dan HUD masih prototipe kasar
   yang disengaja. Nilai keterbacaannya, tetapi jangan mengharapkan
