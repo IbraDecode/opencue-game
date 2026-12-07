@@ -1,5 +1,5 @@
 ---
-description: Backend Engineer OpenCue — layanan Go (auth, profil, matchmaking, ranking), PostgreSQL, Redis, dan dedicated server authoritative. Aktif sesuai roadmap Phase 5-6.
+description: Backend Engineer OpenCue — layanan Go (auth, profil, matchmaking, ranking), PostgreSQL, Redis. Dedicated server authoritative adalah domain Server Engineer terpisah; backend tidak mensimulasikan bola. Aktif sesuai roadmap Phase 6.
 mode: subagent
 permissions:
   - action: edit
@@ -7,9 +7,6 @@ permissions:
     effect: deny
   - action: edit
     resource: "backend/**"
-    effect: allow
-  - action: edit
-    resource: "server/**"
     effect: allow
   - action: edit
     resource: "docs/07-BACKEND.md"

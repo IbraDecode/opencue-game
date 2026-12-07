@@ -6,7 +6,7 @@ permissions:
     resource: "*"
     effect: deny
   - action: edit
-    resource: "game/**"
+    resource: "game/physics/**"
     effect: allow
   - action: edit
     resource: "tests/**"

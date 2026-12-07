@@ -1,7 +1,7 @@
 ; Engine configuration file.
 ; Proyek OpenCue (game client Godot).
-; Kerangka awal Phase 0 — dibuat dan diverifikasi dapat dibuka headless
-; dengan Godot 4.7.2.stable.official. Belum ada gameplay atau fisika.
+; Prototype Phase 2 (permainan lokal) — diverifikasi dapat dibuka headless
+; dengan Godot 4.7.2.stable.official. Fisika di physics/, aturan di rules/.
 
 config_version=5
 

@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# Menjalankan suite regresi fisika OpenCue secara headless.
-# Urutan: import proyek (agar global class terdaftar) -> jalankan runner.
+# Menjalankan suite fisika OpenCue secara headless, berurutan:
+#   1. tests/physics/run_tests.gd      (regresi unit & skenario)
+#   2. tests/physics/run_benchmark.gd  (benchmark skenario standar)
+#   3. tests/physics/run_edge_tests.gd (kasus tepi)
+# Urutan: import proyek (agar global class terdaftar) -> tiap runner.
 # Biner Godot dicari dari: $GODOT_BIN, PATH (godot/godot4), lalu lokasi
 # unduhan lokal /tmp/opencode/godot (versi 4.7.2.stable, lihat docs/RESEARCH.md).
+# Exit code adalah exit code kegagalan pertama (0 bila semua lulus).
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,4 +29,18 @@ fi
 # Import agar cache global class (PhysicsConfig, BallState, dll.) tersedia.
 GODOT_SILENCE_ROOT_WARNING=1 "$GODOT_BIN" --headless --path "$ROOT/game" --import --quit >/dev/null 2>&1 || true
 
-exec "$GODOT_BIN" --headless --path "$ROOT/game" --script "$ROOT/tests/physics/run_tests.gd"
+status=0
+for script in \
+  "tests/physics/run_tests.gd" \
+  "tests/physics/run_benchmark.gd" \
+  "tests/physics/run_edge_tests.gd"
+do
+  echo "--- $script"
+  "$GODOT_BIN" --headless --path "$ROOT/game" --script "$ROOT/$script"
+  code=$?
+  if [ "$code" -ne 0 ] && [ "$status" -eq 0 ]; then
+    status="$code"
+  fi
+done
+
+exit "$status"

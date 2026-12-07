@@ -1,6 +1,16 @@
-[gd_scene load_steps=2 format=3]
+[gd_scene load_steps=3 format=3]
 
 [ext_resource type="Script" path="res://gameplay/playable_game.gd" id="1_game"]
 
+[sub_resource type="Environment" id="Environment_navy"]
+background_mode = 1
+background_color = Color(0.015, 0.03, 0.09, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.35, 0.42, 0.58, 1)
+ambient_light_energy = 0.6
+
 [node name="OpenCueGame" type="Node3D"]
 script = ExtResource("1_game")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_navy")

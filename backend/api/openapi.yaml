@@ -1,0 +1,75 @@
+openapi: 3.0.3
+info:
+  title: OpenCue Backend API
+  version: 0.1.0
+  description: >-
+    Kontrak awal fondasi backend OpenCue (Phase 6), versi API v1.
+    Status jujur: saat ini HANYA `GET /healthz` yang tersedia.
+    Pengelompokan endpoint domain `/api/v1/auth/*`, `/api/v1/players/*`,
+    `/api/v1/matches/*`, `/api/v1/matchmaking/*`, dan `/api/v1/rankings/*`
+    adalah rancangan di docs/07-BACKEND.md dan BELUM DIIMPLEMENTASIKAN;
+    endpoint tersebut sengaja tidak dinyatakan dalam kontrak ini agar
+    tidak dianggap sudah tersedia. Multiplayer kompetitif nantinya
+    bersifat server-authoritative (lihat docs/06-MULTIPLAYER.md).
+servers:
+  - url: http://localhost:8080
+    description: Contoh lokal (port host dapat diubah lewat API_PORT pada docker-compose.yml)
+paths:
+  /healthz:
+    get:
+      summary: Pemeriksaan kesehatan fondasi backend
+      description: Mengembalikan status ok bila layanan fondasi merespons.
+      operationId: getHealthz
+      responses:
+        '200':
+          description: Layanan fondasi merespons.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthzResponse'
+              example:
+                status: ok
+        '404':
+          $ref: '#/components/responses/NotFound'
+components:
+  schemas:
+    HealthzResponse:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - ok
+          example: ok
+    Error:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: object
+          required:
+            - code
+            - message
+          properties:
+            code:
+              type: string
+              example: not_found
+            message:
+              type: string
+              example: jalur atau metode tidak ditemukan
+  responses:
+    NotFound:
+      description: >-
+        Jalur tidak dikenal, atau metode selain GET pada jalur yang
+        dikenal, menerima 404 dengan skema error standar.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: not_found
+              message: jalur atau metode tidak ditemukan

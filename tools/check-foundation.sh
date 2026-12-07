@@ -57,6 +57,17 @@ wajib=(
   "game/scenes/game.tscn"
   "tests/rules/run_tests.gd"
   "tools/run-rules-tests.sh"
+  "game/physics/scenario.gd"
+  "tests/physics/run_benchmark.gd"
+  "tests/physics/run_edge_tests.gd"
+  "backend/go.mod"
+  "backend/cmd/api/main.go"
+  "backend/Dockerfile"
+  "backend/docker-compose.yml"
+  "backend/api/openapi.yaml"
+  "docs/PLAYTEST.md"
+  "docs/ADR/0002-replay-kanonik-dan-otoritas-server.md"
+  ".opencode/agents/server-engineer.md"
 )
 
 for f in "${wajib[@]}"; do

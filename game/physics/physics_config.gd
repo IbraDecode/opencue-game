@@ -69,8 +69,9 @@ var substep_dt: float = 1.0 / 480.0
 ## Radius tangkap pocket (m) dari pusat lubang. Referensi geometri:
 ## mouth pocket sudut 4.5 inci, pocket sisi 5.0 inci (repo MIT
 ## sourcequench/pool_physics, lib/src/table_constants.dart). Capture
-## radius 2.5 inci adalah penyederhanaan Phase 1 (model rahang pocket
-## menyusul sesudah kalibrasi).
+## radius 2.5 inci adalah radius lubang; rahang pocket dimodelkan
+## sebagai segmen bersudut muka yang diselesaikan sebelum capture
+## (lihat cushion_segments()).
 var pocket_capture_radius: float = 0.0635
 
 ## Geometri pocket gaya Diamond (repo MIT sourcequench/pool_physics,

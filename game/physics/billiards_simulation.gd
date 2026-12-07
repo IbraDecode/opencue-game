@@ -100,6 +100,14 @@ func run_for(seconds: float) -> void:
 		_substep()
 
 
+## Jalankan tepat sejumlah substep bilangan bulat. Ini jalur kanonik
+## yang direkomendasikan untuk replay/server authoritative (Phase 5)
+## agar hasil tidak bergantung pemotongan delta frame; lihat ADR 0002.
+func advance_steps(n_steps: int) -> void:
+	for i in maxi(n_steps, 0):
+		_substep()
+
+
 ## Jalankan sampai semua bola berhenti (atau batas waktu). Mengembalikan
 ## true bila semua bola settled sebelum batas.
 func run_until_rest(max_seconds: float = 60.0) -> bool:
@@ -322,6 +330,8 @@ func _check_settled(b: BallState) -> void:
 		b.velocity = Vector2.ZERO
 		b.spin.x = 0.0
 		b.spin.y = 0.0
+		if absf(b.spin.z) <= 0.5:
+			b.spin.z = 0.0
 
 
 func _signf(x: float) -> float:
