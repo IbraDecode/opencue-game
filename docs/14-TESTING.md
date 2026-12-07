@@ -21,12 +21,18 @@
 - Import headless proyek Godot dengan 4.7.2.stable (CI job
   `validasi-godot`).
 - **Suite regresi fisika Phase 1** (`tests/physics/run_tests.gd`,
-  11 pengujian): jarak berhenti rolling, transisi skid→rolling 5/7,
+  13 pengujian): jarak berhenti rolling, transisi skid→rolling 5/7,
   restitusi tabrakan, cut 45°/aturan 90°, draw shot, restitusi
-  cushion, pocket, sidespin cushion, kehilangan energi,
-  determinisme & non-overlap. Dijalankan via
-  `./tools/run-physics-tests.sh` dan CI job `validasi-fisika`.
+  cushion, pocket, sidespin cushion, kehilangan energi, throw &
+  transfer spin antarbola, pantulan jaw tip, determinisme &
+  non-overlap. Dijalankan via `./tools/run-physics-tests.sh`.
   Physics laboratory visual: `game/physics_lab/lab.tscn`.
+- **Suite aturan 8-ball Phase 2** (`tests/rules/run_tests.gd`,
+  12 pengujian): meja terbuka & assignment grup, foul (kontak,
+  salah grup, tanpa rail, scratch), bola 8 (menang/kalah/respot
+  break), bola di tangan. Dijalankan via
+  `./tools/run-rules-tests.sh`. Kedua suite di CI pada job
+  `validasi-fisika`.
 
 ## Target performa (target engineering — BUKAN hasil terukur)
 

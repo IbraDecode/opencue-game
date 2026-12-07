@@ -21,6 +21,8 @@ func _init() -> void:
 	_test_pocket_capture()
 	_test_sidespin_cushion_kick()
 	_test_energy_loss()
+	_test_throw_and_spin_transfer()
+	_test_pocket_jaw_bounce()
 	_test_determinism_and_overlap()
 	print("=== Hasil: %d lulus, %d gagal ===" % [_pass, _fail])
 	quit(1 if _fail > 0 else 0)
@@ -249,6 +251,67 @@ func _test_energy_loss() -> void:
 	_check("energi: hilang sebanding restitusi < 1",
 		e_after < e_before * 0.98,
 		"sebelum=%.5f sesudah=%.5f" % [e_before, e_after])
+
+
+## Throw antarbola (TP A.14): dengan gesekan bola mu_b > 0, bola objek
+## ter-throw menuju arah jalan cue dan menerima spin vertikal.
+func _test_throw_and_spin_transfer() -> void:
+	var with_f := _run_throw_case(0.06)
+	var without := _run_throw_case(0.0)
+	var ang_with: float = with_f[0]
+	var ang_without: float = without[0]
+	var spin_with: float = with_f[1]
+	var spin_without: float = without[1]
+	_check("throw: gesekan antarbola membelokkan bola objek & transfer spin",
+		ang_with < ang_without - 1.0 and spin_with > 3.0 and absf(spin_without) < 0.5,
+		"sudut_dengan=%.1f sudut_tanpa=%.1f spin_dengan=%.2f spin_tanpa=%.2f"
+			% [ang_with, ang_without, spin_with, spin_without])
+
+
+func _run_throw_case(ball_friction: float) -> Array:
+	var cfg := PhysicsConfig.new()
+	cfg.ball_friction = ball_friction
+	var sim := BilliardsSimulation.new(cfg)
+	var cy := _center_y(cfg)
+	var r := cfg.ball_radius
+	var v0 := 1.6
+	var offset := 2.0 * r * sin(deg_to_rad(45.0))
+	sim.add_ball(1, Vector2(0.55, cy - offset), Vector2(v0, 0.0),
+		Vector3(0.0, v0 / r, 0.0))
+	var obj := sim.add_ball(2, Vector2(0.95, cy))
+	var guard := 0
+	while _count_events(sim, "collision") == 0 and guard < 20000:
+		sim.advance(0.002)
+		guard += 1
+	sim.advance(0.01)
+	return [rad_to_deg(obj.velocity.angle()), obj.spin.z]
+
+
+## Rahang pocket: bola yang membidik titik ujung rail/rahang memantul
+## keluar, bukan tertangkap pocket.
+func _test_pocket_jaw_bounce() -> void:
+	var cfg := PhysicsConfig.new()
+	var sim := _make_sim()
+	var r := cfg.ball_radius
+	var tip := Vector2(cfg.corner_pocket_mouth * 0.5, 0.0)
+	var start := Vector2(0.30, 0.35)
+	var dir := (tip - start).normalized()
+	var speed := 1.2
+	var vel := dir * speed
+	var ball := sim.add_ball(1, start, vel, Vector3(-vel.y / r, vel.x / r, 0.0))
+	var guard := 0
+	while guard < 20000:
+		sim.advance(0.002)
+		guard += 1
+		if _count_events(sim, "cushion") + _count_events(sim, "jaw") > 0 or ball.pocketed:
+			break
+	sim.advance(0.005)
+	var dot := 0.0
+	if ball.velocity.length() > 0.001:
+		dot = ball.velocity.normalized().dot(dir)
+	_check("rahang pocket: bola membidik jaw tip memantul keluar",
+		not ball.pocketed and dot < -0.2,
+		"pocketed=%s dot=%s vel=%s" % [str(ball.pocketed), str(dot), str(ball.velocity)])
 
 
 ## 10. Determinisme: skenario sama dijalankan dua kali memberi hasil

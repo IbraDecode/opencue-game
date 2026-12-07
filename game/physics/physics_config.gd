@@ -36,6 +36,10 @@ var rolling_friction: float = 0.01
 ## Koefisien restitusi tabrakan antarbola (tipikal 0.94).
 var ball_restitution: float = 0.94
 
+## Koefisien gesekan antarbola untuk throw + transfer spin
+## (TP B.5/A.14 Dr. Dave: tipikal 0.06, rentang literatur 0.03-0.08).
+var ball_friction: float = 0.06
+
 ## Koefisien restitusi pantulan cushion (tipikal 0.7 untuk bola rolling).
 var cushion_restitution: float = 0.7
 
@@ -69,6 +73,15 @@ var substep_dt: float = 1.0 / 480.0
 ## menyusul sesudah kalibrasi).
 var pocket_capture_radius: float = 0.0635
 
+## Geometri pocket gaya Diamond (repo MIT sourcequench/pool_physics,
+## lib/src/table_constants.dart; sudut muka dari Dr. Dave TP B.15):
+## mouth sudut 4.5 inci, mouth sisi 5.0 inci, kedalaman rahang 2.25 inci.
+var corner_pocket_mouth: float = 0.1143
+var side_pocket_mouth: float = 0.1270
+var corner_jaw_angle_deg: float = 38.323
+var side_jaw_angle_deg: float = 13.0
+var jaw_length: float = 0.05715
+
 
 ## Posisi enam pocket: 4 sudut + 2 sisi, dalam koordinat meja.
 func pocket_positions() -> Array[Vector2]:
@@ -80,3 +93,64 @@ func pocket_positions() -> Array[Vector2]:
 		Vector2(table_width * 0.5, 0.0),
 		Vector2(table_width * 0.5, table_height),
 	]
+
+
+## Semua segmen cushion + rahang pocket sebagai segmen garis {a, b, kind}.
+## Rail berhenti di mulut pocket; dua segmen rahang bersudut muka
+## (corner 38.323 derajat, sisi 13 derajat dari muka rail) menutup
+## celah menuju lubang. Tabrakan bola-segmen menangani titik ujung
+## rahang (jaw tip) secara alami.
+func cushion_segments() -> Array[Dictionary]:
+	var w := table_width
+	var h := table_height
+	var cmh := corner_pocket_mouth * 0.5
+	var smh := side_pocket_mouth * 0.5
+	var segs: Array[Dictionary] = []
+	# Rail selatan & utara (terpotong pocket sisi di tengah).
+	segs.append(_seg(Vector2(cmh, 0.0), Vector2(w * 0.5 - smh, 0.0), "cushion"))
+	segs.append(_seg(Vector2(w * 0.5 + smh, 0.0), Vector2(w - cmh, 0.0), "cushion"))
+	segs.append(_seg(Vector2(cmh, h), Vector2(w * 0.5 - smh, h), "cushion"))
+	segs.append(_seg(Vector2(w * 0.5 + smh, h), Vector2(w - cmh, h), "cushion"))
+	# Rail barat & timur.
+	segs.append(_seg(Vector2(0.0, cmh), Vector2(0.0, h - cmh), "cushion"))
+	segs.append(_seg(Vector2(w, cmh), Vector2(w, h - cmh), "cushion"))
+	# Rahang pocket sudut.
+	_corner_jaws(segs, Vector2(0.0, 0.0), 1.0, 1.0)
+	_corner_jaws(segs, Vector2(w, 0.0), -1.0, 1.0)
+	_corner_jaws(segs, Vector2(0.0, h), 1.0, -1.0)
+	_corner_jaws(segs, Vector2(w, h), -1.0, -1.0)
+	# Rahang pocket sisi (selatan & utara).
+	_side_jaws(segs, w * 0.5, 0.0, 1.0)
+	_side_jaws(segs, w * 0.5, h, -1.0)
+	return segs
+
+
+func _seg(a: Vector2, b: Vector2, kind: String) -> Dictionary:
+	return {"a": a, "b": b, "kind": kind}
+
+
+func _corner_jaws(segs: Array[Dictionary], corner: Vector2, sx: float, sy: float) -> void:
+	# sx/sy: arah ke dalam meja dari sudut (-1/+1). Rahang berbalik ke
+	# luar sudut dengan sudut muka dari garis rail terdekat.
+	var half_mouth := corner_pocket_mouth * 0.5
+	var ang := deg_to_rad(corner_jaw_angle_deg)
+	var ca := cos(ang)
+	var sa := sin(ang)
+	var tip_x := corner + Vector2(sx * half_mouth, 0.0)
+	var back_x := tip_x + Vector2(-sx * ca, -sy * sa) * jaw_length
+	segs.append(_seg(tip_x, back_x, "jaw"))
+	var tip_y := corner + Vector2(0.0, sy * half_mouth)
+	var back_y := tip_y + Vector2(-sx * sa, -sy * ca) * jaw_length
+	segs.append(_seg(tip_y, back_y, "jaw"))
+
+
+func _side_jaws(segs: Array[Dictionary], cx: float, cy: float, sy: float) -> void:
+	# sy: arah ke dalam meja (+1 selatan, -1 utara).
+	var half_mouth := side_pocket_mouth * 0.5
+	var ang := deg_to_rad(side_jaw_angle_deg)
+	var sa := sin(ang)
+	var ca := cos(ang)
+	for s in [-1.0, 1.0]:
+		var tip := Vector2(cx + s * half_mouth, cy)
+		var back := tip + Vector2(s * sa, -sy * ca) * jaw_length
+		segs.append(_seg(tip, back, "jaw"))

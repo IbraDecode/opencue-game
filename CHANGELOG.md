@@ -26,7 +26,15 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
   physics laboratory visual di `game/physics_lab/`, dan suite
   regresi `tests/physics/run_tests.gd` (11 pengujian, lulus).
 
-Catatan kejujuran: fisika Phase 1 masih **prototype dan belum
-dikalibrasi lab** (throw antarbola dan rahang pocket belum dimodelkan);
-gameplay 8-ball, AI, multiplayer, dan backend **belum
+- Fisika Phase 1 dilengkapi: throw antarbola + transfer spin
+  (TP A.14/B.5) dan geometri rahang pocket Diamond berbasis segmen
+  rail+rahang; suite fisika kini 13 pengujian.
+- Phase 2 (prototype): rules engine 8-ball (`game/rules/`, varian
+  terdokumentasi di `docs/03-GAME-RULES.md`) dengan 12 pengujian,
+  dan scene permainan lokal 2 pemain di `game/scenes/game.tscn`
+  (break, aiming + ghost ball, power, spin, ball-in-hand, HUD).
+
+Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
+lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
+terverifikasi headless); AI, multiplayer, dan backend **belum
 diimplementasikan**.

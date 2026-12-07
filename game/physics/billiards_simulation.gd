@@ -9,15 +9,18 @@ extends RefCounted
 ##    (sama dengan literatur Dr. Dave TP B.5/B.6).
 ##  - Spin vertikal (sidespin) meluruh menuju nol pada laju spin_decay
 ##    dan hanya berpengaruh pada pantulan cushion (model Phase 1).
-##  - Tabrakan antarbola: impuls normal elastis-inelastis massa sama
-##    dengan koefisien restitusi e_b. Gesekan tangensial antarbola
-##    ("throw") dan transfer spin saat tabrakan BELUM dimodelkan —
-##    dicatat sebagai keterbatasan Phase 1.
-##  - Cushion: restitusi normal e_c, gesekan tangensial Coulomb berbatas
-##    grip, spin horizontal menjadi stun (0) setelah pantulan,
-##    sidespin dikalikan cushion_spin_retention.
-##  - Pocket: tangkap bola bila pusatnya masuk radius tangkap (model
-##    rahang pocket disederhanakan, lihat PhysicsConfig).
+##  - Tabrakan antarbola: impuls normal dengan restitusi e_b, ditambah
+##    throw gesekan tangensial model TP A.14 Dr. Dave: impuls tangensial
+##    per massa j = min(mu_b * Jn/m, |slip_t|/7), slip_t termasuk efek
+##    sidespin permukaan bola; besaran ini juga mentransfer spin
+##    vertikal antarbola (delta_omega_z = -sign(slip_t) * j * 2.5/R,
+##    konsisten dengan TP B.5: 5*mu_b*(1+e)*v/(4R) pada hitungan langsung).
+##  - Cushion & rahang pocket: segmen garis (rail terpotong di mulut
+##    pocket + segmen rahang bersudut muka Diamond). Pantulan memakai
+##    restitusi normal e_c, gesekan tangensial Coulomb berbatas grip,
+##    spin horizontal menjadi stun (0), sidespin dikalikan retensi.
+##  - Pocket: tangkap bola bila pusatnya masuk radius tangkap lubang
+##    setelah resolusi segmen (rahang dapat memantulkan bola keluar).
 ## Semua langkah memakai substep tetap dari PhysicsConfig sehingga
 ## hasil identik untuk input identik (deterministik, anti-tunneling).
 
@@ -27,10 +30,12 @@ var events: Array[Dictionary] = []
 var time: float = 0.0
 
 var _accumulator: float = 0.0
+var _segments: Array[Dictionary] = []
 
 
 func _init(p_config: PhysicsConfig = null) -> void:
 	config = p_config if p_config != null else PhysicsConfig.new()
+	_segments = config.cushion_segments()
 
 
 func add_ball(p_id: int, p_position: Vector2, p_velocity: Vector2 = Vector2.ZERO,
@@ -143,10 +148,10 @@ func _substep() -> void:
 			b.position += b.velocity * dt
 	for b in balls:
 		if b.active:
-			_check_pocket(b)
+			_resolve_cushion_segments(b)
 	for b in balls:
 		if b.active:
-			_resolve_cushions(b)
+			_check_pocket(b)
 	_resolve_ball_collisions()
 	for b in balls:
 		if b.active:
@@ -208,25 +213,25 @@ func _check_pocket(b: BallState) -> void:
 			return
 
 
-func _resolve_cushions(b: BallState) -> void:
+func _resolve_cushion_segments(b: BallState) -> void:
 	var r := config.ball_radius
-	var w := config.table_width
-	var h := config.table_height
-	if b.position.x < r:
-		b.position.x = r
-		_bounce_off_cushion(b, Vector2.RIGHT)
-	if b.position.x > w - r:
-		b.position.x = w - r
-		_bounce_off_cushion(b, Vector2.LEFT)
-	if b.position.y < r:
-		b.position.y = r
-		_bounce_off_cushion(b, Vector2.DOWN)
-	if b.position.y > h - r:
-		b.position.y = h - r
-		_bounce_off_cushion(b, Vector2.UP)
+	for seg in _segments:
+		var a: Vector2 = seg["a"]
+		var ab: Vector2 = seg["b"] - a
+		var len2 := ab.length_squared()
+		var t := 0.0
+		if len2 > 0.0000001:
+			t = clampf((b.position - a).dot(ab) / len2, 0.0, 1.0)
+		var closest := a + ab * t
+		var delta := b.position - closest
+		var dist := delta.length()
+		if dist < r and dist > 0.000001:
+			var n := delta / dist
+			b.position = closest + n * r
+			_bounce_off_cushion(b, n, str(seg.get("kind", "cushion")))
 
 
-func _bounce_off_cushion(b: BallState, n_inward: Vector2) -> void:
+func _bounce_off_cushion(b: BallState, n_inward: Vector2, kind: String = "cushion") -> void:
 	var vn_signed := b.velocity.dot(n_inward)
 	if vn_signed >= 0.0:
 		return
@@ -250,7 +255,7 @@ func _bounce_off_cushion(b: BallState, n_inward: Vector2) -> void:
 	# Bola rolling biasanya rebound dengan stun (spin horizontal hilang).
 	b.spin = Vector3(0.0, 0.0, spin_z_after)
 	events.append({
-		"type": "cushion", "time": time, "ball_id": b.id,
+		"type": kind, "time": time, "ball_id": b.id,
 		"normal": n_inward, "position": b.position,
 		"speed_in": speed_before,
 	})
@@ -281,11 +286,28 @@ func _resolve_ball_collisions() -> void:
 				var impulse := -(1.0 + e) * vrel * 0.5
 				b.velocity += n * impulse
 				a.velocity -= n * impulse
+				# Throw: gesekan tangensial antarbola (TP A.14).
+				# slip_t = kecepatan permukaan tangensial relatif pada
+				# titik kontak, termasuk kontribusi sidespin (omega_z).
+				var tangent := Vector2(-n.y, n.x)
+				var slip_t := (a.velocity.dot(tangent) + r * a.spin.z
+					- b.velocity.dot(tangent) + r * b.spin.z)
+				var j_fric := config.ball_friction * impulse
+				var j_grip := absf(slip_t) / 7.0
+				var j_throw := minf(j_fric, j_grip)
+				if j_throw > 0.0:
+					var s := _signf(slip_t)
+					a.velocity -= tangent * (s * j_throw)
+					b.velocity += tangent * (s * j_throw)
+					var d_omega_z := -s * j_throw * 2.5 / r
+					a.spin.z += d_omega_z
+					b.spin.z += d_omega_z
 				events.append({
 					"type": "collision", "time": time,
 					"a": a.id, "b": b.id,
 					"position": (a.position + b.position) * 0.5,
 					"impact_speed": -vrel,
+					"throw_impulse": j_throw,
 				})
 
 

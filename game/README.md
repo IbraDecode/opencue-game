@@ -2,22 +2,26 @@
 
 Folder ini adalah root proyek Godot (`game/project.godot`).
 
-## Status saat ini (Phase 1 berlangsung)
+## Status saat ini (Phase 2 prototype berlangsung)
 
-- `project.godot`: konfigurasi minimal Godot 4.x, terverifikasi dapat
-  dibuka headless dengan **Godot 4.7.2.stable.official**.
-- `scenes/main.tscn`: scene utama kosong (Node3D) sebagai titik awal.
-- `physics/`: **prototype simulasi billiard kustom** (`PhysicsConfig`,
-  `BallState`, `BilliardsSimulation`) — gesekan, spin, tabrakan,
-  cushion, pocket; deterministik dengan substep tetap. Belum
-  dikalibrasi lab (konstanta awal dari literatur Dr. Dave).
-- `physics_lab/`: physics laboratory visual (meja + bola dari
-  primitif, demo break shot otomatis).
+- `project.godot`: konfigurasi Godot 4.x; main scene adalah
+  `scenes/game.tscn` (prototype permainan lokal 2 pemain).
+- `scenes/game.tscn` + `gameplay/playable_game.gd`: permainan
+  prototype — rack break, aiming mouse dengan ghost ball, power
+  tahan-lepas, spin (Q/E/R/F), kamera overview/cue (C), HUD teks,
+  ball-in-hand sederhana. Scene terbukti berjalan headless tanpa
+  error; interaksi mouse/visual belum terverifikasi headless.
+- `physics/`: simulasi billiard kustom (`PhysicsConfig`, `BallState`,
+  `BilliardsSimulation`) — gesekan, spin, tabrakan + throw, cushion
+  segmen + rahang pocket; deterministik, belum kalibrasi lab.
+- `rules/eight_ball_rules.gd`: aturan 8-ball varian Phase 2
+  (logika murni, lihat `docs/03-GAME-RULES.md`).
+- `physics_lab/`: laboratorium fisika visual (demo otomatis).
+- `scenes/main.tscn`: scene kosong lama, tidak lagi menjadi main scene.
 - Renderer memakai GL Compatibility agar ringan untuk mobile.
 
-**Belum ada** gameplay 8-ball yang bisa dimainkan — itu Phase 2
-menurut `docs/17-ROADMAP.md`. Uji fisika: `tools/run-physics-tests.sh`
-dari root repositori.
+Uji regresi dari root repositori: `tools/run-physics-tests.sh`
+dan `tools/run-rules-tests.sh`.
 
 ## Cara membuka
 
