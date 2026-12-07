@@ -25,9 +25,10 @@ berarti dicantumkan di masterplan tetapi belum ditulis.
 | `16-OPEN-SOURCE.md` | Tata kelola open-source rinci | Direncanakan (ringkasan di `CONTRIBUTING.md`) |
 | `17-ROADMAP.md` | Roadmap phase dan kriteria selesai | Ada |
 | `18-RELEASE.md` | Proses rilis | Direncanakan |
+| `PLAYTEST.md` | Panduan playtest manusia Phase 2/3: kontrol, tujuan, checklist, formulir laporan, dan skenario kalibrasi | Ada |
 | `RESEARCH.md` | **Bukti riset**: lisensi & versi terverifikasi | Ada |
 | `TEAM.md` | Struktur tim manusia dan agent | Ada |
-| `ADR/` | Catatan keputusan arsitektur | Ada (0001) |
+| `ADR/` | Catatan keputusan arsitektur | Ada (0001, 0002) |
 
 Aturan mainnya ada di `../AGENTS.md`. Dokumen riset adalah bukti bahwa
 klaim di dokumen lain bukan karangan: bila sebuah fakta tidak tercatat
