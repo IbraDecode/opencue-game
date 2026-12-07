@@ -1,0 +1,16 @@
+* text=auto eol=lf
+
+# Biner — jangan dinormalisasi barisnya
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.blend binary
+*.wav binary
+*.ogg binary
+*.mp3 binary
+*.zip binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary

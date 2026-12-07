@@ -1,0 +1,33 @@
+# Godot
+.godot/
+*.translation
+export_presets.cfg
+*.tmp
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~
+
+# Rahasia & lingkungan
+.env
+.env.*
+!.env.example
+
+# Go (backend direncanakan)
+bin/
+*.exe
+*.test
+coverage.out
+
+# Node (website/alat direncanakan)
+node_modules/
+dist/
+
+# Python (alat bantu)
+__pycache__/
+*.pyc
+.venv/

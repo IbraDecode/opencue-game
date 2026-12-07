@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Validasi fondasi repositori OpenCue (Phase 0).
+# Memastikan berkas wajib ada dan aturan dasar (termasuk tanda tangan
+# resmi) terpenuhi. Dipakai oleh CI dan kontributor secara lokal.
+set -u
+
+gagal=0
+
+wajib=(
+  "README.md"
+  "LICENSE"
+  "AGENTS.md"
+  "CLAUDE.md"
+  "GEMINI.md"
+  "CONTRIBUTING.md"
+  "CODE_OF_CONDUCT.md"
+  "SECURITY.md"
+  "CHANGELOG.md"
+  "ROADMAP.md"
+  "docs/README.md"
+  "docs/00-PRODUCT-VISION.md"
+  "docs/01-MASTER-PLAN.md"
+  "docs/04-PHYSICS-ENGINE.md"
+  "docs/05-GAME-ARCHITECTURE.md"
+  "docs/06-MULTIPLAYER.md"
+  "docs/07-BACKEND.md"
+  "docs/08-AI-SYSTEM.md"
+  "docs/11-TECH-STACK.md"
+  "docs/14-TESTING.md"
+  "docs/17-ROADMAP.md"
+  "docs/RESEARCH.md"
+  "docs/TEAM.md"
+  "docs/ADR/0001-godot-dan-fisika-kustom.md"
+  "game/project.godot"
+  "game/scenes/main.tscn"
+  "game/README.md"
+  "server/README.md"
+  "backend/README.md"
+  "assets/ASSET-REGISTRY.md"
+  "tests/README.md"
+  "assets/README.md"
+  ".opencode/skills/opencue-physics/SKILL.md"
+  ".opencode/skills/opencue-architecture/SKILL.md"
+  ".opencode/skills/opencue-git-workflow/SKILL.md"
+  ".opencode/agents/physics-engineer.md"
+  ".github/workflows/ci.yml"
+  ".github/pull_request_template.md"
+)
+
+for f in "${wajib[@]}"; do
+  if [ ! -f "$f" ]; then
+    echo "HILANG: $f"
+    gagal=1
+  fi
+done
+
+# Tanda tangan resmi wajib ada di berkas kunci.
+for f in "README.md" "LICENSE" "AGENTS.md"; do
+  if [ -f "$f" ] && ! grep -q "Anomalyid By Ibra Ramdan" "$f"; then
+    echo "TANDA TANGAN TIDAK ADA di: $f"
+    gagal=1
+  fi
+done
+
+# Setiap agent kustom OpenCode wajib memiliki description (frontmatter V2).
+for f in .opencode/agents/*.md; do
+  [ -f "$f" ] || continue
+  if ! grep -q "^description:" "$f"; then
+    echo "AGENT TANPA description: $f"
+    gagal=1
+  fi
+done
+
+# Setiap skill wajib memiliki description (frontmatter V2).
+for f in .opencode/skills/*/SKILL.md; do
+  [ -f "$f" ] || continue
+  if ! grep -q "^description:" "$f"; then
+    echo "SKILL TANPA description: $f"
+    gagal=1
+  fi
+done
+
+if [ "$gagal" -eq 0 ]; then
+  echo "OK: validasi fondasi lulus (${#wajib[@]} berkas wajib terpenuhi)."
+else
+  echo "GAGAL: validasi fondasi menemukan masalah di atas."
+fi
+
+exit "$gagal"

@@ -1,0 +1,18 @@
+; Engine configuration file.
+; Proyek OpenCue (game client Godot).
+; Kerangka awal Phase 0 — dibuat dan diverifikasi dapat dibuka headless
+; dengan Godot 4.7.2.stable.official. Belum ada gameplay atau fisika.
+
+config_version=5
+
+[application]
+
+config/name="OpenCue"
+config/description="Open-source billiards game — Anomalyid By Ibra Ramdan"
+run/main_scene="res://scenes/main.tscn"
+config/features=PackedStringArray("4.7", "GL Compatibility")
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
