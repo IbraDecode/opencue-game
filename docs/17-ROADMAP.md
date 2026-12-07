@@ -12,10 +12,13 @@ Pembangunan bertahap per milestone. Setiap phase punya kriteria selesai
   Bukti awal Phase 0: repositori + CI + kerangka Godot yang lolos import
   headless.
 
-## Phase 1 — Physics Prototype
+## Phase 1 — Physics Prototype (BERLANGSUNG)
 
 - Simulasi bola: dinamika, tabrakan, spin, gesekan, cushion, pocket.
-- Physics laboratory dan pengujian regresi.
+  **Prototype selesai** di `game/physics/` + laboratoarium visual di
+  `game/physics_lab/` + 11 pengujian regresi lulus.
+- Belum selesai menuju exit penuh: kalibrasi konstanta dari nilai
+  literatur awal, throw antarbola, dan model rahang pocket.
 - Exit criteria: simulasi dasar tervalidasi dengan regression tests.
 
 ## Phase 2 — Core Gameplay

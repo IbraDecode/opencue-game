@@ -2,16 +2,22 @@
 
 Folder ini adalah root proyek Godot (`game/project.godot`).
 
-## Status saat ini (Phase 0)
+## Status saat ini (Phase 1 berlangsung)
 
 - `project.godot`: konfigurasi minimal Godot 4.x, terverifikasi dapat
-  dibuka headless dengan **Godot 4.7.2.stable.official**
-  (`godot --headless --path game --import --quit`, exit 0).
+  dibuka headless dengan **Godot 4.7.2.stable.official**.
 - `scenes/main.tscn`: scene utama kosong (Node3D) sebagai titik awal.
+- `physics/`: **prototype simulasi billiard kustom** (`PhysicsConfig`,
+  `BallState`, `BilliardsSimulation`) — gesekan, spin, tabrakan,
+  cushion, pocket; deterministik dengan substep tetap. Belum
+  dikalibrasi lab (konstanta awal dari literatur Dr. Dave).
+- `physics_lab/`: physics laboratory visual (meja + bola dari
+  primitif, demo break shot otomatis).
 - Renderer memakai GL Compatibility agar ringan untuk mobile.
 
-**Belum ada** meja, bola, cue, fisika, maupun gameplay. Itu pekerjaan
-Phase 1–2 menurut `docs/17-ROADMAP.md`.
+**Belum ada** gameplay 8-ball yang bisa dimainkan — itu Phase 2
+menurut `docs/17-ROADMAP.md`. Uji fisika: `tools/run-physics-tests.sh`
+dari root repositori.
 
 ## Cara membuka
 

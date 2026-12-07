@@ -1,12 +1,14 @@
 # tests/ — Pengujian
 
-**Status: DIRANCANAKAN. Belum ada test yang berjalan pada Phase 0**
-selain validasi fondasi `./tools/check-foundation.sh` dan import
-headless proyek Godot di CI (`.github/workflows/ci.yml`).
+**Status: suite regresi fisika Phase 1 SUDAH BERJALAN.**
 
-Rencana (Phase 1, lihat `docs/14-TESTING.md`):
+- `tests/physics/run_tests.gd` — 11 pengujian regresi fisika
+  (rolling stop, skid→roll 5/7, restitusi tabrakan, cut 45°, draw
+  shot, cushion, pocket, sidespin, energi, determinisme).
+  Jalankan dari root repositori: `./tools/run-physics-tests.sh`
+  (butuh Godot 4.x; baca `docs/14-TESTING.md`).
+- Ditambah validasi fondasi `./tools/check-foundation.sh` dan import
+  headless di CI (`.github/workflows/ci.yml`).
 
-- `tests/physics/` — pengujian unit dan regresi fisika (tabrakan,
-  gesekan, spin, cushion, pocket).
-- Pengujian aturan permainan, multiplayer, UI, dan performa pada
-  phase-phase berikutnya.
+Berikutnya (phase lanjutan): pengujian aturan permainan (Phase 2),
+multiplayer, UI, dan performa — lihat `docs/14-TESTING.md`.
