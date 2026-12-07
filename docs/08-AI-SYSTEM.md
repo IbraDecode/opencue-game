@@ -133,12 +133,18 @@ latihan atau bantuan dokumentasi — bukan untuk memutuskan tembakan.
   rollout dan memilih skor terbaik; ia tidak mencari pohon beberapa
   giliran, tidak bernegosiasi dengan strategi lawan, dan tidak
   menjamin posisi ideal dua atau tiga tembakan kemudian.
-- **Performa per giliran belum terukur di perangkat.** Biaya rollout
-  per giliran pada perangkat nyata belum diukur; batas kandidat per
-  level adalah pengendalian desain, bukan hasil pengukuran.
-- **Mode Lawan AI masih prototype lokal.** Ia belum melewati jalur
-  `MatchSession`/server-authoritative Phase 5, dan kualitasnya pada
-  playtest manusia adalah bahan penilaian, bukan bukti lulus.
+- **Performa per giliran terukur di desktop, belum di perangkat.**
+  Suite timing (`tests/ai/run_timing_tests.gd`, alat manual) mengukur
+  satu panggilan `choose_shot` pada layout uji di desktop headless
+  sprint ini: Pemula ±1,2 dtk, Normal ±3,6 dtk, Master ±4,9 dtk
+  (kandidat 8/24/32). Angka perangkat mobile **belum terukur**; AI
+  berpikir sinkron sehingga jeda level tinggi terasa — memecah
+  rollout per frame adalah pekerjaan lanjutan berbasis pengukuran.
+- **Mode Lawan AI prototype lokal lewat `MatchSession`.** Tembakan
+  AI kini melewati `begin_shot` sesi yang sama dengan manusia
+  (migrasi sprint ini), tetapi dedicated server/RPC Phase 5 belum
+  ada; kualitasnya pada playtest manusia adalah bahan penilaian,
+  bukan bukti lulus.
 
 ## Kriteria keberterimaan (Phase 4)
 

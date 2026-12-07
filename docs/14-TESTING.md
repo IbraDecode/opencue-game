@@ -53,10 +53,25 @@
   **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
   Suite ini menguji seam `MatchSession` (pemilik tunggal simulasi +
   rules dengan `submit_shot`, gerbang otoritas server ADR 0002).
-  Seam ini **belum terintegrasi ke playable** dan bukan server
-  dedicated Phase 5. Hasil verifikasi pemimpin tim 7 Des 2026:
+  Seam ini kini dipakai playable sebagai pemilik tunggal simulasi +
+  rules lokal setelah migrasi sprint ini, dan bukan server dedicated
+  Phase 5. Hasil verifikasi pemimpin tim 7 Des 2026:
   14 lulus, 0 gagal (termasuk penolakan submit saat ball-in-hand
   pending yang ditambahkan pada integrasi).
+- **Suite integrasi sesi** (`tests/core/run_session_integration_tests.gd`,
+  5 pengujian): ekuivalensi jalur submit vs begin/step/complete,
+  penolakan complete dini & double-begin, planner tidak memutasi
+  snapshot sesi, dan config_version konsisten. Hasil verifikasi
+  pemimpin tim 7 Des 2026: 5 lulus, 0 gagal (dijalankan di CI
+  job `validasi-fisika` lewat `tools/run-session-integration-tests.sh`).
+- **Pengukuran timing AI** (`tests/ai/run_timing_tests.gd`, alat
+  manual via `tools/run-ai-timing.sh`, tidak di CI): mencetak durasi
+  `choose_shot` per level tanpa assertion milidetik. Angka terbaru
+  ada di `docs/08-AI-SYSTEM.md`.
+- **Suite integrasi sesi** (`tests/core/run_session_integration_tests.gd`):
+  **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
+  Suite ini menguji integrasi `MatchSession` pada jalur playable
+  sebagai pemilik tunggal simulasi + rules lokal.
 
 ## Target performa (target engineering — BUKAN hasil terukur)
 

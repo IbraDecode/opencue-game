@@ -1,8 +1,35 @@
 # 06 — Multiplayer
 
-**Status: RANCANGAN (Phase 5). Belum ada implementasi multiplayer.**
-Fitur berikut dirancang sejak awal agar arsitektur client tidak
-mengasumsikan permainan lokal abadi.
+**Status: RANCANGAN (Phase 5). Multiplayer online BELUM berfungsi
+dan dedicated server beserta lapisan RPC Phase 5 BELUM dibangun.**
+Seam `MatchSession` sudah ada dan, setelah migrasi sprint ini,
+dipakai playable sebagai pemilik tunggal simulasi + rules lokal.
+Itu adalah fondasi sesi lokal/replay, bukan multiplayer yang sudah
+berjalan. Fitur berikut dirancang sejak awal agar arsitektur client
+tidak mengasumsikan permainan lokal abadi.
+
+## Status implementasi (jujur)
+
+- **Sudah ada:** seam `MatchSession` sebagai pemilik tunggal satu
+  simulasi dan satu rules untuk satu pertandingan. Setelah migrasi
+  sprint ini, playable memakainya untuk permainan lokal, sehingga
+  jalur tembak lokal tidak lagi tersebar di luar sesi.
+- **Belum dibangun:** dedicated server headless, lobby, dan lapisan
+  RPC Phase 5. Karena itu pertandingan online **belum** dapat
+  dimainkan dan tidak ada klaim multiplayer yang sudah berfungsi.
+- **Parsial:** `config_version` sudah ada untuk menandai konfigurasi
+  pertandingan/replay, tetapi kuantisasi parameter tembakan ke grid
+  tetap **belum** dikerjakan (lihat ADR 0002). Penolakan parameter
+  di luar batas tetap berlaku pada jalur sesi, tanpa mengklaim grid
+  kuantisasi sudah terpasang.
+- **Jalur animasi lokal (`step_frame`):** dipakai playable untuk
+  menampilkan gerak bola per frame pada permainan lokal. Ini jalur
+  visual lokal dan **tidak kompetitif**: hasil pertandingan online
+  tidak boleh ditentukan dari jalur ini.
+- **Jalur kanonik (`submit_shot`):** tembakan dijalankan sampai
+  selesai lewat langkah substep bilangan bulat (`advance_steps`)
+  di dalam `MatchSession`. Jalur inilah yang dirancang sebagai
+  jalur replay/server menurut ADR 0002.
 
 ## Fitur target
 

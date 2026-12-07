@@ -58,9 +58,15 @@ Pembangunan bertahap per milestone. Setiap phase punya kriteria selesai
 
 - Dedicated server, lobby, private room, matchmaking, reconnect,
   validasi server.
-- Gerbang wajib sebelum RPC Phase 5 (audit arsitek): playable
-  bermigrasi penuh ke `MatchSession` (seam sudah ada dan teruji,
-  belum terintegrasi ke playable) dengan jalur tembak kanonik tunggal.
+- Gerbang wajib sebelum RPC Phase 5 (audit arsitek): migrasi playable
+  ke `MatchSession` dengan satu jalur tembak — **SELESAI secara kode
+  pada sprint ini, setelah verifikasi pemimpin tim**. Langkah ini
+  dikerjakan pada sprint ini; pemimpin tim yang menyatakan hasilnya.
+  Setelah migrasi ini playable memakai `MatchSession` sebagai pemilik
+  tunggal simulasi + rules lokal.
+- Langkah berikut Phase 5: dedicated server headless + lobby di atas
+  adapter sesi. Dedicated server, lobby, dan RPC **belum dibangun**;
+  exit criteria di bawah belum terpenuhi.
 - Exit criteria: pertandingan online stabil dan tervalidasi server.
 
 ## Phase 6 — Backend Ecosystem
