@@ -68,6 +68,15 @@ wajib=(
   "docs/PLAYTEST.md"
   "docs/ADR/0002-replay-kanonik-dan-otoritas-server.md"
   ".opencode/agents/server-engineer.md"
+  "game/ai/shot_planner.gd"
+  "game/core/match_session.gd"
+  "game/physics/rack_layout.gd"
+  "tests/ai/run_ai_tests.gd"
+  "tests/ai/run_ai_edge_tests.gd"
+  "tests/core/run_match_session_tests.gd"
+  "tools/run-ai-tests.sh"
+  "tools/run-ai-edge-tests.sh"
+  "tools/run-core-tests.sh"
 )
 
 for f in "${wajib[@]}"; do

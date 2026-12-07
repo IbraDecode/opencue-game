@@ -62,6 +62,19 @@ jobs:
         run: |
           chmod +x tools/run-rules-tests.sh
           ./tools/run-rules-tests.sh
+      - name: Jalankan suite AI planner
+        env:
+          GODOT_BIN: /tmp/godot/Godot_v4.7.2-stable_linux.x86_64
+        run: |
+          chmod +x tools/run-ai-tests.sh tools/run-ai-edge-tests.sh
+          ./tools/run-ai-tests.sh
+          ./tools/run-ai-edge-tests.sh
+      - name: Jalankan suite MatchSession
+        env:
+          GODOT_BIN: /tmp/godot/Godot_v4.7.2-stable_linux.x86_64
+        run: |
+          chmod +x tools/run-core-tests.sh
+          ./tools/run-core-tests.sh
 
   validasi-backend:
     name: validasi-backend

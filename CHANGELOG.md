@@ -47,8 +47,25 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
   pemimpin tim pada 7 Desember 2026.
 - ADR 0002: jalur replay kanonik `advance_steps` dan otoritas
   server sebagai arah Phase 5 (belum diimplementasikan).
+- Phase 4 (prototype AI): `ShotPlanner` — kontrak
+  `choose_shot(balls, legal_targets, level 1–6, shot_seed)` dengan
+  kandidat ghost ball per pocket dan safety shot, skor rollout
+  memakai engine fisika yang sama, error bidik deterministik per
+  level, dan batas kandidat per level (lihat `docs/08-AI-SYSTEM.md`).
+  Suite AI di `tests/ai/` ditambahkan sprint ini; hasil verifikasi
+  dinyatakan oleh pemimpin tim.
+- Seam `MatchSession` (ADR 0002): pemilik tunggal simulasi + rules
+  dengan `submit_shot`, dengan suite
+  `tests/core/run_match_session_tests.gd` yang ditambahkan sprint
+  ini. Seam ini **belum terintegrasi ke playable** dan bukan server
+  Phase 5.
+- Mode **Lawan AI** (prototype): tombol di menu utama beserta
+  pilihan kesulitan Pemula/Mudah/Normal/Sulit/Pakar/Master, memakai
+  `ShotPlanner` pada giliran AI (lihat `docs/PLAYTEST.md`).
 
 Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
 lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
-terverifikasi headless); AI, multiplayer, dan backend **belum
-diimplementasikan**.
+terverifikasi headless); AI kini ada sebagai **prototype Phase 4
+sprint ini, belum produksi**, `MatchSession` masih seam yang belum
+terintegrasi ke playable, dan multiplayer serta domain backend
+**belum diimplementasikan**.
