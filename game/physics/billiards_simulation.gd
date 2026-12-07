@@ -31,11 +31,13 @@ var time: float = 0.0
 
 var _accumulator: float = 0.0
 var _segments: Array[Dictionary] = []
+var _pockets: Array[Vector2] = []
 
 
 func _init(p_config: PhysicsConfig = null) -> void:
 	config = p_config if p_config != null else PhysicsConfig.new()
 	_segments = config.cushion_segments()
+	_pockets = config.pocket_positions()
 
 
 func add_ball(p_id: int, p_position: Vector2, p_velocity: Vector2 = Vector2.ZERO,
@@ -157,10 +159,12 @@ func _substep() -> void:
 	for b in balls:
 		if b.active:
 			_resolve_cushion_segments(b)
+	# ADR 0002: resolusi tabrakan bola mendahului pemeriksaan pocket
+	# dalam substep yang sama.
+	_resolve_ball_collisions()
 	for b in balls:
 		if b.active:
 			_check_pocket(b)
-	_resolve_ball_collisions()
 	for b in balls:
 		if b.active:
 			_check_settled(b)
@@ -209,7 +213,7 @@ func _integrate_cloth(b: BallState, dt: float) -> void:
 
 
 func _check_pocket(b: BallState) -> void:
-	for p in config.pocket_positions():
+	for p in _pockets:
 		if b.position.distance_to(p) <= config.pocket_capture_radius:
 			b.active = false
 			b.pocketed = true

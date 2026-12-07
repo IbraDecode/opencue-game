@@ -14,15 +14,35 @@ extends Node3D
 ## belakang menu. Pada mode AI, Pemain 2 dikendalikan ShotPlanner
 ## (game/ai/shot_planner.gd, kontrak choose_shot) lewat fase
 ## AI_THINKING dan jalur tembakan yang sama dengan manusia.
-## Seluruh gerak berasal dari BilliardsSimulation; seluruh keputusan
-## aturan berasal dari EightBallRules (ringkasan tembakan dibangun
-## dari event simulasi). Bukan multiplayer (Phase 5).
+## Seluruh gerak dan keputusan aturan berasal dari MatchSession
+## (game/core/match_session.gd) sebagai pemilik tunggal simulasi dan
+## rules: gameplay hanya mengirim parameter tembakan lewat
+## begin_shot(), memajukan langkah lewat step_frame(), menyelesaikan
+## tembakan lewat complete_shot(), dan membaca snapshot sesi untuk
+## visual/HUD. Bukan multiplayer jaringan (Phase 5 menyusul).
 
 enum Phase { AIMING, ROLLING, BALL_IN_HAND, GAME_OVER, AI_THINKING }
 
 var _config: PhysicsConfig
+## Satu-satunya pemilik state pertandingan (simulasi + rules).
+## Gameplay tidak pernah menulis langsung ke BallState milik sesi;
+## semua mutasi lewat begin_shot/step_frame/complete_shot/
+## place_cue_ball/reset_match pada objek ini.
+var _session: MatchSession
+## Referensi BACA ke simulasi milik _session (dipasang ulang di
+## _setup_rack setelah reset_match). Dipakai hanya untuk membaca
+## posisi/kecepatan bola bagi sinkronisasi node, bidikan, kamera,
+## dan pencarian spot lokal; penulisan ke state bola hanya lewat
+## sesi, tidak lewat alias ini.
 var _sim: BilliardsSimulation
-var _rules: EightBallRules
+## Posisi pratinjau visual bola putih saat ball-in-hand manusia.
+## Hanya menggerakkan node MeshInstance3D; posisi sim tidak diubah
+## sampai klik memanggil _session.place_cue_ball().
+var _cue_preview_pos: Vector2 = Vector2.ZERO
+## True bila giliran AI berhenti karena penempatan/tembakan ditolak
+## sesi. Mencegah _physics_process mengulang percobaan AI tanpa henti;
+## pesan error sesi tetap terlihat di HUD.
+var _ai_blocked: bool = false
 var _nodes: Dictionary = {}
 var _phase: int = Phase.AIMING
 var _charging: bool = false
@@ -30,8 +50,6 @@ var _charge: float = 0.0
 var _charge_dir: float = 1.0
 var _aim_dir: Vector2 = Vector2.RIGHT
 var _strike_offset: Vector2 = Vector2.ZERO
-var _shot_start_event: int = 0
-var _is_break: bool = true
 var _cam_mode: int = 0
 var _camera: Camera3D
 var _hud: Label
@@ -70,9 +88,6 @@ const AI_LEVEL_NAMES: Array[String] = [
 ]
 const AI_THINK_DELAY := 0.7
 
-const RACK: Array = [
-	[1], [10, 2], [3, 8, 14], [9, 4, 15, 5], [6, 13, 7, 12, 11],
-]
 const SOLID_COLORS: Array[Color] = [
 	Color(0.95, 0.80, 0.15), Color(0.15, 0.30, 0.85), Color(0.85, 0.15, 0.15),
 	Color(0.55, 0.20, 0.70), Color(0.90, 0.45, 0.10), Color(0.12, 0.60, 0.25),
@@ -82,7 +97,7 @@ const SOLID_COLORS: Array[Color] = [
 
 func _ready() -> void:
 	_config = PhysicsConfig.new()
-	_rules = EightBallRules.new()
+	_session = MatchSession.new(_config)
 	_build_environment()
 	_build_balls()
 	_build_helpers()
@@ -94,15 +109,16 @@ func _ready() -> void:
 func _physics_process(delta: float) -> void:
 	# Simulasi tetap berjalan/digambar walau menu terbuka; menu hanya
 	# memblokir bidikan, charge, dan tembakan dari input pemain.
-	if _phase == Phase.ROLLING and _sim != null:
-		_sim.advance(minf(delta, 0.05))
+	if _phase == Phase.ROLLING and _session != null:
+		var settled := bool(_session.step_frame(minf(delta, 0.05)))
 		_sync_nodes()
 		_rotate_balls_visual(delta)
-		if _sim.all_settled():
+		if settled:
 			_finish_shot()
 	# Giliran AI: hitung mundur singkat (~0,7 detik) lalu tembak lewat
-	# ShotPlanner. Timer berhenti selama menu terbuka (mis. Esc).
-	if _phase == Phase.AI_THINKING and not _menu_open:
+	# ShotPlanner. Timer berhenti selama menu terbuka (mis. Esc) dan
+	# saat AI terblokir oleh penolakan sesi (_ai_blocked).
+	if _phase == Phase.AI_THINKING and not _menu_open and not _ai_blocked:
 		_ai_think_timer -= delta
 		if _ai_think_timer <= 0.0:
 			_execute_ai_shot()
@@ -134,10 +150,11 @@ func _unhandled_input(event: InputEvent) -> void:
 		if not mp.is_finite():
 			return
 		if _phase == Phase.BALL_IN_HAND:
-			var cue := _sim.get_ball(0)
-			if cue != null:
-				cue.position = _clamp_free_pos(mp, 0)
-				_sync_nodes()
+			# Hanya node pratinjau yang bergerak; posisi sim tidak
+			# ditulis. Penempatan resmi terjadi saat klik lewat
+			# _session.place_cue_ball().
+			_cue_preview_pos = _clamp_free_pos(mp, 0)
+			_show_cue_preview()
 		elif _phase == Phase.AIMING and not _charging:
 			var cue2 := _sim.get_ball(0)
 			if cue2 != null:
@@ -148,8 +165,25 @@ func _unhandled_input(event: InputEvent) -> void:
 		var mb := event as InputEventMouseButton
 		if mb.button_index == MOUSE_BUTTON_LEFT:
 			if _phase == Phase.BALL_IN_HAND and mb.pressed:
-				_phase = Phase.AIMING
-				_message = "Bola di tangan ditempatkan. Bidik lalu tembak."
+				var mp_click := _mouse_table_pos(mb.position)
+				if not mp_click.is_finite():
+					_message = "Penempatan bola putih ditolak: posisi mouse di luar meja."
+					return
+				var target_pos := _clamp_free_pos(mp_click, 0)
+				_cue_preview_pos = target_pos
+				_show_cue_preview()
+				if _session == null:
+					_message = "Penempatan bola putih ditolak: sesi pertandingan belum tersedia."
+					return
+				var placed: Dictionary = _session.place_cue_ball(target_pos)
+				if bool(placed.get("ok", false)):
+					_phase = Phase.AIMING
+					_message = "Bola di tangan ditempatkan. Bidik lalu tembak."
+					_sync_nodes()
+				else:
+					# Tetap BALL_IN_HAND; tampilkan alasan resmi sesi.
+					_message = "Penempatan bola putih ditolak: %s" % str(
+						placed.get("error", "posisi tidak sah"))
 			elif _phase == Phase.AIMING:
 				if mb.pressed:
 					_begin_charge()
@@ -207,24 +241,35 @@ func _shoot() -> void:
 
 
 ## Jalur tembakan bersama manusia dan AI: parameter eksplisit
-## (direction/speed/strike_offset), lalu cue_strike, pencatatan
-## _shot_start_event, dan fase ROLLING yang sama persis.
+## (direction/speed/strike_offset) diserahkan ke sesi lewat
+## begin_shot(). Sesi yang memvalidasi dan memukul bola; bila
+## ditolak, error resmi sesi tampil di HUD dan fase tidak masuk
+## ROLLING. Bila diterima, fase ROLLING memajukan sesi lewat
+## step_frame() sampai settled lalu complete_shot().
 func _shoot_with(direction: Vector2, speed: float, offset: Vector2) -> bool:
-	var struck := false
-	if _sim != null and _sim.cue_strike(0, direction, speed, offset):
-		_shot_start_event = _sim.events.size()
-		_phase = Phase.ROLLING
-		_message = "Bola meluncur..."
-		struck = true
 	_charge = 0.0
-	return struck
+	if _session == null:
+		_message = "Tembakan ditolak: sesi pertandingan belum tersedia."
+		return false
+	var begun: Dictionary = _session.begin_shot({
+		"direction": direction,
+		"speed": speed,
+		"strike_offset": offset,
+	})
+	if not bool(begun.get("ok", false)):
+		_message = "Tembakan ditolak: %s" % str(
+			begun.get("error", "parameter tembakan tidak sah"))
+		return false
+	_phase = Phase.ROLLING
+	_message = "Bola meluncur..."
+	return true
 
 
 ## True bila giliran saat ini milik AI: mode AI aktif, Pemain 2 yang
 ## bermain menurut rules, dan pertandingan belum selesai.
 func _is_ai_turn() -> bool:
-	return _mode_ai and _rules != null and _rules.current_player == 2 \
-		and not _rules.game_over
+	return _mode_ai and _session != null and _session.current_player_id() == 2 \
+		and not _session.is_game_over()
 
 
 func _ai_level_name() -> String:
@@ -237,6 +282,7 @@ func _ai_level_name() -> String:
 ## terblokir oleh guard fase AIMING yang sudah ada.
 func _begin_ai_turn() -> void:
 	_phase = Phase.AI_THINKING
+	_ai_blocked = false
 	_ai_think_timer = AI_THINK_DELAY
 	_charging = false
 	_charge = 0.0
@@ -268,27 +314,42 @@ func _get_shot_planner() -> RefCounted:
 	return null
 
 
-## Eksekusi satu tembakan AI: klon bola lewat duplicate_state(),
-## legal_targets() rules, level dari OptionButton, dan seed
-## _ai_shot_count yang kemudian dinaikkan.
+## Eksekusi satu tembakan AI: snapshot bola dari sesi, legal_targets
+## sesi, level dari OptionButton, dan seed _ai_shot_count yang
+## kemudian dinaikkan. Bila ShotPlanner ada, tembakannya wajib lewat
+## sesi (begin_shot di _shoot_with); tembakan cadangan defensif hanya
+## dipakai bila planner tidak ada / hasilnya kosong.
 func _execute_ai_shot() -> void:
 	if not _is_ai_turn():
 		if _phase == Phase.AI_THINKING:
 			_phase = Phase.AIMING
+			_ai_blocked = false
 		return
-	if _sim == null:
+	if _session == null:
+		_phase = Phase.AI_THINKING
+		_ai_blocked = true
+		_message = "AI terhenti: sesi pertandingan belum tersedia."
 		return
-	var cloned_balls: Array = []
-	for b in _sim.balls:
-		cloned_balls.append(b.duplicate_state())
+	# Ball-in-hand yang masih tertunda di sesi harus ditempatkan dulu
+	# lewat place_cue_ball; begin_shot akan menolak tembakan selama
+	# pending. Jalur normal menempatkannya di _finish_shot, cabang ini
+	# hanya untuk masuk AI dari menu di tengah ball-in-hand.
+	if _session.has_ball_in_hand_pending():
+		if _place_cue_for_ai():
+			_begin_ai_turn()
+		else:
+			_phase = Phase.AI_THINKING
+			_ai_blocked = true
+		return
+	var snapshot := _session.snapshot_balls()
 	var planner := _get_shot_planner()
 	var direction := Vector2.RIGHT
 	var speed := 3.0
 	var offset := Vector2.ZERO
 	var used_planner := false
 	if planner != null:
-		var shot_raw: Variant = planner.call("choose_shot", cloned_balls,
-			_rules.legal_targets(), _ai_level, _ai_shot_count)
+		var shot_raw: Variant = planner.call("choose_shot", snapshot,
+			_session.legal_targets(), _ai_level, _ai_shot_count, _session.config)
 		var shot: Dictionary = shot_raw if shot_raw is Dictionary else {}
 		_ai_shot_count += 1
 		if not shot.is_empty():
@@ -320,10 +381,14 @@ func _execute_ai_shot() -> void:
 		else:
 			_message = "AI menembak (cadangan sederhana)..."
 	else:
-		# cue_strike gagal (mis. cue tidak aktif): kembali ke fase
-		# berpikir agar tidak terjebak; pesannya tetap jujur.
-		_begin_ai_turn()
-		_message = "AI berpikir..."
+		# begin_shot menolak tembakan (pesan error sesi sudah terisi
+		# _message oleh _shoot_with). Berhenti di AI_THINKING tanpa
+		# mengulang percobaan agar error tetap terlihat, bukan loop
+		# senyap lewat _begin_ai_turn().
+		_phase = Phase.AI_THINKING
+		_ai_blocked = true
+		if _message == "":
+			_message = "AI terhenti: tembakan ditolak sesi pertandingan."
 
 
 ## Arah cadangan ke bola target legal terdekat dari bola putih;
@@ -334,7 +399,8 @@ func _fallback_ai_direction() -> Vector2:
 		return Vector2.RIGHT
 	var best: BallState = null
 	var best_dist := INF
-	for tid in _rules.legal_targets():
+	var targets: Array = _session.legal_targets() if _session != null else []
+	for tid in targets:
 		var tb := _sim.get_ball(int(tid))
 		if tb == null or not tb.active:
 			continue
@@ -354,19 +420,27 @@ func _fallback_ai_direction() -> Vector2:
 ## garis dari target legal terdekat menjauh dari pocket terdekat
 ## target itu, sejauh ~0,35 m dari target (di belakang target
 ## terhadap pocket tujuannya), lalu di-clamp bebas dengan
-## _clamp_free_pos/_find_free_spot yang sudah ada.
-func _place_cue_for_ai() -> void:
-	var cue := _sim.get_ball(0)
+## _clamp_free_pos. Penempatan resmi SELALU lewat
+## _session.place_cue_ball(); bila kandidat pertama ditolak sesi,
+## spot bebas lokal (_find_free_spot pembaca _sim) dicoba sekali lagi.
+## Mengembalikan true bila sesi menerima salah satu kandidat. Bila
+## tetap gagal, _message berisi error sesi dan pemanggil berhenti di
+## AI_THINKING (tidak mengulang tanpa henti).
+func _place_cue_for_ai() -> bool:
+	if _session == null:
+		_message = "AI tidak dapat menempatkan bola putih: sesi pertandingan belum tersedia."
+		return false
+	if not _session.has_ball_in_hand_pending():
+		return true
+	var cue := _sim.get_ball(0) if _sim != null else null
 	if cue == null:
-		return
-	cue.active = true
-	cue.pocketed = false
-	cue.velocity = Vector2.ZERO
-	cue.spin = Vector3.ZERO
+		_message = "AI tidak dapat menempatkan bola putih: bola cue tidak ada di sesi."
+		return false
 	var spot := Vector2(_config.table_width * 0.25, _config.table_height * 0.5)
 	var target: BallState = null
 	var best_dist := INF
-	for tid in _rules.legal_targets():
+	var targets: Array = _session.legal_targets()
+	for tid in targets:
 		var tb := _sim.get_ball(int(tid))
 		if tb == null or not tb.active:
 			continue
@@ -386,91 +460,94 @@ func _place_cue_for_ai() -> void:
 		if away.length() < 0.000001:
 			away = Vector2.RIGHT
 		spot = target.position + away.normalized() * 0.35
-	cue.position = _find_free_spot(0, [_clamp_free_pos(spot, 0)])
-	_sync_nodes()
+	var candidate := _clamp_free_pos(spot, 0)
+	var placed: Dictionary = _session.place_cue_ball(candidate)
+	if bool(placed.get("ok", false)):
+		_sync_nodes()
+		return true
+	var last_error := str(placed.get("error", "posisi tidak sah"))
+	var fallback_spot := _find_free_spot(0, [candidate])
+	if fallback_spot != candidate:
+		var placed_retry: Dictionary = _session.place_cue_ball(fallback_spot)
+		if bool(placed_retry.get("ok", false)):
+			_sync_nodes()
+			return true
+		last_error = str(placed_retry.get("error", last_error))
+	_message = "AI tidak dapat menempatkan bola putih: %s" % last_error
+	return false
 
 
+## Penyelesaian tembakan: tipis, sepenuhnya lewat sesi.
+## complete_shot() mengevaluasi rules di dalam sesi (termasuk respot
+## bola 8 dan flag ball-in-hand internal), jadi gameplay tidak lagi
+## membangun ringkasan event, tidak memanggil evaluate_shot, dan
+## tidak menempatkan ulang bola apa pun sendiri.
 func _finish_shot() -> void:
-	var pocketed_ids: Array = []
-	var cue_pocketed := false
-	var first_hit := 0
-	var first_hit_seen := false
-	var rail_after := false
-	for idx in range(_shot_start_event, _sim.events.size()):
-		var e: Dictionary = _sim.events[idx]
-		var t := str(e.get("type", ""))
-		if t == "pocket":
-			var bid := int(e.get("ball_id", -1))
-			if bid == 0:
-				cue_pocketed = true
-			elif bid > 0:
-				pocketed_ids.append(bid)
-		elif t == "collision":
-			var a := int(e.get("a", -1))
-			var b := int(e.get("b", -1))
-			if not first_hit_seen and (a == 0 or b == 0):
-				first_hit = b if a == 0 else a
-				first_hit_seen = true
-		elif t == "cushion" or t == "jaw":
-			if first_hit_seen:
-				rail_after = true
-	var summary := {
-		"pocketed_ids": pocketed_ids,
-		"cue_pocketed": cue_pocketed,
-		"first_hit_id": first_hit,
-		"rail_after_contact": rail_after,
-		"is_break": _is_break,
-	}
-	var result: Dictionary = _rules.evaluate_shot(summary)
-	_is_break = false
+	if _session == null:
+		return
+	var done: Dictionary = _session.complete_shot()
+	if not bool(done.get("ok", false)):
+		# Belum settled (atau sesi menolak penyelesaian): abaikan
+		# panggilan ini; fase tetap ROLLING dan _physics_process akan
+		# memanggil step_frame/complete_shot lagi frame berikutnya.
+		return
+	var result: Dictionary = done.get("result", {})
+	# Dibaca dari sesi sesuai kontrak; keputusan rules (termasuk
+	# respot pada break) sudah diterapkan sesi di complete_shot.
+	var _shot_was_break := bool(done.get("is_break", false))
 	# Spin tidak diwariskan antar-tembakan/pemain (fairness hotseat).
 	_strike_offset = Vector2.ZERO
 	_message = str(result.get("message", ""))
-	if bool(result.get("respot_eight", false)):
-		_respot_eight()
 	if bool(result.get("game_over", false)):
 		_phase = Phase.GAME_OVER
 	elif bool(result.get("ball_in_hand", false)) and _is_ai_turn():
-		# Ball-in-hand untuk AI ditempatkan otomatis, bukan fase
-		# BALL_IN_HAND manusia, lalu AI berpikir dan menembak.
-		_place_cue_for_ai()
-		_begin_ai_turn()
+		# Ball-in-hand untuk AI ditempatkan otomatis lewat sesi,
+		# bukan fase BALL_IN_HAND manusia, lalu AI berpikir dan
+		# menembak. Bila sesi menolak kedua kandidat, berhenti di
+		# AI_THINKING terblokir dengan error yang terlihat.
+		if _place_cue_for_ai():
+			_begin_ai_turn()
+		else:
+			_phase = Phase.AI_THINKING
+			_ai_blocked = true
 	elif bool(result.get("ball_in_hand", false)):
 		_phase = Phase.BALL_IN_HAND
-		_activate_cue_placement()
 	elif _is_ai_turn():
 		_begin_ai_turn()
 	else:
 		_phase = Phase.AIMING
 	_sync_nodes()
+	if _phase == Phase.BALL_IN_HAND:
+		# Setelah sync resmi sesi, node bola putih ditampilkan
+		# sebagai pratinjau visual pada posisi awalnya tanpa
+		# mengubah state sim sama sekali.
+		_begin_cue_preview()
 
 
-func _respot_eight() -> void:
-	var b := _sim.get_ball(8)
-	if b == null:
+## Tampilkan node bola putih sebagai pratinjau ball-in-hand manusia:
+## posisi sim saat ini bila cue aktif, selain itu spot kepala bebas
+## (hasil pencarian lokal pembaca _sim) sebagai titik awal gerak
+## mouse. Fungsi ini hanya menulis node visual, tidak pernah
+## menulis state bola di sesi.
+func _begin_cue_preview() -> void:
+	var cue := _sim.get_ball(0) if _sim != null else null
+	if cue != null and cue.active:
+		_cue_preview_pos = cue.position
+	else:
+		_cue_preview_pos = _find_free_spot(0, [Vector2(
+			_config.table_width * 0.25, _config.table_height * 0.5)])
+	_show_cue_preview()
+
+
+## Gerakkan node bola putih ke posisi pratinjau saat ini. Visual
+## saja: jangan panggil _sync_nodes di sini karena sync akan
+## menimpa node dengan state sim resmi (cue bisa inactive).
+func _show_cue_preview() -> void:
+	var node: MeshInstance3D = _nodes.get(0, null)
+	if node == null:
 		return
-	var cy := _config.table_height * 0.5
-	# Spot bebas dijamin dicari (termasuk grid seluruh meja) — bola 8
-	# tidak pernah diaktifkan kembali di posisi pocket lamanya.
-	b.position = _find_free_spot(8, [Vector2(_config.table_width * 0.75, cy),
-		Vector2(_config.table_width * 0.25, cy), Vector2(_config.table_width * 0.5, cy)])
-	b.active = true
-	b.pocketed = false
-	b.velocity = Vector2.ZERO
-	b.spin = Vector3.ZERO
-
-
-func _activate_cue_placement() -> void:
-	var cue := _sim.get_ball(0)
-	if cue == null:
-		return
-	cue.active = true
-	cue.pocketed = false
-	cue.velocity = Vector2.ZERO
-	cue.spin = Vector3.ZERO
-	cue.position = _find_free_spot(0, [Vector2(_config.table_width * 0.25,
-		_config.table_height * 0.5)])
-	_sync_nodes()
+	node.visible = true
+	node.position = _to_world(_cue_preview_pos)
 
 
 ## Cari posisi bebas: di dalam meja, di luar radius tangkap pocket,
@@ -510,9 +587,14 @@ func _is_free_spot(pos: Vector2, ignore_id: int) -> bool:
 
 
 func _setup_rack() -> void:
-	_sim = BilliardsSimulation.new(_config)
-	_rules.reset()
-	_is_break = true
+	if _session == null:
+		_session = MatchSession.new(_config)
+	# Sesi membangun simulasi + rules dari rack kanonik dan mereset
+	# flag break/ball-in-hand internalnya.
+	_session.reset_match()
+	# Alias BACA ke simulasi milik sesi untuk sync/aim/kamera di
+	# bawah. Penulisan state hanya lewat _session, tidak lewat _sim.
+	_sim = _session.sim
 	_phase = Phase.AIMING
 	_charging = false
 	_charge = 0.0
@@ -520,19 +602,10 @@ func _setup_rack() -> void:
 	# diubah di sini — mode ditentukan tombol menu pemicu.
 	_ai_shot_count = 0
 	_ai_think_timer = 0.0
+	_ai_blocked = false
 	_strike_offset = Vector2.ZERO
 	_aim_dir = Vector2.RIGHT
-	var cy := _config.table_height * 0.5
-	var r := _config.ball_radius
-	_sim.add_ball(0, Vector2(_config.table_width * 0.25, cy))
-	var d := 2.0 * r + 0.0015
-	var apex_x := _config.table_width * 0.75
-	for row in RACK.size():
-		var ids: Array = RACK[row]
-		for k in ids.size():
-			var px := apex_x + float(row) * d * 0.8660254
-			var py := cy + (float(k) - float(row) * 0.5) * d
-			_sim.add_ball(int(ids[k]), Vector2(px, py))
+	_cue_preview_pos = Vector2.ZERO
 	_message = "Break! Pemain 1 mulai. Bidik dengan mouse, tahan LMB untuk power."
 	_sync_nodes()
 
@@ -631,8 +704,14 @@ func _update_camera(delta: float) -> void:
 	var target_look := Vector3.ZERO
 	if _cam_mode == 1 and _sim != null:
 		var cue := _sim.get_ball(0)
-		if cue != null and cue.active:
-			var cw := _to_world(cue.position)
+		# Saat ball-in-hand manusia, bola cue di sim bisa inactive;
+		# kamera mode cue mengikuti posisi pratinjau visualnya agar
+		# penempatan tetap mudah dibaca.
+		var cue_pos := cue.position if cue != null and cue.active else Vector2.INF
+		if _phase == Phase.BALL_IN_HAND:
+			cue_pos = _cue_preview_pos
+		if cue_pos.is_finite():
+			var cw := _to_world(cue_pos)
 			var dirw := Vector3(_aim_dir.x, 0.0, -_aim_dir.y).normalized()
 			target_pos = cw - dirw * 0.62 + Vector3(0.0, 0.36, 0.0)
 			target_look = cw + dirw * 0.7
@@ -741,8 +820,8 @@ func _refresh_hud() -> void:
 	if _power_fill != null:
 		_power_fill.offset_right = 2.0 + (POWER_BAR_WIDTH - 4.0) * _charge
 		_power_fill.color = Color(0.25, 0.85, 0.30).lerp(Color(0.95, 0.25, 0.18), _charge)
-	if _turn_chip != null and _turn_label != null and _rules != null:
-		var p := _rules.current_player
+	if _turn_chip != null and _turn_label != null and _session != null:
+		var p := _session.current_player_id()
 		_turn_chip.color = PLAYER1_COLOR if p == 1 else PLAYER2_COLOR
 		if _phase == Phase.GAME_OVER:
 			_turn_label.text = "Permainan Selesai"
@@ -755,13 +834,14 @@ func _refresh_hud() -> void:
 		lines.append("OpenCue - Lawan AI level %s" % _ai_level_name())
 	else:
 		lines.append("OpenCue - Phase 3 (lokal 2 pemain)")
-	var g1 := _rules.group_of(1)
-	var g2 := _rules.group_of(2)
-	if _rules.groups_assigned:
+	var g1 := _session.group_of_player_id(1) if _session != null else ""
+	var g2 := _session.group_of_player_id(2) if _session != null else ""
+	var current_pid := _session.current_player_id() if _session != null else 1
+	if _session != null and _session.groups_are_assigned():
 		lines.append("Pemain 1: %s | Pemain 2: %s | Giliran: Pemain %d"
-			% [g1, g2, _rules.current_player])
+			% [g1, g2, current_pid])
 	else:
-		lines.append("Meja terbuka | Giliran: Pemain %d" % _rules.current_player)
+		lines.append("Meja terbuka | Giliran: Pemain %d" % current_pid)
 	if _message != "":
 		lines.append(_message)
 	match _phase:
@@ -1034,8 +1114,10 @@ func _on_start_pressed() -> void:
 	if _phase == Phase.GAME_OVER:
 		_setup_rack()
 	elif _phase == Phase.AI_THINKING:
-		# Berpindah dari mode AI saat berpikir: batalkan AI.
+		# Berpindah dari mode AI saat berpikir: batalkan AI (termasuk
+		# keadaan terblokir oleh penolakan sesi).
 		_phase = Phase.AIMING
+		_ai_blocked = false
 		_ai_think_timer = 0.0
 		_message = "Mode 2 pemain lokal. Bidik lalu tembak."
 	if get_viewport() != null:
@@ -1064,7 +1146,19 @@ func _on_ai_pressed() -> void:
 	if _phase == Phase.GAME_OVER:
 		_setup_rack()
 	elif _phase == Phase.BALL_IN_HAND and _is_ai_turn():
-		_place_cue_for_ai()
+		# Fase BALL_IN_HAND hanya fase preview manusia; penempatan
+		# resmi AI tetap lewat sesi. Bila ditolak, berhenti di
+		# AI_THINKING terblokir dengan pesan error sesi terlihat.
+		if _place_cue_for_ai():
+			_begin_ai_turn()
+		else:
+			_phase = Phase.AI_THINKING
+			_ai_blocked = true
+	elif _phase == Phase.AI_THINKING:
+		# Melanjutkan dari menu sesudah AI terblokir: beri satu
+		# percobaan baru lewat _begin_ai_turn (yang membersihkan
+		# flag terblokir); kegagalan berikutnya akan memblokir lagi
+		# dengan pesan baru, bukan loop senyap.
 		_begin_ai_turn()
 	elif _phase == Phase.AIMING and _is_ai_turn():
 		_begin_ai_turn()

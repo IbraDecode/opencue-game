@@ -77,6 +77,10 @@ wajib=(
   "tools/run-ai-tests.sh"
   "tools/run-ai-edge-tests.sh"
   "tools/run-core-tests.sh"
+  "tests/ai/run_timing_tests.gd"
+  "tools/run-ai-timing.sh"
+  "tests/core/run_session_integration_tests.gd"
+  "tools/run-session-integration-tests.sh"
 )
 
 for f in "${wajib[@]}"; do

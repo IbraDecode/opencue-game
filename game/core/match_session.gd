@@ -5,7 +5,8 @@ extends RefCounted
 ## MatchSession adalah pemilik tunggal satu BilliardsSimulation dan
 ## satu EightBallRules untuk satu pertandingan. Pemanggil (client
 ## kelak, dedicated server, AI/planner, atau replay) hanya mengirim
-## PARAMETER tembakan lewat submit_shot():
+## PARAMETER tembakan lewat submit_shot() (kanonik) atau begin_shot()
+## (awal jalur animasi begin -> step -> complete):
 ##
 ##   {
 ##       "direction": Vector2.RIGHT,   # wajib, finite, panjang > 0,001
@@ -15,18 +16,40 @@ extends RefCounted
 ##
 ## Parameter yang tidak sah DITOLAK (bukan di-clamp diam-diam) dengan
 ## {"ok": false, "error": "..."} dan tanpa mengubah state simulasi
-## maupun rules. Tembakan yang diterima dijalankan hanya lewat
-## langkah substep bilangan bulat (advance_steps), tidak pernah
-## lewat akumulator delta frame, sesuai ADR 0002.
+## maupun rules. Pada jalur kompetitif/replay tembakan yang
+## diterima dijalankan hanya lewat langkah substep bilangan bulat
+## (advance_steps), tidak pernah lewat akumulator delta frame,
+## sesuai ADR 0002; akumulator frame hanya untuk animasi lokal
+## step_frame().
 ##
-## PhysicsConfig yang diserahkan ke _init dipakai apa adanya selama
-## sesi berjalan (dibekukan per pertandingan); pemanggil tidak boleh
-## mengubahnya di tengah sesi/replay.
+## PhysicsConfig yang diserahkan ke _init DISALIN penuh (semua field)
+## menjadi objek PhysicsConfig baru milik sesi saat _init: config
+## sesi dibekukan per pertandingan (ADR 0002) sehingga perubahan
+## objek config asal oleh pemanggil sesudahnya tidak mengubah sesi.
+## Hasil begin_shot/submit_shot/complete_shot menyertakan
+## "config_version" (CONFIG_VERSION) agar replay/server dapat
+## mendeteksi ketidaksesuaian konfigurasi.
+##
+## Jalur animasi lokal tersedia lewat begin_shot() -> step_once()
+## (satu substep bilangan bulat per panggilan) atau
+## step_frame(delta) (akumulator frame untuk animasi) ->
+## complete_shot(). Jalur step_frame hanya untuk animasi lokal;
+## jalur kompetitif/replay tetap kanonik lewat substep bilangan
+## bulat (advance_steps), misalnya submit_shot() yang
+## diimplementasikan sebagai begin_shot + loop step_once sampai
+## settled + complete_shot.
 ##
 ## CATATAN KEJUJURAN: berkas ini adalah seam yang belum diintegrasikan
 ## ke playable_game.gd maupun jaringan multiplayer sungguhan. Jalur
 ## manusia di playable masih jalur lama sampai integrasi dilakukan
-## pemimpin tim pada tugas berikutnya.
+## pemimpin tim pada tugas berikutnya; upgrade ini menyiapkan API
+## sesi agar migrasi tersebut bisa memakai sesi sebagai satu-satunya
+## jalur.
+
+## Versi konfigurasi pertandingan yang dibekukan sesi ini. Naikkan
+## setiap perubahan fisika/config yang memengaruhi hasil replay
+## (lihat ADR 0002).
+const CONFIG_VERSION: int = 1
 
 ## Batas kecepatan awal bola cue (m/s) untuk tembakan yang sah.
 const MAX_SHOT_SPEED: float = 12.0
@@ -43,17 +66,57 @@ var rules: EightBallRules
 
 var _next_shot_is_break: bool = true
 var _ball_in_hand_pending: bool = false
+var _shot_active: bool = false
+var _shot_event_start: int = 0
+var _shot_is_break: bool = false
+var _frame_accumulator: float = 0.0
 
 
 func _init(p_config: PhysicsConfig = null) -> void:
-	config = p_config if p_config != null else PhysicsConfig.new()
+	var source := p_config if p_config != null else PhysicsConfig.new()
+	config = _frozen_config_copy(source)
 	reset_match()
+
+
+## Salinan beku PhysicsConfig: objek baru dengan SEMUA field var
+## PhysicsConfig disalin satu per satu dari sumbernya (enumerasi
+## mengikuti berkas game/physics/physics_config.gd). Sim sesi hanya
+## memakai salinan ini.
+func _frozen_config_copy(source: PhysicsConfig) -> PhysicsConfig:
+	var copy := PhysicsConfig.new()
+	copy.gravity = source.gravity
+	copy.table_width = source.table_width
+	copy.table_height = source.table_height
+	copy.ball_radius = source.ball_radius
+	copy.ball_mass = source.ball_mass
+	copy.sliding_friction = source.sliding_friction
+	copy.rolling_friction = source.rolling_friction
+	copy.ball_restitution = source.ball_restitution
+	copy.ball_friction = source.ball_friction
+	copy.cushion_restitution = source.cushion_restitution
+	copy.cushion_friction = source.cushion_friction
+	copy.cushion_spin_retention = source.cushion_spin_retention
+	copy.spin_decay = source.spin_decay
+	copy.stop_speed = source.stop_speed
+	copy.slip_threshold = source.slip_threshold
+	copy.max_strike_offset = source.max_strike_offset
+	copy.substep_dt = source.substep_dt
+	copy.pocket_capture_radius = source.pocket_capture_radius
+	copy.corner_pocket_mouth = source.corner_pocket_mouth
+	copy.side_pocket_mouth = source.side_pocket_mouth
+	copy.corner_jaw_angle_deg = source.corner_jaw_angle_deg
+	copy.side_jaw_angle_deg = source.side_jaw_angle_deg
+	copy.jaw_length = source.jaw_length
+	return copy
 
 
 ## Mulai pertandingan baru: simulasi baru dari RackLayout.break_positions
 ## dan rules yang di-reset. Tembakan berikutnya dianggap break dan
 ## tidak ada bola di tangan yang tertunda.
 func reset_match() -> void:
+	if _shot_active:
+		# Jangan pernah membatalkan tembakan aktif secara diam-diam.
+		return
 	if config == null:
 		config = PhysicsConfig.new()
 	sim = BilliardsSimulation.new(config)
@@ -61,17 +124,22 @@ func reset_match() -> void:
 		rules = EightBallRules.new()
 	else:
 		rules.reset()
-	# Urutan pemasangan bola mengikuti permainan existing: cue dulu,
-	# lalu bola rack per baris.
+	# Urutan pemasangan kanonik menaik menurut id (ADR 0002), sama
+	# dengan urutan rollout planner dan snapshot_balls().
 	var positions := RackLayout.break_positions(config)
-	var ordered_ids: Array = [0]
-	ordered_ids.append_array(RackLayout.rack_ids())
+	var ordered_ids: Array = []
+	for canon_id in range(0, 16):
+		ordered_ids.append(canon_id)
 	for id_value in ordered_ids:
 		var ball_id := int(id_value)
 		var pos: Vector2 = positions[ball_id]
 		sim.add_ball(ball_id, pos)
 	_next_shot_is_break = true
 	_ball_in_hand_pending = false
+	_shot_active = false
+	_shot_event_start = 0
+	_shot_is_break = false
+	_frame_accumulator = 0.0
 
 
 ## True bila tembakan berikutnya yang diterima adalah break.
@@ -85,13 +153,57 @@ func has_ball_in_hand_pending() -> bool:
 	return _ball_in_hand_pending
 
 
-func submit_shot(params: Dictionary) -> Dictionary:
+## --- Getter untuk UI (delegasi ke rules, read-only) ---
+
+## Pemain yang sedang giliran menurut rules (0 bila sesi tak ada).
+func current_player_id() -> int:
+	return rules.current_player if rules != null else 0
+
+
+## Target legal kontak pertama bagi pemain aktif (delegasi rules).
+func legal_targets() -> Array:
+	return rules.legal_targets() if rules != null else []
+
+
+## Grup ("solid"/"stripe"/"eight"/"cue"/"") milik pemain tertentu.
+func group_of_player_id(player_id: int) -> String:
+	return rules.group_of(player_id) if rules != null else ""
+
+
+## True bila grup kedua pemain sudah terbentuk menurut rules.
+func groups_are_assigned() -> bool:
+	return rules.groups_assigned if rules != null else false
+
+
+## True bila pertandingan sudah selesai menurut rules.
+func is_game_over() -> bool:
+	return rules.game_over if rules != null else false
+
+
+## Pemenang menurut rules (0 = belum ada pemenang).
+func winner_id() -> int:
+	return rules.winner_player if rules != null else 0
+
+
+## Mulai satu tembakan (jalur animasi): validasi sama persis dengan
+## submit_shot lama (parameter finite keras, batas speed/offset
+## ditolak bukan di-clamp, game_over, ball-in-hand pending, cue
+## aktif, semua bola settled, dan tidak ada tembakan aktif).
+## Penolakan tanpa mutasi. Bila diterima: catat awal irisan event
+## dan status break, pukul cue, aktifkan tembakan, reset akumulator
+## frame, dan kembalikan {"ok": true, "is_break": ..., 
+## "config_version": CONFIG_VERSION}. Pemanggil lalu memajukan
+## tembakan lewat step_once()/step_frame() dan menutupnya dengan
+## complete_shot(); submit_shot() adalah jalur kanonik lengkapnya.
+func begin_shot(params: Dictionary) -> Dictionary:
 	if sim == null or rules == null:
 		return _reject("Sesi pertandingan belum dimulai.")
 	if rules.game_over:
 		return _reject("Pertandingan sudah selesai; tembakan ditolak.")
 	if _ball_in_hand_pending:
 		return _reject("Bola di tangan: tempatkan bola cue dengan place_cue_ball() sebelum menembak.")
+	if _shot_active:
+		return _reject("Tembakan masih aktif; selesaikan tembakan dengan complete_shot() sebelum menembak lagi.")
 
 	# --- direction: wajib, Vector2 finite, panjang > 0,001 ---
 	var dir_param := _param_value(params, ["direction", "dir", "arah"])
@@ -137,20 +249,74 @@ func submit_shot(params: Dictionary) -> Dictionary:
 		return _reject("Bola masih bergerak; tembakan ditolak.")
 
 	# Semua validasi lulus. Catat awal irisan event, pukul, lalu
-	# majukan hanya lewat substep bilangan bulat sampai settled.
+	# aktifkan tembakan untuk dipajukan pemanggil per langkah.
 	var shot_is_break := _next_shot_is_break
 	var event_start := sim.events.size()
 	if not sim.cue_strike(0, direction.normalized(), speed, strike_offset):
 		# Tidak tercapai bila validasi di atas benar; cue_strike tidak
 		# mengubah state pada jalur false ini.
 		return _reject("Bola cue tidak dapat dipukul.")
-	var max_steps := 0
-	if config.substep_dt > 0.0:
-		max_steps = int(ceil(MAX_SHOT_SECONDS / config.substep_dt))
-	var steps_done := 0
-	while steps_done < max_steps and not sim.all_settled():
+	_shot_event_start = event_start
+	_shot_is_break = shot_is_break
+	_shot_active = true
+	_frame_accumulator = 0.0
+	return {
+		"ok": true,
+		"is_break": shot_is_break,
+		"config_version": CONFIG_VERSION,
+	}
+
+
+## Majukan tembakan aktif tepat satu substep bilangan bulat
+## (advance_steps(1), jalur kanonik ADR 0002) bila belum settled.
+## Mengembalikan True bila settled, atau True bila tidak ada
+## tembakan aktif (tidak ada yang perlu dipajukan).
+func step_once() -> bool:
+	if not _shot_active or sim == null:
+		return true
+	if not sim.all_settled():
 		sim.advance_steps(1)
-		steps_done += 1
+	return sim.all_settled()
+
+
+## Majukan tembakan aktif untuk animasi lokal sebesar delta frame:
+## delta diakumulasikan, lalu advance_steps(1) dijalankan selama
+## akumulator mencapai satu substep_dt dan bola belum settled.
+## Mengembalikan settled. Tanpa tembakan aktif selalu True; delta
+## tidak finite atau <= 0 tidak memajukan apa pun dan hanya
+## melaporkan status settled kini. Jalur ini BUKAN jalur
+## kompetitif/replay: submit_shot tetap kanonik per-substep.
+func step_frame(delta: float) -> bool:
+	if not _shot_active or sim == null:
+		return true
+	if not _is_finite_number(delta) or delta <= 0.0:
+		return sim.all_settled()
+	if config == null or config.substep_dt <= 0.0 \
+			or not _is_finite_number(config.substep_dt):
+		return sim.all_settled()
+	_frame_accumulator += delta
+	while _frame_accumulator >= config.substep_dt and not sim.all_settled():
+		sim.advance_steps(1)
+		_frame_accumulator -= config.substep_dt
+	return sim.all_settled()
+
+
+## Tutup tembakan aktif yang sudah settled: bangun ringkasan dari
+## irisan event sejak _shot_event_start, evaluasi rules, respot
+## bola 8 internal bila hasil memintanya, perbarui flag
+## ball-in-hand/break berikutnya, dan nonaktifkan tembakan.
+## Tanpa tembakan aktif, atau bila bola masih bergerak, ditolak
+## tanpa evaluasi/mutasi rules (tembakan tetap aktif pada
+## penolakan "belum settled").
+func complete_shot() -> Dictionary:
+	if not _shot_active:
+		return _reject("Tidak ada tembakan aktif untuk diselesaikan.")
+	if sim == null or rules == null:
+		return _reject("Sesi pertandingan belum dimulai.")
+	if not sim.all_settled():
+		return _reject("Bola masih bergerak; selesaikan tembakan dulu.")
+	var shot_is_break := _shot_is_break
+	var event_start := _shot_event_start
 
 	# Ringkasan tembakan dari event simulasi (logika yang sama dengan
 	# playable: first_hit, pocketed urut waktu, cue scratch, rail
@@ -191,12 +357,35 @@ func submit_shot(params: Dictionary) -> Dictionary:
 	_ball_in_hand_pending = bool(result.get("ball_in_hand", false))
 	if bool(result.get("respot_eight", false)):
 		_respot_eight()
+	_shot_active = false
+	_frame_accumulator = 0.0
 	return {
 		"ok": true,
 		"result": result,
 		"shot_events": shot_events,
 		"is_break": shot_is_break,
+		"config_version": CONFIG_VERSION,
 	}
+
+
+## Jalur kanonik lengkap satu tembakan: begin_shot() lalu
+## step_once() (tepat satu advance_steps(1) per langkah, batas
+## MAX_SHOT_SECONDS seperti rem aman lama) sampai settled, lalu
+## complete_shot(). Penolakan begin_shot dikembalikan apa adanya
+## tanpa mutasi; perilaku/hasil lain identik dengan submit_shot
+## versi sebelumnya, ditambah "config_version".
+func submit_shot(params: Dictionary) -> Dictionary:
+	var begun := begin_shot(params)
+	if not bool(begun.get("ok", false)):
+		return begun
+	var max_steps := 0
+	if config != null and config.substep_dt > 0.0:
+		max_steps = int(ceil(MAX_SHOT_SECONDS / config.substep_dt))
+	var steps_done := 0
+	while steps_done < max_steps and not sim.all_settled():
+		step_once()
+		steps_done += 1
+	return complete_shot()
 
 
 ## Tempatkan bola cue saat bola di tangan tertunda (hasil rules
@@ -211,6 +400,8 @@ func place_cue_ball(pos: Vector2) -> Dictionary:
 		return _reject("Sesi pertandingan belum dimulai.")
 	if rules.game_over:
 		return _reject("Pertandingan sudah selesai; bola di tangan ditolak.")
+	if _shot_active:
+		return _reject("Tembakan masih aktif; penempatan bola di tangan ditolak.")
 	if not _ball_in_hand_pending:
 		return _reject("Bola di tangan tidak tersedia saat ini.")
 	if not pos.is_finite():

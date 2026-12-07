@@ -76,9 +76,9 @@ const MAX_SPEED: float = 5.5
 ## target_id, pocket, score, candidate_count (jumlah rollout dievaluasi),
 ## dan level_name.
 func choose_shot(balls: Array, legal_targets: Array, level: int,
-		shot_seed: int = 0) -> Dictionary:
+		shot_seed: int = 0, p_config: PhysicsConfig = null) -> Dictionary:
 	var lvl := clampi(level, 1, 6)
-	var cfg := PhysicsConfig.new()
+	var cfg: PhysicsConfig = p_config if p_config != null else PhysicsConfig.new()
 	var cue := _find_ball(balls, 0)
 	if cue == null or not cue.active:
 		return _fallback_shot(lvl, _first_legal_id(legal_targets))

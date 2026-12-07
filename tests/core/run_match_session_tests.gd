@@ -13,6 +13,11 @@ func _init() -> void:
 	_test_rejections_without_mutation()
 	_test_determinism()
 	_test_place_cue_ball()
+	_test_animation_path_equivalence()
+	_test_complete_before_settled_rejected()
+	_test_begin_second_while_active_rejected()
+	_test_config_version_and_frozen_config()
+	_test_step_frame_path()
 	print("=== Hasil: %d lulus, %d gagal ===" % [_pass, _fail])
 	quit(1 if _fail > 0 else 0)
 
@@ -233,3 +238,175 @@ func _test_place_cue_ball() -> void:
 		Vector2(cfg.table_width * 0.25, cfg.table_height * 0.75))
 	_check("place_cue_ball kedua setelah penempatan diterima ditolak (flag sudah mati)",
 		not bool(again.get("ok", true)), "res=%s" % str(again))
+
+
+## Majukan tembakan aktif sesi lewat step_once() sampai settled
+## (batas aman 40000 substep; rem MAX_SHOT_SECONDS sesi = 28800
+## substep pada konfigurasi bawaan). Mengembalikan settled.
+func _step_once_until_settled(session: MatchSession) -> bool:
+	for _i in 40000:
+		if session.step_once():
+			return true
+	return false
+
+
+func _test_animation_path_equivalence() -> void:
+	var params := {
+		"direction": Vector2.RIGHT, "speed": 6.0, "strike_offset": Vector2.ZERO,
+	}
+	var session_a := MatchSession.new()
+	var res_a := session_a.submit_shot(params)
+	var session_b := MatchSession.new()
+	var begun := session_b.begin_shot(params)
+	var stepped := false
+	if bool(begun.get("ok", false)):
+		stepped = _step_once_until_settled(session_b)
+	var res_b: Dictionary = session_b.complete_shot() if stepped else {"ok": false}
+	var result_a: Dictionary = res_a.get("result", {})
+	var result_b: Dictionary = res_b.get("result", {})
+	var diff := _snapshot_difference(
+		session_a.snapshot_balls(), session_b.snapshot_balls())
+	var rules_same := result_a.has("foul") and result_b.has("foul") \
+		and bool(result_a.get("foul")) == bool(result_b.get("foul")) \
+		and int(result_a.get("next_player", -1)) \
+			== int(result_b.get("next_player", -2)) \
+		and bool(result_a.get("game_over", true)) \
+			== bool(result_b.get("game_over", false))
+	_check("ekuivalensi jalur: submit_shot vs begin_shot+step_once+complete_shot snapshot identik persis dan rules (foul/next_player/game_over) setara",
+		bool(res_a.get("ok", false)) and bool(begun.get("ok", false))
+			and stepped and bool(res_b.get("ok", false))
+			and bool(begun.get("is_break", false))
+			and bool(res_b.get("is_break", false))
+			and diff == "" and rules_same,
+		"res_a=%s begun=%s stepped=%s res_b=%s diff=%s rules_same=%s" \
+			% [str(res_a.get("ok")), str(begun), str(stepped), str(res_b.get("ok")), diff, str(rules_same)])
+
+
+func _test_complete_before_settled_rejected() -> void:
+	var session := MatchSession.new()
+	var begun := session.begin_shot({
+		"direction": Vector2.RIGHT, "speed": 6.0, "strike_offset": Vector2.ZERO,
+	})
+	var before := session.snapshot_balls()
+	var player_before := session.rules.current_player
+	var res := session.complete_shot()
+	var diff := _snapshot_difference(before, session.snapshot_balls())
+	_check("complete_shot saat bola masih bergerak ditolak tanpa evaluasi/mutasi",
+		bool(begun.get("ok", false))
+			and not bool(res.get("ok", true))
+			and str(res.get("error", "")) \
+				== "Bola masih bergerak; selesaikan tembakan dulu."
+			and diff == "" and session.rules.current_player == player_before,
+		"begun=%s res=%s diff=%s pemain=%d->%d" \
+			% [str(begun), str(res), diff, player_before, session.rules.current_player])
+
+
+func _test_begin_second_while_active_rejected() -> void:
+	var session := MatchSession.new()
+	var begun := session.begin_shot({
+		"direction": Vector2.RIGHT, "speed": 6.0, "strike_offset": Vector2.ZERO,
+	})
+	var before := session.snapshot_balls()
+	var events_before := session.sim.events.size()
+	var second := session.begin_shot({
+		"direction": Vector2.UP, "speed": 3.0, "strike_offset": Vector2.ZERO,
+	})
+	var diff := _snapshot_difference(before, session.snapshot_balls())
+	_check("begin_shot kedua saat tembakan aktif ditolak tanpa mutasi snapshot/event",
+		bool(begun.get("ok", false))
+			and not bool(second.get("ok", true))
+			and str(second.get("error", "")) != ""
+			and diff == "" and session.sim.events.size() == events_before,
+		"second=%s diff=%s events=%d->%d" \
+			% [str(second), diff, events_before, session.sim.events.size()])
+
+
+func _test_config_version_and_frozen_config() -> void:
+	var params := {
+		"direction": Vector2.RIGHT, "speed": 6.0, "strike_offset": Vector2.ZERO,
+	}
+	var session_a := MatchSession.new()
+	var res_a := session_a.submit_shot(params)
+	var session_b := MatchSession.new()
+	var begun := session_b.begin_shot(params)
+	var stepped := false
+	if bool(begun.get("ok", false)):
+		stepped = _step_once_until_settled(session_b)
+	var res_b: Dictionary = session_b.complete_shot() if stepped else {"ok": false}
+	_check("hasil begin/submit/complete memuat config_version == MatchSession.CONFIG_VERSION",
+		int(res_a.get("config_version", -1)) == MatchSession.CONFIG_VERSION
+			and int(begun.get("config_version", -1)) == MatchSession.CONFIG_VERSION
+			and int(res_b.get("config_version", -1)) == MatchSession.CONFIG_VERSION
+			and stepped,
+		"submit=%s begin=%s complete=%s versi=%d" \
+			% [str(res_a.get("config_version")), str(begun.get("config_version")),
+				str(res_b.get("config_version")), MatchSession.CONFIG_VERSION])
+
+	# Config beku: mutasi objek config asal SETELAH _init tidak boleh
+	# mengubah config sesi maupun config yang dipakai sim sesi.
+	var cfg := PhysicsConfig.new()
+	var width_before := cfg.table_width
+	var dt_before := cfg.substep_dt
+	var frozen := MatchSession.new(cfg)
+	cfg.table_width = 99.0
+	cfg.substep_dt = 99.0
+	_check("config sesi dibekukan di _init: mutasi config asal sesudahnya tidak mengubah sesi/sim",
+		frozen.config != cfg and frozen.config.table_width == width_before
+			and frozen.config.substep_dt == dt_before
+			and frozen.sim.config == frozen.config,
+		"width=%s dt=%s sama_objek=%s sim_config_sama=%s" \
+			% [str(frozen.config.table_width), str(frozen.config.substep_dt),
+				str(frozen.config == cfg), str(frozen.sim.config == frozen.config)])
+
+	# Getter UI pada sesi baru + perilaku tanpa tembakan aktif.
+	var fresh := MatchSession.new()
+	var inactive_complete := fresh.complete_shot()
+	_check("getter UI sesi baru benar dan step_once/step_frame/complete tanpa tembakan aktif aman",
+		fresh.current_player_id() == 1
+			and fresh.legal_targets().size() == 14
+			and not fresh.legal_targets().has(8)
+			and fresh.group_of_player_id(1) == ""
+			and fresh.group_of_player_id(2) == ""
+			and not fresh.groups_are_assigned()
+			and not fresh.is_game_over() and fresh.winner_id() == 0
+			and fresh.step_once() and fresh.step_frame(1.0 / 60.0)
+			and not bool(inactive_complete.get("ok", true))
+			and str(inactive_complete.get("error", "")) != "",
+		"pemain=%d legal=%s grup1=%s terassign=%s over=%s winner=%d inactive=%s" \
+			% [fresh.current_player_id(), str(fresh.legal_targets()),
+				fresh.group_of_player_id(1), str(fresh.groups_are_assigned()),
+				str(fresh.is_game_over()), fresh.winner_id(), str(inactive_complete)])
+
+
+func _test_step_frame_path() -> void:
+	var params := {
+		"direction": Vector2.RIGHT, "speed": 6.0, "strike_offset": Vector2.ZERO,
+	}
+	# Referensi: jalur kanonik step_once pada sesi tersendiri.
+	var reference := MatchSession.new()
+	var ref_begun := reference.begin_shot(params)
+	var ref_stepped := false
+	if bool(ref_begun.get("ok", false)):
+		ref_stepped = _step_once_until_settled(reference)
+	var ref_done: Dictionary = reference.complete_shot() \
+		if ref_stepped else {"ok": false}
+	# Sesi step_frame: delta 1/60 berulang sampai settled.
+	var session := MatchSession.new()
+	var begun := session.begin_shot(params)
+	var settled := false
+	if bool(begun.get("ok", false)):
+		for _i in 20000:
+			settled = session.step_frame(1.0 / 60.0)
+			if settled:
+				break
+	var completed: Dictionary = session.complete_shot() \
+		if settled else {"ok": false}
+	var diff := _snapshot_difference(
+		reference.snapshot_balls(), session.snapshot_balls())
+	_check("step_frame delta 1/60 sampai settled lalu complete berhasil dan snapshot sama dengan jalur step_once",
+		bool(ref_begun.get("ok", false)) and ref_stepped
+			and bool(ref_done.get("ok", false))
+			and bool(begun.get("ok", false)) and settled
+			and bool(completed.get("ok", false)) and diff == "",
+		"ref_done=%s settled=%s completed=%s diff=%s" \
+			% [str(ref_done.get("ok")), str(settled), str(completed.get("ok")), diff])
