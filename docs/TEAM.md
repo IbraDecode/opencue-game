@@ -37,9 +37,10 @@ Format mengikuti dokumentasi resmi OpenCode V2 (Markdown agent dengan
 | Agent ID | Tugas | Akses |
 | --- | --- | --- |
 | `architect` | Menjaga arsitektur & batas modul; meninjau usulan perubahan besar | read-only terhadap kode (mode plan-like reviewer) |
-| `physics-engineer` | Simulasi fisika & pengujian regresi | boleh edit `game/`, `tests/`; dilarang push |
-| `game-developer` | Gameplay & rules | boleh edit `game/`; dilarang push |
-| `backend-engineer` | Backend Go & database | boleh edit `backend/`, `server/`; dilarang push |
+| `physics-engineer` | Simulasi fisika & pengujian regresi | boleh edit `game/physics/**`, `tests/**`, `docs/04-*`; dilarang push |
+| `game-developer` | Gameplay, rules & presentasi | boleh edit `game/gameplay/**`, `game/rules/**`, `game/scenes/**`, `game/presentation/**`; dilarang push |
+| `backend-engineer` | Backend Go & database (tidak mensimulasikan bola) | boleh edit `backend/**`; dilarang push |
+| `server-engineer` | Dedicated server authoritative & replay kanonik | boleh edit `server/**`, `game/core/**`; dilarang push |
 | `qa-engineer` | Pengujian & review regresi | fokus review; perubahan hanya area `tests/` |
 | `documentation-agent` | Dokumentasi & konsistensi instruksi | boleh edit `docs/`, berkas root dokumentasi |
 

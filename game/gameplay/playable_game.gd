@@ -1,14 +1,18 @@
 extends Node3D
-## OpenCue — prototype permainan Phase 2 (lokal, 2 pemain hotseat).
+## OpenCue — permainan Phase 3 (visual & UX), lokal 2 pemain hotseat.
 ##
 ## Bermain: gerakan mouse untuk membidik, tahan klik kiri untuk power
 ## lalu lepas untuk menembak. Q/E spin samping, R/F atas/bawah,
-## C ganti kamera, Enter tanding ulang setelah selesai.
+## C ganti kamera, Esc kembali ke menu utama, Enter tanding ulang
+## setelah selesai. Di layar sentuh: tombol TEMBAK (tahan = charge,
+## lepas = tembak) dan tombol spin di kanan bawah memakai jalur
+## charge/tembak yang sama dengan mouse.
+## Permainan dibuka lewat menu awal (CanvasLayer): belum bisa
+## menembak sampai "Mulai Pertandingan" ditekan, sedangkan simulasi
+## tetap digambar di belakang menu.
 ## Seluruh gerak berasal dari BilliardsSimulation; seluruh keputusan
 ## aturan berasal dari EightBallRules (ringkasan tembakan dibangun
-## dari event simulasi). Bukan multiplayer (Phase 5) dan bukan
-## tampilan final (Phase 3): penempatan ball-in-hand dan HUD masih
-## prototype kasar yang disengaja.
+## dari event simulasi). Bukan multiplayer (Phase 5).
 
 enum Phase { AIMING, ROLLING, BALL_IN_HAND, GAME_OVER }
 
@@ -32,6 +36,19 @@ var _aim_beam: MeshInstance3D
 var _obj_beam: MeshInstance3D
 var _ghost: MeshInstance3D
 var _spin_marker: MeshInstance3D
+var _menu_open: bool = true
+var _menu_layer: CanvasLayer
+var _hud_layer: CanvasLayer
+var _about_label: Label
+var _power_fill: ColorRect
+var _turn_chip: ColorRect
+var _turn_label: Label
+var _cam_target_smooth: Vector3 = Vector3.ZERO
+var _cam_ready: bool = false
+
+const PLAYER1_COLOR := Color(0.13, 0.48, 0.95)
+const PLAYER2_COLOR := Color(0.95, 0.52, 0.13)
+const POWER_BAR_WIDTH := 340.0
 
 const RACK: Array = [
 	[1], [10, 2], [3, 8, 14], [9, 4, 15, 5], [6, 13, 7, 12, 11],
@@ -49,16 +66,21 @@ func _ready() -> void:
 	_build_environment()
 	_build_balls()
 	_build_helpers()
+	_build_hud()
+	_build_menu()
 	_setup_rack()
 
 
 func _physics_process(delta: float) -> void:
+	# Simulasi tetap berjalan/digambar walau menu terbuka; menu hanya
+	# memblokir bidikan, charge, dan tembakan dari input pemain.
 	if _phase == Phase.ROLLING and _sim != null:
 		_sim.advance(minf(delta, 0.05))
 		_sync_nodes()
+		_rotate_balls_visual(delta)
 		if _sim.all_settled():
 			_finish_shot()
-	if _charging:
+	if _charging and not _menu_open:
 		_charge += _charge_dir * delta / 1.1
 		if _charge >= 1.0:
 			_charge = 1.0
@@ -68,10 +90,19 @@ func _physics_process(delta: float) -> void:
 			_charge_dir = 1.0
 	_refresh_hud()
 	_update_aim_visuals()
-	_update_camera()
+	_update_camera(delta)
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	# Esc selalu kembali ke menu utama (dari permainan maupun saat
+	# menu sudah terbuka, Esc hanya membatalkan charge yang aktif).
+	if event is InputEventKey:
+		var k0 := event as InputEventKey
+		if k0.pressed and not k0.echo and k0.keycode == KEY_ESCAPE:
+			_open_menu()
+			return
+	if _menu_open:
+		return
 	if event is InputEventMouseMotion:
 		var mp := _mouse_table_pos(event.position)
 		if not mp.is_finite():
@@ -95,30 +126,53 @@ func _unhandled_input(event: InputEvent) -> void:
 				_message = "Bola di tangan ditempatkan. Bidik lalu tembak."
 			elif _phase == Phase.AIMING:
 				if mb.pressed:
-					_charging = true
-					_charge = 0.0
-					_charge_dir = 1.0
+					_begin_charge()
 				elif _charging:
-					_charging = false
-					_shoot()
+					_release_charge()
 	elif event is InputEventKey:
 		var k := event as InputEventKey
 		if not k.pressed or k.echo:
 			return
 		match k.keycode:
 			KEY_Q:
-				_strike_offset.x = clampf(_strike_offset.x + 0.1, -0.75, 0.75)
+				_adjust_strike_offset(Vector2(0.1, 0.0))
 			KEY_E:
-				_strike_offset.x = clampf(_strike_offset.x - 0.1, -0.75, 0.75)
+				_adjust_strike_offset(Vector2(-0.1, 0.0))
 			KEY_R:
-				_strike_offset.y = clampf(_strike_offset.y + 0.1, -0.75, 0.75)
+				_adjust_strike_offset(Vector2(0.0, 0.1))
 			KEY_F:
-				_strike_offset.y = clampf(_strike_offset.y - 0.1, -0.75, 0.75)
+				_adjust_strike_offset(Vector2(0.0, -0.1))
 			KEY_C:
 				_cam_mode = 1 - _cam_mode
 			KEY_ENTER, KEY_KP_ENTER:
 				if _phase == Phase.GAME_OVER:
 					_setup_rack()
+
+
+# Jalur charge/tembak bersama: dipakai klik mouse maupun tombol
+# sentuh TEMBAK (button_down/button_up) agar perilakunya identik.
+func _begin_charge() -> void:
+	if _menu_open or _phase != Phase.AIMING:
+		return
+	_charging = true
+	_charge = 0.0
+	_charge_dir = 1.0
+
+
+func _release_charge() -> void:
+	if _menu_open:
+		_charging = false
+		return
+	if _charging and _phase == Phase.AIMING:
+		_charging = false
+		_shoot()
+
+
+func _adjust_strike_offset(delta_offset: Vector2) -> void:
+	if _menu_open or _phase != Phase.AIMING:
+		return
+	_strike_offset.x = clampf(_strike_offset.x + delta_offset.x, -0.75, 0.75)
+	_strike_offset.y = clampf(_strike_offset.y + delta_offset.y, -0.75, 0.75)
 
 
 func _shoot() -> void:
@@ -163,6 +217,8 @@ func _finish_shot() -> void:
 	}
 	var result: Dictionary = _rules.evaluate_shot(summary)
 	_is_break = false
+	# Spin tidak diwariskan antar-tembakan/pemain (fairness hotseat).
+	_strike_offset = Vector2.ZERO
 	_message = str(result.get("message", ""))
 	if bool(result.get("respot_eight", false)):
 		_respot_eight()
@@ -181,16 +237,10 @@ func _respot_eight() -> void:
 	if b == null:
 		return
 	var cy := _config.table_height * 0.5
-	for spot in [Vector2(_config.table_width * 0.75, cy),
-			Vector2(_config.table_width * 0.25, cy), Vector2(_config.table_width * 0.5, cy)]:
-		var free := true
-		for other in _sim.balls:
-			if other.active and other.id != 8 and other.position.distance_to(spot) < 2.0 * _config.ball_radius:
-				free = false
-				break
-		if free:
-			b.position = spot
-			break
+	# Spot bebas dijamin dicari (termasuk grid seluruh meja) — bola 8
+	# tidak pernah diaktifkan kembali di posisi pocket lamanya.
+	b.position = _find_free_spot(8, [Vector2(_config.table_width * 0.75, cy),
+		Vector2(_config.table_width * 0.25, cy), Vector2(_config.table_width * 0.5, cy)])
 	b.active = true
 	b.pocketed = false
 	b.velocity = Vector2.ZERO
@@ -205,8 +255,45 @@ func _activate_cue_placement() -> void:
 	cue.pocketed = false
 	cue.velocity = Vector2.ZERO
 	cue.spin = Vector3.ZERO
-	cue.position = Vector2(_config.table_width * 0.25, _config.table_height * 0.5)
+	cue.position = _find_free_spot(0, [Vector2(_config.table_width * 0.25,
+		_config.table_height * 0.5)])
 	_sync_nodes()
+
+
+## Cari posisi bebas: di dalam meja, di luar radius tangkap pocket,
+## dan tidak tumpang tindih bola aktif lain. Memeriksa spot pilihan
+## dulu, lalu grid seluruh meja.
+func _find_free_spot(ignore_id: int, preferred: Array) -> Vector2:
+	for spot in preferred:
+		if _is_free_spot(spot, ignore_id):
+			return spot
+	var r := _config.ball_radius
+	var step := 2.0 * r * 0.75
+	var y := r + 0.001
+	while y <= _config.table_height - r:
+		var x := r + 0.001
+		while x <= _config.table_width - r:
+			if _is_free_spot(Vector2(x, y), ignore_id):
+				return Vector2(x, y)
+			x += step
+		y += step
+	# Jalan terakhir yang terdokumentasi (meja nyaris penuh): spot kepala.
+	return Vector2(_config.table_width * 0.25, _config.table_height * 0.5)
+
+
+func _is_free_spot(pos: Vector2, ignore_id: int) -> bool:
+	var r := _config.ball_radius
+	if pos.x < r or pos.x > _config.table_width - r \
+			or pos.y < r or pos.y > _config.table_height - r:
+		return false
+	for pocket in _config.pocket_positions():
+		if pos.distance_to(pocket) < _config.pocket_capture_radius + r * 0.5:
+			return false
+	for other in _sim.balls:
+		if other.active and other.id != ignore_id \
+				and other.position.distance_to(pos) < 2.0 * r:
+			return false
+	return true
 
 
 func _setup_rack() -> void:
@@ -243,6 +330,24 @@ func _sync_nodes() -> void:
 		node.position = _to_world(ball.position)
 
 
+## Putar node bola mengikuti gerakan menggelinding (visual saja;
+## arah pita stripe ikut berputar dengannya).
+func _rotate_balls_visual(delta: float) -> void:
+	var r := _config.ball_radius
+	for ball in _sim.balls:
+		if not ball.active:
+			continue
+		var node: MeshInstance3D = _nodes.get(ball.id, null)
+		if node == null:
+			continue
+		var sp := ball.speed()
+		if sp < 0.001:
+			continue
+		var vel_w := Vector3(ball.velocity.x, 0.0, -ball.velocity.y)
+		var axis := Vector3.UP.cross(vel_w).normalized()
+		node.rotate_object_local(axis, sp * delta / r)
+
+
 func _to_world(p: Vector2) -> Vector3:
 	return Vector3(
 		p.x - _config.table_width * 0.5,
@@ -268,44 +373,69 @@ func _mouse_table_pos(screen_pos: Vector2) -> Vector2:
 
 func _clamp_free_pos(p: Vector2, ignore_id: int) -> Vector2:
 	var r := _config.ball_radius
-	var q := Vector2(
-		clampf(p.x, r, _config.table_width - r),
-		clampf(p.y, r, _config.table_height - r))
-	for _try in 8:
+	var min_pocket := _config.pocket_capture_radius + r * 0.5
+	var q := p
+	for _try in 12:
+		q = Vector2(
+			clampf(q.x, r, _config.table_width - r),
+			clampf(q.y, r, _config.table_height - r))
 		var pushed := false
+		# Hindari zona tangkap pocket (cue tidak boleh langsung scratch).
+		for pocket in _config.pocket_positions():
+			var dp := q - pocket
+			if dp.length() < min_pocket:
+				var dirp := dp.normalized() if dp.length() > 0.000001 \
+					else (Vector2(_config.table_width * 0.5, _config.table_height * 0.5) - pocket).normalized()
+				q = pocket + dirp * min_pocket
+				pushed = true
 		for other in _sim.balls:
 			if not other.active or other.id == ignore_id:
 				continue
 			var delta := q - other.position
 			var dist := delta.length()
-			if dist < 2.0 * r and dist > 0.000001:
-				q = other.position + delta.normalized() * (2.0 * r + 0.0005)
+			if dist < 2.0 * r:
+				var dir := delta.normalized() if dist > 0.000001 else Vector2.RIGHT
+				q = other.position + dir * (2.0 * r + 0.0005)
 				pushed = true
 		if not pushed:
 			break
-	return q
+	return Vector2(
+		clampf(q.x, r, _config.table_width - r),
+		clampf(q.y, r, _config.table_height - r))
 
 
-func _update_camera() -> void:
+func _update_camera(delta: float) -> void:
 	if _camera == null:
 		return
-	if _cam_mode == 0 or _sim == null:
-		_camera.position = Vector3(0.0, 2.05, 2.3)
-		_camera.look_at(Vector3.ZERO, Vector3.UP)
-	else:
+	# Target kamera dihitung seperti sebelumnya, tetapi posisi dan
+	# titik pandang didekati secara eksponensial tiap frame (halus,
+	# tanpa snap) baik pada mode overview maupun mode cue.
+	var target_pos := Vector3(0.0, 2.05, 2.3)
+	var target_look := Vector3.ZERO
+	if _cam_mode == 1 and _sim != null:
 		var cue := _sim.get_ball(0)
-		if cue == null or not cue.active:
-			_camera.position = Vector3(0.0, 2.05, 2.3)
-			_camera.look_at(Vector3.ZERO, Vector3.UP)
-			return
-		var cw := _to_world(cue.position)
-		var dirw := Vector3(_aim_dir.x, 0.0, -_aim_dir.y).normalized()
-		_camera.position = cw - dirw * 0.62 + Vector3(0.0, 0.36, 0.0)
-		_camera.look_at(cw + dirw * 0.7, Vector3.UP)
+		if cue != null and cue.active:
+			var cw := _to_world(cue.position)
+			var dirw := Vector3(_aim_dir.x, 0.0, -_aim_dir.y).normalized()
+			target_pos = cw - dirw * 0.62 + Vector3(0.0, 0.36, 0.0)
+			target_look = cw + dirw * 0.7
+	var step := clampf(delta, 0.0, 0.05)
+	if not _cam_ready or step <= 0.0:
+		_camera.position = target_pos
+		_cam_target_smooth = target_look
+		_camera.look_at(_cam_target_smooth, Vector3.UP)
+		_cam_ready = true
+		return
+	var w_pos := 1.0 - exp(-6.0 * step)
+	var w_look := 1.0 - exp(-10.0 * step)
+	_camera.position = _camera.position.lerp(target_pos, w_pos)
+	_cam_target_smooth = _cam_target_smooth.lerp(target_look, w_look)
+	if _camera.position.distance_squared_to(_cam_target_smooth) > 0.000001:
+		_camera.look_at(_cam_target_smooth, Vector3.UP)
 
 
 func _update_aim_visuals() -> void:
-	var show := _phase == Phase.AIMING and _sim != null
+	var show := _phase == Phase.AIMING and _sim != null and not _menu_open
 	_aim_beam.visible = show
 	_obj_beam.visible = false
 	_ghost.visible = false
@@ -389,8 +519,17 @@ func _place_beam(node: MeshInstance3D, a_sim: Vector2, b_sim: Vector2) -> void:
 func _refresh_hud() -> void:
 	if _hud == null:
 		return
+	# Power bar visual mengikuti _charge; chip giliran berganti warna
+	# per pemain (biru untuk Pemain 1, oranye untuk Pemain 2).
+	if _power_fill != null:
+		_power_fill.offset_right = 2.0 + (POWER_BAR_WIDTH - 4.0) * _charge
+		_power_fill.color = Color(0.25, 0.85, 0.30).lerp(Color(0.95, 0.25, 0.18), _charge)
+	if _turn_chip != null and _turn_label != null and _rules != null:
+		var p := _rules.current_player
+		_turn_chip.color = PLAYER1_COLOR if p == 1 else PLAYER2_COLOR
+		_turn_label.text = "Permainan Selesai" if _phase == Phase.GAME_OVER else "Pemain %d" % p
 	var lines: Array[String] = []
-	lines.append("OpenCue - Phase 2 (lokal 2 pemain)")
+	lines.append("OpenCue - Phase 3 (lokal 2 pemain)")
 	var g1 := _rules.group_of(1)
 	var g2 := _rules.group_of(2)
 	if _rules.groups_assigned:
@@ -404,7 +543,7 @@ func _refresh_hud() -> void:
 		Phase.AIMING:
 			lines.append("Power: %d%% | Spin samping=%+.1f atas/bawah=%+.1f"
 				% [int(round(_charge * 100.0)), _strike_offset.x, _strike_offset.y])
-			lines.append("Mouse: bidik | Tahan LMB: power, lepas: tembak | Q/E spin | R/F atas-bawah | C kamera")
+			lines.append("Mouse: bidik | Tahan LMB/TEMBAK: power, lepas: tembak | Q/E/R/F spin | C kamera | Esc menu")
 		Phase.ROLLING:
 			lines.append("Bola bergulir...")
 		Phase.BALL_IN_HAND:
@@ -412,6 +551,244 @@ func _refresh_hud() -> void:
 		Phase.GAME_OVER:
 			lines.append("Tekan Enter untuk tanding ulang.")
 	_hud.text = "\n".join(lines)
+
+
+func _make_button(text: String, font_size: int) -> Button:
+	var b := Button.new()
+	b.text = text
+	# FOCUS_NONE: tombol tidak mengambil fokus keyboard sehingga
+	# Enter/Space tidak memicu tombol secara tak sengaja saat bermain.
+	b.focus_mode = Control.FOCUS_NONE
+	b.add_theme_font_size_override("font_size", font_size)
+	return b
+
+
+func _build_hud() -> void:
+	_hud_layer = CanvasLayer.new()
+	_hud_layer.layer = 1
+	add_child(_hud_layer)
+
+	_hud = Label.new()
+	_hud.position = Vector2(12.0, 10.0)
+	_hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_hud.add_theme_font_size_override("font_size", 18)
+	_hud.add_theme_color_override("font_color", Color(0.95, 0.97, 0.95))
+	_hud.add_theme_color_override("font_shadow_color", Color(0.0, 0.0, 0.0, 0.8))
+	_hud.add_theme_constant_override("shadow_offset_x", 1)
+	_hud.add_theme_constant_override("shadow_offset_y", 1)
+	_hud_layer.add_child(_hud)
+
+	# Chip indikator giliran di kanan atas; warnanya dibedakan per
+	# pemain di _refresh_hud (biru Pemain 1, oranye Pemain 2).
+	_turn_chip = ColorRect.new()
+	_turn_chip.color = PLAYER1_COLOR
+	_turn_chip.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_turn_chip.anchor_left = 1.0
+	_turn_chip.anchor_right = 1.0
+	_turn_chip.offset_left = -236.0
+	_turn_chip.offset_right = -16.0
+	_turn_chip.offset_top = 12.0
+	_turn_chip.offset_bottom = 44.0
+	_hud_layer.add_child(_turn_chip)
+	_turn_label = Label.new()
+	_turn_label.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_turn_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_turn_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_turn_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_turn_label.add_theme_font_size_override("font_size", 18)
+	_turn_label.add_theme_color_override("font_color", Color(0.98, 0.98, 0.98))
+	_turn_label.text = "Pemain 1"
+	_turn_chip.add_child(_turn_label)
+
+	# Power bar di bawah tengah: ColorRect latar + isi yang lebarnya
+	# mengikuti _charge (diperbarui di _refresh_hud). Tidak memakan
+	# input mouse sehingga bidikan di area meja tidak terhalang.
+	var power_label := Label.new()
+	power_label.text = "Power"
+	power_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	power_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	power_label.add_theme_font_size_override("font_size", 14)
+	power_label.add_theme_color_override("font_color", Color(0.9, 0.93, 0.95))
+	power_label.anchor_left = 0.5
+	power_label.anchor_right = 0.5
+	power_label.anchor_top = 1.0
+	power_label.anchor_bottom = 1.0
+	power_label.offset_left = -60.0
+	power_label.offset_right = 60.0
+	power_label.offset_top = -58.0
+	power_label.offset_bottom = -36.0
+	_hud_layer.add_child(power_label)
+
+	var power_bg := ColorRect.new()
+	power_bg.color = Color(0.08, 0.09, 0.12, 0.78)
+	power_bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	power_bg.anchor_left = 0.5
+	power_bg.anchor_right = 0.5
+	power_bg.anchor_top = 1.0
+	power_bg.anchor_bottom = 1.0
+	power_bg.offset_left = -POWER_BAR_WIDTH * 0.5
+	power_bg.offset_right = POWER_BAR_WIDTH * 0.5
+	power_bg.offset_top = -34.0
+	power_bg.offset_bottom = -14.0
+	_hud_layer.add_child(power_bg)
+
+	_power_fill = ColorRect.new()
+	_power_fill.color = Color(0.25, 0.85, 0.30)
+	_power_fill.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_power_fill.anchor_top = 0.0
+	_power_fill.anchor_bottom = 1.0
+	_power_fill.offset_left = 2.0
+	_power_fill.offset_right = 2.0
+	_power_fill.offset_top = 2.0
+	_power_fill.offset_bottom = -2.0
+	power_bg.add_child(_power_fill)
+
+	# Kontrol sentuh dasar di tepi kanan bawah (di luar area meja di
+	# tengah layar): TEMBAK memakai jalur charge yang sama dengan
+	# mouse, tombol spin mengubah _strike_offset per ketukan.
+	var shoot_btn := _make_button("TEMBAK", 22)
+	shoot_btn.anchor_left = 1.0
+	shoot_btn.anchor_right = 1.0
+	shoot_btn.anchor_top = 1.0
+	shoot_btn.anchor_bottom = 1.0
+	shoot_btn.offset_left = -156.0
+	shoot_btn.offset_right = -16.0
+	shoot_btn.offset_top = -72.0
+	shoot_btn.offset_bottom = -16.0
+	shoot_btn.button_down.connect(_begin_charge)
+	shoot_btn.button_up.connect(_release_charge)
+	_hud_layer.add_child(shoot_btn)
+
+	var spin_defs := [
+		["Spin Atas +", Vector2(0.0, 0.1)],
+		["Spin Bawah -", Vector2(0.0, -0.1)],
+		["Spin Samping +", Vector2(0.1, 0.0)],
+		["Spin Samping -", Vector2(-0.1, 0.0)],
+	]
+	for i in spin_defs.size():
+		var btn := _make_button(str(spin_defs[i][0]), 15)
+		btn.anchor_left = 1.0
+		btn.anchor_right = 1.0
+		btn.anchor_top = 1.0
+		btn.anchor_bottom = 1.0
+		btn.offset_left = -156.0
+		btn.offset_right = -16.0
+		btn.offset_top = -248.0 + float(i) * 44.0
+		btn.offset_bottom = btn.offset_top + 36.0
+		btn.pressed.connect(_adjust_strike_offset.bind(spin_defs[i][1] as Vector2))
+		_hud_layer.add_child(btn)
+
+
+func _build_menu() -> void:
+	_menu_layer = CanvasLayer.new()
+	_menu_layer.layer = 2
+	add_child(_menu_layer)
+
+	# Latar menu menutup layar dan menelan klik agar tidak ada
+	# bidikan/tembakan yang bocor ke meja saat menu terbuka.
+	var bg := ColorRect.new()
+	bg.color = Color(0.02, 0.04, 0.10, 0.92)
+	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	bg.mouse_filter = Control.MOUSE_FILTER_STOP
+	_menu_layer.add_child(bg)
+
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_menu_layer.add_child(center)
+
+	var vbox := VBoxContainer.new()
+	vbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vbox.add_theme_constant_override("separation", 14)
+	center.add_child(vbox)
+
+	var title := Label.new()
+	title.text = "OpenCue"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 72)
+	title.add_theme_color_override("font_color", Color(0.90, 0.95, 1.0))
+	vbox.add_child(title)
+
+	var subtitle := Label.new()
+	subtitle.text = "Billiard 8-ball lokal 2 pemain - Anomalyid By Ibra Ramdan"
+	subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	subtitle.add_theme_font_size_override("font_size", 18)
+	subtitle.add_theme_color_override("font_color", Color(0.75, 0.82, 0.95))
+	vbox.add_child(subtitle)
+
+	var start_btn := _make_button("Mulai Pertandingan", 22)
+	start_btn.custom_minimum_size = Vector2(320.0, 52.0)
+	start_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	start_btn.pressed.connect(_on_start_pressed)
+	vbox.add_child(start_btn)
+
+	var lab_btn := _make_button("Physics Laboratory", 22)
+	lab_btn.custom_minimum_size = Vector2(320.0, 52.0)
+	lab_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	lab_btn.pressed.connect(_on_lab_pressed)
+	vbox.add_child(lab_btn)
+
+	var about_btn := _make_button("Tentang", 22)
+	about_btn.custom_minimum_size = Vector2(320.0, 52.0)
+	about_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	about_btn.pressed.connect(_on_about_pressed)
+	vbox.add_child(about_btn)
+
+	_about_label = Label.new()
+	_about_label.text = "OpenCue adalah game billiard open-source oleh ANOMALYID (Ibra Ramdan), dibangun dengan Godot dan simulasi fisika kustom. Mode saat ini: pertandingan lokal 2 pemain di perangkat yang sama. Bidik dengan mouse atau sentuh, tahan klik / tombol TEMBAK untuk power, lalu lepas untuk menembak."
+	_about_label.custom_minimum_size = Vector2(460.0, 96.0)
+	_about_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_about_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_about_label.add_theme_font_size_override("font_size", 16)
+	_about_label.add_theme_color_override("font_color", Color(0.85, 0.90, 0.97))
+	_about_label.visible = false
+	vbox.add_child(_about_label)
+
+	var hint := Label.new()
+	hint.text = "Esc: kembali ke menu | C: ganti kamera | Tombol spin & TEMBAK di kanan bawah"
+	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hint.add_theme_font_size_override("font_size", 14)
+	hint.add_theme_color_override("font_color", Color(0.60, 0.68, 0.82))
+	vbox.add_child(hint)
+
+	_menu_open = true
+	_menu_layer.visible = true
+	if _hud_layer != null:
+		_hud_layer.visible = false
+
+
+func _open_menu() -> void:
+	_menu_open = true
+	_charging = false
+	_charge = 0.0
+	if _menu_layer != null:
+		_menu_layer.visible = true
+	if _hud_layer != null:
+		_hud_layer.visible = false
+	if get_viewport() != null:
+		get_viewport().gui_release_focus()
+
+
+func _on_start_pressed() -> void:
+	_menu_open = false
+	_charging = false
+	if _menu_layer != null:
+		_menu_layer.visible = false
+	if _hud_layer != null:
+		_hud_layer.visible = true
+	if _phase == Phase.GAME_OVER:
+		_setup_rack()
+	if get_viewport() != null:
+		get_viewport().gui_release_focus()
+
+
+func _on_lab_pressed() -> void:
+	get_tree().change_scene_to_file("res://physics_lab/lab.tscn")
+
+
+func _on_about_pressed() -> void:
+	if _about_label != null:
+		_about_label.visible = not _about_label.visible
 
 
 func _build_environment() -> void:
@@ -426,7 +803,39 @@ func _build_environment() -> void:
 	surface.material_override = cloth_mat
 	add_child(surface)
 
-	var cushion_mat := _material(Color(0.04, 0.26, 0.15), 0.9)
+	# Tema meja Phase 3: slab kayu di bawah kain (tepi kayu terlihat
+	# mengelilingi permukaan), lantai navy sederhana, dan empat kaki
+	# meja. Background navy berasal dari WorldEnvironment di game.tscn.
+	var wood_mat := _material(Color(0.36, 0.22, 0.11), 0.7)
+	var slab := MeshInstance3D.new()
+	var slab_mesh := BoxMesh.new()
+	slab_mesh.size = Vector3(w + 0.58, 0.05, h + 0.58)
+	slab.mesh = slab_mesh
+	slab.position = Vector3(0.0, -0.065, 0.0)
+	slab.material_override = wood_mat
+	add_child(slab)
+
+	var floor_node := MeshInstance3D.new()
+	var floor_mesh := BoxMesh.new()
+	floor_mesh.size = Vector3(16.0, 0.02, 12.0)
+	floor_node.mesh = floor_mesh
+	floor_node.position = Vector3(0.0, -0.60, 0.0)
+	floor_node.material_override = _material(Color(0.03, 0.04, 0.09), 1.0)
+	add_child(floor_node)
+
+	var leg_mat := _material(Color(0.25, 0.15, 0.08), 0.75)
+	for sx in [-1.0, 1.0]:
+		for sz in [-1.0, 1.0]:
+			var leg := MeshInstance3D.new()
+			var leg_mesh := BoxMesh.new()
+			leg_mesh.size = Vector3(0.09, 0.50, 0.09)
+			leg.mesh = leg_mesh
+			leg.position = Vector3(sx * (w * 0.5 - 0.20), -0.34, sz * (h * 0.5 - 0.20))
+			leg.material_override = leg_mat
+			add_child(leg)
+
+	# Cushion memakai material coklat kayu, konsisten dengan slab.
+	var cushion_mat := _material(Color(0.42, 0.26, 0.13), 0.65)
 	for seg in _config.cushion_segments():
 		var a: Vector2 = seg["a"]
 		var b: Vector2 = seg["b"]
@@ -444,6 +853,8 @@ func _build_environment() -> void:
 		add_child(box)
 
 	var pocket_mat := _material(Color(0.02, 0.02, 0.02), 1.0)
+	var rim_mat := _material(Color(0.05, 0.05, 0.06), 0.45)
+	rim_mat.metallic = 0.55
 	for p in _config.pocket_positions():
 		var pocket := MeshInstance3D.new()
 		var cyl := CylinderMesh.new()
@@ -455,6 +866,17 @@ func _build_environment() -> void:
 		pocket.position = Vector3(wp.x, 0.001, wp.z)
 		pocket.material_override = pocket_mat
 		add_child(pocket)
+		# Rim pocket: torus gelap mengelilingi mulut lubang.
+		var rim := MeshInstance3D.new()
+		var torus := TorusMesh.new()
+		torus.inner_radius = _config.pocket_capture_radius * 0.60
+		torus.outer_radius = _config.pocket_capture_radius * 1.02
+		torus.rings = 32
+		torus.ring_segments = 12
+		rim.mesh = torus
+		rim.position = Vector3(wp.x, 0.010, wp.z)
+		rim.material_override = rim_mat
+		add_child(rim)
 
 	_camera = Camera3D.new()
 	_camera.position = Vector3(0.0, 2.05, 2.3)
@@ -467,17 +889,6 @@ func _build_environment() -> void:
 	light.rotation_degrees = Vector3(-55.0, -30.0, 0.0)
 	light.light_energy = 1.2
 	add_child(light)
-
-	var canvas := CanvasLayer.new()
-	add_child(canvas)
-	_hud = Label.new()
-	_hud.position = Vector2(12.0, 10.0)
-	_hud.add_theme_font_size_override("font_size", 18)
-	_hud.add_theme_color_override("font_color", Color(0.95, 0.97, 0.95))
-	_hud.add_theme_color_override("font_shadow_color", Color(0.0, 0.0, 0.0, 0.8))
-	_hud.add_theme_constant_override("shadow_offset_x", 1)
-	_hud.add_theme_constant_override("shadow_offset_y", 1)
-	canvas.add_child(_hud)
 
 
 func _build_balls() -> void:
@@ -493,17 +904,36 @@ func _build_balls() -> void:
 		node.material_override = _material(_ball_color(id), 0.35)
 		add_child(node)
 		_nodes[id] = node
+		# Bola stripe (9-15): pita torus berwarna mengelilingi bola
+		# putih. Bola solid tetap polos tanpa pita. Anak node ikut
+		# node bola, jadi ikut berpindah dan ikut hilang saat masuk
+		# pocket bersama bola induknya.
+		if id > 8:
+			var band := MeshInstance3D.new()
+			var torus := TorusMesh.new()
+			torus.inner_radius = r * 0.62
+			torus.outer_radius = r * 1.04
+			torus.rings = 32
+			torus.ring_segments = 12
+			band.mesh = torus
+			band.material_override = _material(_solid_color(id), 0.35)
+			node.add_child(band)
 
 
-func _ball_color(id: int) -> Color:
+func _solid_color(id: int) -> Color:
 	if id == 0:
 		return Color(0.95, 0.95, 0.92)
 	if id == 8:
 		return Color(0.05, 0.05, 0.05)
-	var base: Color = SOLID_COLORS[(id - 1) % 7] if id <= 7 else SOLID_COLORS[(id - 9) % 7]
+	return SOLID_COLORS[(id - 1) % 7] if id <= 7 else SOLID_COLORS[(id - 9) % 7]
+
+
+func _ball_color(id: int) -> Color:
+	# Bola stripe digambar putih dengan pita torus berwarna solid;
+	# bola lain memakai warna solid penuh.
 	if id > 8:
-		return base.lerp(Color(0.95, 0.95, 0.92), 0.62)
-	return base
+		return Color(0.95, 0.95, 0.92)
+	return _solid_color(id)
 
 
 func _build_helpers() -> void:

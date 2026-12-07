@@ -1,0 +1,64 @@
+# Komposisi lokal fondasi backend OpenCue (Phase 6).
+#
+# PERINGATAN KEAMANAN: seluruh kredensial di berkas ini HANYA contoh
+# untuk pengembangan lokal. JANGAN dipakai di produksi. Untuk
+# lingkungan nyata, ganti melalui variabel lingkungan/secret manager
+# dan jangan pernah menulis rahasia asli ke repositori.
+#
+# Catatan cakupan: kode fondasi saat ini baru memakai PORT untuk
+# layanan api. PostgreSQL dan Redis disediakan sebagai prasyarat
+# domain Phase 6 berikutnya (lihat docs/07-BACKEND.md); domain-domain
+# tersebut BELUM DIIMPLEMENTASIKAN dan belum memakai layanan ini.
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      # Port di dalam kontainer. Port host diatur oleh API_PORT.
+      PORT: "8080"
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-opencue}"
+      POSTGRES_USER: "${POSTGRES_USER:-opencue}"
+      # Contoh lokal saja — JANGAN dipakai di produksi.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-opencue_local_only_change_me}"
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:

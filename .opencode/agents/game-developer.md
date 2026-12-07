@@ -6,7 +6,16 @@ permissions:
     resource: "*"
     effect: deny
   - action: edit
-    resource: "game/**"
+    resource: "game/gameplay/**"
+    effect: allow
+  - action: edit
+    resource: "game/rules/**"
+    effect: allow
+  - action: edit
+    resource: "game/scenes/**"
+    effect: allow
+  - action: edit
+    resource: "game/presentation/**"
     effect: allow
   - action: edit
     resource: "tests/**"

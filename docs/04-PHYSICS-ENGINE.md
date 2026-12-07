@@ -3,7 +3,7 @@
 **Status: PROTOTYPE Phase 1 SUDAH DIIMPLEMENTASIKAN** di `game/physics/`
 (`PhysicsConfig`, `BallState`, `BilliardsSimulation`) dengan physics
 laboratory di `game/physics_lab/` dan suite regresi di
-`tests/physics/run_tests.gd` (13 pengujian lulus pada 7 Des 2026).
+`tests/physics/run_tests.gd` (13 pemeriksaan dari 12 fungsi uji, lulus pada 7 Des 2026).
 **Belum dikalibrasi** terhadap pengukuran lab; konstanta masih nilai
 awal literatur (lihat `docs/RESEARCH.md`).
 
@@ -37,9 +37,11 @@ saling bersentuhan.
 - Alasan: presisi gerakan bola, hasil tabrakan yang dapat diuji secara
   matematis, pengaruh spin terhadap permukaan, konsistensi hasil, dan
   kebutuhan pengujian kasus khusus (regression).
-- Target awal timestep yang diuji: 120 Hz sebagai **titik mulai
-  pengujian** — bukan klaim "paling akurat". Frekuensi harus dievaluasi
-  terhadap kestabilan, performa, dan hasil fisika (lihat `14-TESTING.md`).
+- Substep prototype saat ini **1/480 s** (`PhysicsConfig.substep_dt`),
+  dipilih anti-tunneling pada kecepatan puncak awal. Biaya
+  performanya **BELUM TERVERIFIKASI** di perangkat/server dan
+  frekuensi harus dievaluasi terhadap kestabilan, performa, dan
+  hasil fisika (lihat `14-TESTING.md`).
 
 ## Physics laboratory (target Phase 1)
 
@@ -80,7 +82,9 @@ offset (follow/draw/sidespin), tabrakan antarbola **termasuk throw
 gesekan tangensial (TP A.14) dan transfer spin (TP B.5)**, pantulan
 cushion termasuk efek sidespin, **geometri rahang pocket Diamond**
 (capture sesudah resolusi segmen rail+rahang; pantulan jaw tip
-teruji), dan determinisme penuh (input sama → hasil sama persis).
+teruji), dan deterministik dalam satu build/proses yang sama
+(input sama → hasil sama persis pada build yang sama; lintas
+platform **BELUM TERVERIFIKASI**, lihat ADR 0002).
 
 **Keterbatasan yang diakui (belum dimodelkan / belum dikalibrasi):**
 

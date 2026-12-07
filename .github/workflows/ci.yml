@@ -62,3 +62,21 @@ jobs:
         run: |
           chmod +x tools/run-rules-tests.sh
           ./tools/run-rules-tests.sh
+
+  validasi-backend:
+    name: validasi-backend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ambil kode
+        uses: actions/checkout@v4
+      - name: Bangun image backend (kompilasi Go di Docker)
+        run: docker build -t opencue-backend:foundation backend
+      - name: Jalankan container dan uji /healthz
+        run: |
+          docker run -d --name opencue-api -p 127.0.0.1:18080:8080 opencue-backend:foundation
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            curl -fsS http://127.0.0.1:18080/healthz && break || sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/healthz | grep -q '"status":"ok"'
+          docker logs opencue-api
+          docker rm -f opencue-api

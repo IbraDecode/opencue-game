@@ -35,9 +35,14 @@ Pembangunan bertahap per milestone. Setiap phase punya kriteria selesai
   adalah Phase 3.
 - Exit criteria: satu pertandingan 8-ball utuh dapat dimainkan.
 
-## Phase 3 — Visual & UX
+## Phase 3 — Visual & UX (BERLANGSUNG — prototype)
 
 - Main menu, HUD, animasi, material, lighting, audio, kontrol mobile.
+- Prototype oleh tim selesai secara kode (menu utama, identitas
+  navy/kayu, stripe torus, power bar, kamera halus, kontrol sentuh
+  dasar) dan scene terbukti berjalan headless; rasa visual di layar
+  nyata **belum terverifikasi** dan menunggu playtest manusia
+  (`docs/PLAYTEST.md`). Audio belum dikerjakan.
 - Exit criteria: pengalaman bermain nyaman dan konsisten.
 
 ## Phase 4 — AI Opponent
