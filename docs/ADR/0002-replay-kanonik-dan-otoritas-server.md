@@ -36,8 +36,12 @@
   `config_version` agar replay lama terdeteksi tidak kompatibel.
 - Backend Go tetap hanya layanan akun/data dan tidak mensimulasikan bola.
 
-## Yang belum dikerjakan (jujur)
+## Status implementasi (diperbarui 7 Des 2026)
 
-Belum ada `MatchSession`, belum ada server, kuantisasi parameter
-tembakan baru menjadi arah keputusan, dan klaim lintas-platform
-tetap terbuka (lihat `docs/RESEARCH.md` untuk pola pencatatan bukti).
+Sudah dikerjakan: `MatchSession` menjadi jalur tunggal playable
+(manusia + AI) dan jalur otoritatif server loopback Phase 5;
+`config_version` hadir di sesi dan wire snapshot/hasil; kuantisasi
+grid parameter **belum** dikerjakan (parameter di luar batas
+ditolak, grid tetap menyusul); recorder replay belum ada dan klaim
+lintas-platform tetap terbuka (lihat `docs/RESEARCH.md` untuk
+pola pencatatan bukti).

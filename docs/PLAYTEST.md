@@ -10,14 +10,21 @@ bidikan, power, spin, kamera, dan penempatan bola di tangan.
 > - Scene yang diuji adalah prototipe lokal 2 pemain di
 >   `game/scenes/game.tscn` dengan logika di
 >   `game/gameplay/playable_game.gd`.
-> - Ini **bukan** multiplayer (Phase 5), **bukan** tampilan final
->   Phase 3, dan fisika masih **prototype yang belum dikalibrasi lab**
->   (lihat catatan kejujuran di `CHANGELOG.md`). Backend **belum
->   diimplementasikan**. Lawan AI kini ada sebagai **prototype Phase 4
->   sprint ini** (mode "Lawan AI" di menu): ujilah sebagai prototype,
->   bukan sebagai AI produksi, dan catat perilaku per level apa adanya.
->   Hasil verifikasi sprint dinyatakan oleh pemimpin tim, bukan oleh
->   panduan ini.
+> - Scene lokal ini **bukan** multiplayer online, **bukan** tampilan
+>   final Phase 3, dan fisika masih **prototype yang belum
+>   dikalibrasi lab** (lihat catatan kejujuran di `CHANGELOG.md`).
+>   Backend **belum diimplementasikan**. Lawan AI kini ada sebagai
+>   **prototype Phase 4 sprint ini** (mode "Lawan AI" di menu): ujilah
+>   sebagai prototype, bukan sebagai AI produksi, dan catat perilaku
+>   per level apa adanya. Hasil verifikasi sprint dinyatakan oleh
+>   pemimpin tim, bukan oleh panduan ini.
+> - Di luar scene lokal itu, **prototype multiplayer loopback Phase 5
+>   sudah dibangun sprint ini** (dijelaskan pada bagian
+>   "Multiplayer loopback (2 proses)" di bawah): dedicated server
+>   headless + dua klien di mesin yang sama/jaringan lokal. Itu
+>   **bukan** multiplayer internet — matchmaking, ranking backend,
+>   reconnect, spectator, enkripsi, dan autentikasi **belum ada** —
+>   dan panduan ini tidak menyatakan hasil uji lulus sprint tersebut.
 > - Interaksi mouse belum terverifikasi secara headless; sesi
 >   playtest manusia justru cara untuk memeriksanya secara nyata.
 >   Laporkan apa yang benar-benar Anda amati, bukan apa yang
@@ -153,6 +160,90 @@ Sulit, Pakar, Master), catat:
   (mis. bola putih menempel cushion/bola lain tanpa alasan)?
 - Apakah AI tampak menargetkan kantong tertentu, atau bermain aman
   (*safety shot*) ketika pot sulit?
+
+## Multiplayer loopback (2 proses)
+
+Bagian ini menguji **prototype dedicated server loopback Phase 5 yang
+dibangun sprint ini** (lihat `docs/06-MULTIPLAYER.md`): satu server
+Godot headless dan dua klien permainan, semuanya loopback/LAN saja —
+**bukan** multiplayer internet. Pada prototype ini tembakan divalidasi
+oleh sesi server dan klien menerima snapshot otoritatif server; klien
+tidak mensimulasikan hasil. Panduan ini tidak menyatakan hasil uji
+lulus — hasil verifikasi sprint dinyatakan oleh pemimpin tim; tugas
+Anda di sini mencatat apa yang benar-benar teramati di kedua jendela.
+
+### Menjalankan server
+
+Jalankan server lebih dulu di terminal terpisah, lalu biarkan terminal
+itu tetap terbuka selama uji:
+
+```bash
+godot --headless --path game res://server/server_main.tscn
+```
+
+- Ganti `godot` dengan nama biner Godot di sistem Anda bila berbeda.
+- Server membaca port dari env `OPENCUE_PORT`; bila env itu tidak
+  diatur, port default-nya 7000. Catat port yang dipakai pada laporan
+  Anda bila Anda mengubahnya.
+- Server ini adalah proses headless tanpa jendela permainan: tampilannya
+  hanya di terminal tempat ia dijalankan. Catat pesan/error terminal
+  server apa adanya pada laporan, terutama bila klien gagal bergabung.
+
+### Klien kedua bergabung
+
+1. Jalankan permainannya seperti biasa (instance pertama) dan bergabung
+   ke server loopback melalui menu **Multiplayer Loopback**.
+2. Untuk lawan mainnya, jalankan **instance game kedua** — misalnya
+   jalankan proyek sekali lagi dari editor/biner yang sama sehingga ada
+   dua jendela permainan — lalu pilih **Multiplayer Loopback** dan
+   bergabung ke server loopback yang sama. Di satu komputer ini berarti
+   dua jendela permainan berdampingan.
+3. Lobby prototype menampung 2 pemain. Catat kapan kedua klien terlihat
+   sudah berada di lobby yang sama (atau catat bila klien kedua tidak
+   pernah masuk — itu temuan, bukan kegagalan sesi uji).
+
+### Urutan uji manual
+
+Lakukan berurutan sejauh memungkinkan, dan amati **kedua jendela**
+setiap kali:
+
+1. **Host break:** dari klien host, lakukan tembakan break. Catat
+   apakah susunan bola dan geraknya muncul sama di jendela lawan,
+   termasuk bola yang masuk kantong bila ada.
+2. **Giliran berganti:** mainkan tembakan sampai giliran berpindah
+   (mis. tembakan tanpa pot atau foul). Catat apakah indikator giliran
+   di kedua jendela sepakat siapa yang boleh membidik berikutnya, dan
+   apakah jendela yang bukan gilirannya tidak dapat menentukan hasil
+   tembakan — yang menentukan adalah snapshot dari server.
+3. **Ball-in-hand:** bila muncul (mis. setelah foul/scratch), tempatkan
+   bola putih dari jendela pemain yang berhak. Catat apakah penempatan
+   hanya dapat dilakukan di jendela itu, dan apakah jendela lawan
+   menerima posisi bola putih yang sama setelahnya.
+4. **Cabut jendela lawan:** tutup satu jendela klien di tengah
+   pertandingan, lalu amati jendela yang tersisa dan terminal server.
+   Reconnect **belum ada** pada prototype ini, jadi yang dicatat adalah
+   perilaku jujurnya: apakah permainan berhenti menunggu, menampilkan
+   kesalahan, atau server tetap berjalan — laporkan apa adanya, jangan
+   mengasumsikan lawan harus bisa menyambung lagi.
+
+### Checklist lapor multiplayer loopback
+
+Salin blok ini ke laporan sesi Anda:
+
+```markdown
+Multiplayer loopback (2 proses) — [tanggal], penguji: [nama],
+Godot: [versi], OS: [os/perangkat], port server (OPENCUE_PORT): [7000/format lain]
+- [ ] Server dijalankan dengan godot --headless --path game res://server/server_main.tscn dan terminal server dibiarkan terbuka
+- [ ] Klien pertama bergabung lewat menu Multiplayer Loopback
+- [ ] Instance game kedua dibuka (jendela kedua) dan bergabung ke server yang sama
+- [ ] Kedua klien terlihat berada di lobby 2 pemain yang sama
+- [ ] Host break dilakukan dan susunan/gerak bola teramati di kedua jendela
+- [ ] Giliran berganti teramati dan indikator giliran kedua jendela sepakat
+- [ ] Ball-in-hand dicoba bila muncul: penempatan hanya dari jendela yang berhak, posisi sama di jendela lawan (atau dicatat bila tidak muncul)
+- [ ] Jendela lawan ditutup di tengah pertandingan; perilaku jendela tersisa dan terminal server dicatat apa adanya
+- [ ] Pesan/error terminal server dan kedua klien dicatat (atau tidak ada)
+- [ ] Perbedaan tampilan antarjendela dicatat sebagai temuan (atau tidak teramati)
+```
 
 ## Sesi yang disarankan (±15–20 menit)
 
@@ -291,11 +382,16 @@ Apa yang terjadi pada masukan Anda setelah terkumpul:
 
 ## Hal yang belum ada (bukan bug playtest)
 
-- Multiplayer, matchmaking, dan akun/backend: **belum
-  diimplementasikan** (Phase 5–6). Lawan AI bukan multiplayer:
-  ia adalah prototype Phase 4 lokal sprint ini (lihat
-  `docs/08-AI-SYSTEM.md` untuk keterbatasannya, termasuk belum ada
-  kurva masse lanjutan dan evaluasi satu tembakan greedy).
+- Multiplayer internet, matchmaking, dan akun/backend: **belum
+  diimplementasikan** (Phase 5–6). Prototype multiplayer loopback
+  sprint ini (server headless + dua klien, loopback/LAN saja) sudah
+  ada dan diuji lewat bagian "Multiplayer loopback (2 proses)" di
+  atas, tetapi lobby publik/matchmaking/ranking backend, reconnect,
+  spectator, enkripsi, dan autentikasi **belum ada** (lihat
+  `docs/06-MULTIPLAYER.md`). Lawan AI bukan multiplayer: ia adalah
+  prototype Phase 4 lokal sprint ini (lihat `docs/08-AI-SYSTEM.md`
+  untuk keterbatasannya, termasuk belum ada kurva masse lanjutan dan
+  evaluasi satu tembakan greedy).
 - Menu pause / `Esc`: menu utama sudah ada, tetapi simulasi tidak berhenti (belum ada pause sungguhan) di prototipe ini.
 - Tampilan final Phase 3: meja, bola, dan HUD masih prototipe kasar
   yang disengaja. Nilai keterbacaannya, tetapi jangan mengharapkan
