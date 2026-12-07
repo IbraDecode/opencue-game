@@ -7,14 +7,17 @@ Dikembangkan oleh **ANOMALYID**
 
 ## Status proyek
 
-Proyek berada pada **Phase 0 — Fondasi**: struktur repositori, dokumentasi
-induk, aturan pengembangan, struktur tim manusia dan agent, serta kerangka
-awal proyek Godot di folder `game/`.
+Proyek berada pada **Phase 1 — Physics Prototype (berlangsung)**:
+Phase 0 (fondasi repositori, dokumentasi, aturan, tim agent/skill,
+CI) selesai; prototype simulasi billiard kustom sudah berjalan di
+`game/physics/` dengan physics laboratory (`game/physics_lab/`) dan
+11 pengujian regresi yang lulus (`tests/physics/`).
 
-Pada tahap ini **fisika billiard dan gameplay 8-ball belum diimplementasikan**.
-Langkah berikutnya adalah Phase 1 (physics prototype + physics laboratory),
-mengikuti `docs/17-ROADMAP.md`. Dokumen di repositori ini membedakan dengan
-jelas mana yang sudah dibuat, mana yang baru direncanakan, dan mana yang
+Pada tahap ini **gameplay 8-ball belum diimplementasikan** dan fisika
+masih prototype yang **belum dikalibrasi lab**. Langkah berikutnya
+menurut `docs/17-ROADMAP.md`: kalibrasi Phase 1 lalu Phase 2
+(core gameplay). Dokumen di repositori ini membedakan dengan jelas
+mana yang sudah dibuat, mana yang baru direncanakan, dan mana yang
 belum terverifikasi — tidak ada klaim palsu.
 
 ## Prinsip produk

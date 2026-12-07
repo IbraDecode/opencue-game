@@ -1,7 +1,11 @@
 # 04 — Physics Engine
 
-**Status: RANCANGAN Phase 1. Belum ada implementasi fisika di repositori
-ini.** Dokumen ini adalah spesifikasi yang akan dibangun dan diuji.
+**Status: PROTOTYPE Phase 1 SUDAH DIIMPLEMENTASIKAN** di `game/physics/`
+(`PhysicsConfig`, `BallState`, `BilliardsSimulation`) dengan physics
+laboratory di `game/physics_lab/` dan suite regresi di
+`tests/physics/run_tests.gd` (11 pengujian lulus pada 7 Des 2026).
+**Belum dikalibrasi** terhadap pengukuran lab; konstanta masih nilai
+awal literatur (lihat `docs/RESEARCH.md`).
 
 Fisika adalah jantung OpenCue dan prioritas teknis tertinggi. Bola
 billiard bukan sekadar benda yang bergerak lalu berhenti: ada sliding
@@ -66,6 +70,25 @@ Rincian bukti ada di `docs/RESEARCH.md` (verifikasi 7 Desember 2026):
   masterplan proyek. **Status: BELUM TERVERIFIKASI langsung** oleh tim
   (jurnal belum dibaca/diakses pada Phase 0) — verifikasi bibliografis
   adalah tugas riset Phase 1 sebelum model tersebut dipakai.
+
+## Status implementasi Phase 1 (prototype)
+
+Sudah berjalan dan teruji regresi (11 pengujian di
+`tests/physics/run_tests.gd`, lulus 7 Des 2026): dinamika bola,
+gesekan sliding→rolling beserta spin horizontal, pukulan cue dengan
+offset (follow/draw/sidespin), tabrakan normal antarbola, pantulan
+cushion termasuk efek sidespin, tangkap pocket sederhana, dan
+determinisme penuh (input sama → hasil sama persis).
+
+**Keterbatasan yang diakui (belum dimodelkan):**
+
+- Throw antarbola (gesekan tangensial saat tabrakan, mu_b 0.03–0.08)
+  dan transfer spin antarbola.
+- Geometri rahang pocket (capture radius saat ini penyederhanaan).
+- Kontak cushion memakai model Coulomb + grip Phase 1; perlu
+  kalibrasi terhadap literatur (mis. HSV B.15) dan lab.
+- Semua konstanta adalah nilai awal literatur Dr. Dave
+  (lihat `RESEARCH.md`), **belum** hasil kalibrasi pengukuran.
 
 ## Aturan perubahan fisika
 

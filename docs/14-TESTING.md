@@ -14,13 +14,19 @@
 | Performance tests | FPS dan penggunaan memori |
 | Platform tests | Android dan desktop |
 
-## Yang sudah berjalan pada Phase 0
+## Yang sudah berjalan
 
 - `./tools/check-foundation.sh` — validasi berkas wajib, tanda tangan,
   dan frontmatter agent/skill (lokal + CI job `validasi-fondasi`).
 - Import headless proyek Godot dengan 4.7.2.stable (CI job
   `validasi-godot`).
-- **Belum ada** pengujian fisika apa pun karena fisika belum ditulis.
+- **Suite regresi fisika Phase 1** (`tests/physics/run_tests.gd`,
+  11 pengujian): jarak berhenti rolling, transisi skid→rolling 5/7,
+  restitusi tabrakan, cut 45°/aturan 90°, draw shot, restitusi
+  cushion, pocket, sidespin cushion, kehilangan energi,
+  determinisme & non-overlap. Dijalankan via
+  `./tools/run-physics-tests.sh` dan CI job `validasi-fisika`.
+  Physics laboratory visual: `game/physics_lab/lab.tscn`.
 
 ## Target performa (target engineering — BUKAN hasil terukur)
 

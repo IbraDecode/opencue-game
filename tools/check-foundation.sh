@@ -45,6 +45,13 @@ wajib=(
   ".opencode/agents/physics-engineer.md"
   ".github/workflows/ci.yml"
   ".github/pull_request_template.md"
+  "game/physics/physics_config.gd"
+  "game/physics/ball_state.gd"
+  "game/physics/billiards_simulation.gd"
+  "game/physics_lab/lab.gd"
+  "game/physics_lab/lab.tscn"
+  "tests/physics/run_tests.gd"
+  "tools/run-physics-tests.sh"
 )
 
 for f in "${wajib[@]}"; do
