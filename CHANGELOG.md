@@ -204,6 +204,44 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
   selesai (lihat ADR 0003). Hasil verifikasi dinyatakan oleh
   pemimpin tim.
 
+- Mode per-instance (sprint ini): satu proses server per match lewat
+  env assignment — `match_id` dan token server serta direktori
+  replay disuntikkan saat launch, dengan env per-instance
+  `OPENCUE_EXIT_AFTER_REPORT` (persis "1": keluar sesudah laporan
+  backend sukses) dan `OPENCUE_MATCH_DEADLINE_SEC` (timeout bila
+  batas terlampaui sebelum pertandingan selesai) pada
+  `server_main`. Batasnya: belum ada orchestrator multi-match.
+- Persistensi replay server tiap tembakan sukses (sprint ini):
+  salinan replay persisten server kini ditulis ke direktori replay
+  pada setiap tembakan sukses disertai berkas `.sig` berisi tanda
+  tangan hasil, sesudah broadcast `shot_result` — memperluas
+  persistensi saat game over pada sprint binding di atas.
+- Penyimpanan `replay_json` backend (sprint ini): hasil internal
+  per-instance membawa isi `replay_json` (reporter Godot mengirimnya
+  sebagai field opsional bila non-kosong; handler menerima field
+  itu secara opsional) dan backend menyimpannya pada kolom
+  `matches.replay_json` (beserta `matches.config_version`) dalam
+  penyelesaian yang sama, yang disediakan lewat
+  `GET /internal/matches/{id}/replay` (respons match biasa tidak
+  pernah memuat field itu). Tanda tangan memakai shared secret yang
+  sama dengan token server, dan backend hanya memverifikasi HMAC —
+  bukan isi replay.
+- Verifier replay mandiri (sprint ini): pemeriksaan bukti tersendiri
+  `MatchRecorder.verify_replay_text` di luar backend dan proses
+  server yang memainkan pertandingan, dengan CLI berkas
+  `tests/server/run_verifier_cli.gd` — format v2 saja diterima
+  sebagai bukti (v1 ditolak), hash SHA-256 atas string
+  `replay_json` persis, putar ulang harus mereproduksi
+  `final_state`, winner harus game over, dan `replay_signature`
+  diverifikasi. Verifier bukan syarat wajib sebelum hasil diterima
+  backend pada keputusan ini.
+- Harness instance proof (sprint ini):
+  `tools/run-instance-proof-test.sh` menjalankan rantai
+  per-instance end-to-end (backend match+assignment -> launch server
+  env -> klien join token -> persist replay -> lapor bertanda
+  tangan -> verifier). Hasil verifikasi dinyatakan oleh pemimpin
+  tim.
+
 Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
 lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
 terverifikasi headless); AI kini ada sebagai **prototype Phase 4
@@ -233,4 +271,8 @@ dan moderation **belum diimplementasikan**, Redis **belum dipakai**
 pada sprint ini, dan isi replay tetap **belum terverifikasi backend
 terhadap isi** (tanda tangan HMAC sprint binding assignment hanya
 mengikat tuple hasil), sehingga replay belum menjadi bukti
+anti-cheat yang selesai. Pada mode per-instance, verifier mandiri
+adalah pemeriksaan bukti tersendiri dan bukan syarat wajib backend
+sebelum hasil diterima (backend hanya memverifikasi HMAC atas tuple
+hasil, bukan isi replay), sehingga replay tetap belum menjadi bukti
 anti-cheat yang selesai.

@@ -67,6 +67,8 @@ Data satu pertandingan ranked/casual dan hasilnya.
 | `result_source` | `TEXT NOT NULL DEFAULT 'participants'` | Asal penyelesaian hasil: `participants` (jalur laporan peserta biasa) atau `dedicated_server` (jalur internal dedicated server, lihat `docs/07-BACKEND.md`) |
 | `replay_hash` | `TEXT`, boleh `NULL` | Hash replay yang dikirim dedicated server pada jalur internal; `NULL` pada jalur peserta biasa atau bila hash kosong |
 | `replay_signature` | `TEXT`, boleh `NULL` | Tanda tangan HMAC atas tuple `(match_id\|winner\|replay_hash\|config_version)` dari dedicated server pada jalur internal sprint binding assignment; `NULL` pada jalur peserta biasa (rincian di `docs/07-BACKEND.md` dan ADR 0003) |
+| `config_version` | `INT`, boleh `NULL` | `config_version` sesi dari body hasil internal jalur dedicated server sprint per-instance (tidak diserialisasi pada respons match biasa); `NULL` pada jalur peserta biasa |
+| `replay_json` | `TEXT`, boleh `NULL` | String `replay_json` format v2 yang dikirim dedicated server pada hasil internal per-instance dan disimpan backend pada penyelesaian hasil itu; hanya dibaca endpoint internal replay (tidak diserialisasi pada respons match biasa) |
 | `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | Waktu pertandingan dibuat |
 | `finished_at` | `TIMESTAMPTZ`, boleh `NULL` | Waktu pertandingan selesai |
 
@@ -111,6 +113,17 @@ yang sama. Jalur peserta biasa tetap menyimpan
 hasil yang dikirimkan; backend tetap tidak memverifikasi
 `replay_hash` terhadap isi berkas replay pertandingan (backend Go
 tidak mensimulasikan bola dan tidak membaca berkas replay server).
+
+Pada sprint per-instance, jalur internal menyimpan string
+`replay_json` pada kolom `matches.replay_json` (dan `config_version`
+pada `matches.config_version`) dalam penyelesaian yang sama,
+sehingga isi rekaman tersedia bagi endpoint internal replay
+(`GET /internal/matches/{id}/replay` membacanya dari kolom itu; ia
+satu-satunya respons yang memuat `replay_json`). Jalur peserta biasa tetap menyimpan
+`replay_json = NULL` dan `config_version = NULL`. Tanda tangan HMAC
+tetap memakai shared secret yang sama dengan token server, dan
+backend tetap hanya memverifikasi HMAC atas tuple hasil — bukan isi
+`replay_json` — pada keputusan ini.
 
 ### `match_assignments`
 

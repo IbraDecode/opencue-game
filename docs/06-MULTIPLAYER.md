@@ -72,6 +72,20 @@ permainan lokal abadi.
   backend/server, token lobby reconnect tetap dapat ditebak, dan
   binding ini masih satu server loopback — bukan assignment
   per-instance dengan peluncuran server per match (lihat ADR 0003).
+- **Sprint per-instance (ditambahkan sprint ini):** satu proses
+  server per match dengan binding env saat launch (`match_id`, token
+  server, direktori replay, `OPENCUE_EXIT_AFTER_REPORT`,
+  `OPENCUE_MATCH_DEADLINE_SEC` pada `server_main`), penulisan replay
+  persisten tiap tembakan sukses disertai `.sig`, reporter yang
+  membawa `replay_json` pada laporan hasil, kolom `replay_json`
+  pada store backend, handler hasil internal yang meneruskan isi
+  replay itu, route `GET /internal/matches/{id}/replay`, dan
+  verifier replay mandiri — semuanya sudah teramati di kode pada
+  pembacaan terakhir dokumentasi ini. Fondasi sebelumnya adalah
+  pengambilan assignment, verifikasi token gabung saat hello, dan
+  laporan hasil internal bertanda tangan HMAC (lihat subseksi
+  per-instance di bawah dan ADR 0003). Backend hanya memverifikasi
+  HMAC, bukan isi replay.
 - **Belum ada:** lobby publik, matchmaking, dan ranking backend,
   spectator/late-join penuh, multiplayer internet-ready (prototype ini
   loopback/LAN saja), serta enkripsi dan autentikasi. Dengan kata
@@ -236,9 +250,10 @@ ini hanya merangkum alurnya tanpa perintah panjang.
    `OPENCUE_REPLAY_DIR` untuk berkas replay persisten — kosong
    berarti default `user://replays/server`). Server mengambil
    assignment lewat `GET /internal/matches/{id}/assignment`
-   (hanya hash token per pemain); bila pengambilan itu gagal,
-   server mencatat kegagalan tersebut dan tetap listen pada mode
-   loopback lama (assignment bersifat opsional per konfigurasi).
+   (hanya hash token per pemain); bila pengambilan itu gagal pada
+   mode binding (`OPENCUE_BACKEND_MATCH_ID` disetel), server
+   fail-closed: keluar tanpa bind, bukan turun ke mode loopback
+   lama (audit arsitek).
 4. **Join token menentukan slot.** Setelah assignment termuat,
    peer yang terhubung menunggu dalam keadaan pending sampai
    hello-nya terverifikasi: server membandingkan SHA-256 token
@@ -262,6 +277,64 @@ masih tersimpan di basis data prototype, *expiry* assignment belum
 ditegakkan backend/server, dan binding ini masih satu server
 loopback — belum ada assignment per-instance dengan peluncuran
 satu proses server khusus per match.
+
+## Alur per-instance (sprint ini)
+
+**Status: ditambahkan sprint ini.** Yang sudah teramati di kode
+pada pembacaan terakhir dokumentasi ini adalah assignment backend,
+pengambilan assignment oleh server, verifikasi join token saat hello,
+env per-instance pada `server_main`, persistensi replay server tiap
+tembakan sukses, reporter yang membawa `replay_json`, kolom
+`replay_json` pada store backend, handler hasil internal, route
+`GET /internal/matches/{id}/replay`, verifier mandiri, dan laporan
+hasil internal bertanda tangan HMAC. Ringkasan alurnya:
+
+1. **Backend membuat match + assignment.** Match backend dibuat
+   lebih dulu dan assignment record-nya memuat kedua peserta, mode,
+   token gabung per pemain, dan *expiry* (lihat subseksi binding
+   assignment di atas).
+2. **Launch server per-instance lewat env.** Satu proses dedicated
+   server diluncurkan untuk satu match dengan binding prototype
+   per-instance yang disuntikkan saat launch: `match_id`
+   (`OPENCUE_BACKEND_MATCH_ID`), token server (`GODOT_SERVER_TOKEN`),
+   dan direktori replay (`OPENCUE_REPLAY_DIR`). Env per-instance
+   lain mode ini adalah `OPENCUE_EXIT_AFTER_REPORT` (persis "1":
+   proses keluar sesudah laporan backend sukses) dan
+   `OPENCUE_MATCH_DEADLINE_SEC` (detik > 0: proses keluar karena
+   timeout bila batas sejak start terlampaui sebelum pertandingan
+   selesai) — keduanya sudah ada sebagai pembacaan env pada
+   `server_main` saat pembacaan terakhir.
+3. **Klien join dengan token.** Masing-masing peserta menyajikan
+   join token miliknya saat hello; server memverifikasi SHA-256
+   token terhadap hash assignment sehingga slot ditentukan token,
+   bukan urutan connect.
+4. **Persist replay server.** Setiap tembakan sukses menuliskan
+   salinan replay persisten server ke direktori replay disertai
+   berkas `.sig`, sesudah broadcast `shot_result` — kode yang
+   teramati pada pembacaan terakhir sudah menulisnya pada jalur
+   tiap tembakan sukses ini.
+5. **Lapor bertanda tangan.** Saat pertandingan selesai, hasil
+   internal dilaporkan ke endpoint internal backend bertanda
+   tangan HMAC atas `(match_id|winner|replay_hash|config_version)`;
+   laporan per-instance juga membawa isi `replay_json` (string
+   persis yang di-hash), yang ditujukan disimpan backend pada kolom
+   `matches.replay_json` dan disediakan lewat
+   `GET /internal/matches/{id}/replay` (lihat `docs/07-BACKEND.md`).
+6. **Verifier mandiri.** Verifier tersendiri
+   (`MatchRecorder.verify_replay_text`, dengan CLI berkas
+   `tests/server/run_verifier_cli.gd`) memeriksa bukti di luar
+   backend: format v2 saja yang diterima sebagai bukti, hash
+   SHA-256 atas string `replay_json` persis dibandingkan dengan
+   `replay_hash`, putar ulang harus mereproduksi `final_state`,
+   winner harus game over (1/2, bukan 0), dan `replay_signature`
+   diverifikasi.
+
+Batas terbuka alur ini dinyatakan eksplisit: belum ada orchestrator
+multi-match yang meluncurkan banyak proses server per match, tanda
+tangan memakai shared secret yang sama dengan token server
+(`GODOT_SERVER_TOKEN`/`X-Server-Token`), dan verifier belum menjadi
+syarat wajib sebelum hasil diterima backend — backend hanya
+memverifikasi HMAC, bukan isi replay.
 
 ## Recorder replay server (prototype)
 

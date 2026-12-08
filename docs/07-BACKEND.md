@@ -34,7 +34,8 @@ players (id, email, username, display_name, password_hash, rating,
          wins, losses, draws, created_at)
 matches (id, mode, player1_id, player2_id, status, winner_id,
          reported_winner_id, reported_by_id, result_source,
-         replay_hash, replay_signature, created_at, finished_at)
+         replay_hash, replay_signature, config_version, replay_json,
+         created_at, finished_at)
 match_assignments (match_id, player1_id, player2_id, mode,
                    join_token_player1, join_token_player2,
                    expires_at, created_at)
@@ -47,6 +48,18 @@ ranking_history (id, match_id, player_id, rating_before, rating_after,
 Penyimpanan memakai PostgreSQL (store `pgx`, dibuat dengan
 `CREATE TABLE IF NOT EXISTS` saat startup), dengan mode memori bila
 `DATABASE_URL` kosong. Redis **BELUM dipakai pada sprint ini**.
+
+**Kolom sprint per-instance pada store backend (teramati pada
+pembacaan terakhir dokumentasi ini):** `matches.replay_json`
+(string `replay_json` format v2 dari dedicated server, disimpan
+bersama penyelesaian hasil internal) dan `matches.config_version`
+di samping `replay_hash`/`replay_signature` yang sudah ada; jalur
+peserta tetap menyimpan kolom-kolom replay itu `NULL`. Keduanya
+tidak diserialisasi pada respons match biasa — hanya endpoint
+internal replay yang membacanya (handler hasil internal meneruskan
+field body itu ke store, dan route
+`GET /internal/matches/{id}/replay` menyediakannya).
+Rincian kolom ada di `docs/12-DATABASE.md`.
 
 Entitas rancangan berikut **belum ada skema maupun implementasinya**
 (Phase 6 lanjutan / phase berikutnya):
@@ -120,14 +133,17 @@ dedicated server Godot:
 
 ```text
 GET  /internal/matches/{id}/assignment
+GET  /internal/matches/{id}/replay
 POST /internal/matches/{id}/result
 ```
 
-Kedua endpoint internal ini memakai pengamanan yang sama: tanpa
-token Bearer pemain, wajib membawa header `X-Server-Token` yang
-harus sama dengan nilai lingkungan `GODOT_SERVER_TOKEN` pada
-backend, dan keduanya **dinonaktifkan** (membalas `503`) bila
-`GODOT_SERVER_TOKEN` kosong.
+Endpoint internal yang sudah terimplementasi memakai pengamanan
+yang sama: tanpa token Bearer pemain, wajib membawa header
+`X-Server-Token` yang harus sama dengan nilai lingkungan
+`GODOT_SERVER_TOKEN` pada backend, dan **dinonaktifkan** (membalas
+`503`) bila `GODOT_SERVER_TOKEN` kosong. Hal yang sama berlaku
+untuk `GET .../replay` pada daftar di atas (pola pengamanan yang
+sama persis dengan handler hasil internal).
 
 - **`GET /internal/matches/{id}/assignment`** (sprint binding
   assignment) adalah jalur dedicated server mengambil assignment
@@ -162,7 +178,20 @@ backend, dan keduanya **dinonaktifkan** (membalas `503`) bila
   lewat endpoint ini. Token inilah yang disajikan klien kepada
   dedicated server saat hello pada mode assignment.
 
-- Endpoint ini **bukan** endpoint pemain: ia tidak memakai token
+- **`GET /internal/matches/{id}/replay`** (sprint per-instance)
+  adalah jalur internal untuk menyediakan isi replay yang tersimpan:
+  responsnya memuat ringkasan hasil (`match_id`, `winner_id`,
+  `replay_hash`, `replay_signature`, `config_version`) beserta
+  `replay_json` tersimpan apa adanya dari kolom
+  `matches.replay_json` — satu-satunya respons yang memuat field
+  itu, karena respons match biasa tidak pernah memuatnya. Match
+  tidak ada membalas 404, dan `replay_json` yang belum tersimpan
+  (termasuk match yang selesai lewat jalur peserta, hasil internal
+  tanpa `replay_json`, dan match yang masih pending) juga membalas
+  404. Pengamanannya mengikuti pola endpoint internal yang sudah
+  ada (`X-Server-Token` terhadap `GODOT_SERVER_TOKEN`, tanpa token
+  Bearer pemain; env kosong 503, token salah 401).
+- Endpoint hasil internal **bukan** endpoint pemain: ia tidak memakai token
   Bearer pemain, melainkan wajib membawa header `X-Server-Token`
   yang harus sama dengan nilai lingkungan `GODOT_SERVER_TOKEN`
   pada backend. Bila `GODOT_SERVER_TOKEN` kosong, endpoint
@@ -187,7 +216,15 @@ backend, dan keduanya **dinonaktifkan** (membalas `503`) bila
   tanda tangan yang tidak cocok ditolak sebagai tidak valid, dan
   dalam kedua kasus match tidak diselesaikan lewat jalur internal. Hash yang tidak
   memenuhi format itu juga ditolak dan match tidak diselesaikan
-  lewat jalur internal.
+  lewat jalur internal. Pada sprint per-instance, body hasil
+  internal juga membawa `replay_json` — string rekaman format v2 yang
+  di-hash untuk `replay_hash` itu (reporter Godot mengirimnya
+  sebagai field opsional bila non-kosong; handler menerima field
+  itu secara opsional dengan batas ukuran, dan store menyimpannya
+  pada kolom `matches.replay_json` — string kosong disimpan
+  `NULL` — dalam penyelesaian yang sama. `replay_json` tidak ikut
+  dalam pesan HMAC dan backend tetap tidak memeriksa bahwa
+  `replay_hash` adalah hash dari isinya).
 - Berbeda dari `POST /api/v1/matches/{id}/result` yang mencatat
   laporan peserta dan menunggu konfirmasi dua pihak, jalur
   internal menyelesaikan match secara langsung dengan semantik
@@ -206,7 +243,10 @@ backend, dan keduanya **dinonaktifkan** (membalas `503`) bila
   di `docs/12-DATABASE.md`). Dengan kata lain, pasangan nilai
   (`dedicated_server` + hash + tanda tangan) dan (`participants` +
   `NULL`) adalah dua semantik penyelesaian yang berbeda dan tidak
-  boleh dicampur dalam dokumentasi.
+  boleh dicampur dalam dokumentasi. Pada per-instance, pasangan
+  jalur internal itu diperluas dengan isi `replay_json` pada kolom
+  `matches.replay_json` (jalur peserta tetap `NULL` untuk kolom
+  tersebut).
 - Jalur ini adalah **jalur integritas hasil target**: hasil resmi
   ditujukan untuk berasal dari server pertandingan yang
   authoritative, bukan dari laporan sepihak peserta.
@@ -222,7 +262,12 @@ backend, dan keduanya **dinonaktifkan** (membalas `503`) bila
   membaca berkas replay server dan tidak membuktikan bahwa hash
   yang diterima cocok dengan isi rekaman pertandingan tertentu.
   Jadi endpoint ini menyediakan sisi backend dari jalur tersebut,
-  bukan klaim anti-cheat yang sudah selesai.
+  bukan klaim anti-cheat yang sudah selesai. Verifier replay
+  mandiri sprint per-instance (format v2 saja,
+  hash atas string `replay_json` persis, tanda tangan diverifikasi)
+  juga bukan syarat wajib sebelum hasil diterima backend pada
+  keputusan ini — backend hanya memverifikasi HMAC, bukan isi
+  replay.
 
 Kelompok rancangan berikut **BELUM diimplementasikan**:
 
@@ -295,6 +340,16 @@ backend Go) kini pada format `opencue-replay` versi 2:
   per-instance dengan peluncuran server per match), token gabung
   mentah assignment masih tersimpan di basis data prototype, dan
   token lobby reconnect tetap dapat ditebak (lihat ADR 0003).
+- Pada sprint per-instance, dedicated server satu-proses-per-match
+  menulis replay persisten tiap tembakan sukses disertai berkas
+  `.sig` (sudah teramati di `server_main` pada pembacaan terakhir),
+  laporan internalnya membawa `replay_json` untuk disimpan backend
+  pada kolom `matches.replay_json` dan disediakan lewat
+  `GET /internal/matches/{id}/replay`.
+  Batasnya sama seperti di atas: tanda tangan memakai shared secret
+  yang sama dengan token server, belum ada orchestrator multi-match,
+  dan verifier mandiri belum menjadi syarat wajib penerimaan backend
+  (lihat ADR 0003).
 - Isi replay **belum terverifikasi backend** (siapa pun dapat
   memfabrikasi JSON yang konsisten), sehingga belum menjadi bukti
   anti-cheat — batasan yang sama berlaku bagi `replay_hash` dan

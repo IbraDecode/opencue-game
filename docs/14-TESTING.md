@@ -75,11 +75,12 @@
   manual via `tools/run-ai-timing.sh`, tidak di CI): mencetak durasi
   `choose_shot` per level tanpa assertion milidetik. Angka terbaru
   ada di `docs/08-AI-SYSTEM.md`.
-- **Suite Lobby** (`tests/server/run_lobby_tests.gd`, 17 pemeriksaan):
+- **Suite Lobby** (`tests/server/run_lobby_tests.gd`, 31 pemeriksaan):
   lobby prototype dedicated server loopback di `game/server/`
   (server headless Phase 5, lihat `docs/06-MULTIPLAYER.md`) termasuk
   round-trip snapshot-data sesi. Hasil verifikasi pemimpin tim
-  7 Des 2026: 17 lulus, 0 gagal.
+  7 Des 2026: 17 lulus, 0 gagal; setelah sprint ini (kasus
+  `join_as`): 31 lulus, 0 gagal.
 - **Suite serialisasi** (`tests/physics/run_serialization_tests.gd`,
   20 pemeriksaan): serialisasi `BallState` yang dipakai protokol
   loopback, termasuk penolakan semua data buruk dan presisi JSON
@@ -162,8 +163,10 @@
   ditolak sedangkan yang cocok tersimpan pada
   `matches.replay_signature`. *Expiry* assignment belum ditegakkan
   backend/server pada sprint ini, sehingga tidak ada cakupan uji
-  penolakan kedaluwarsa yang diklaim di sini. Dokumen ini tidak
-  mencantumkan angka jumlah pemeriksaan untuk bullet ini.
+  penolakan kedaluwarsa yang diklaim di sini. Hasil verifikasi
+  pemimpin tim 8 Des 2026: suite tanda tangan 5 lulus; harness
+  assignment exit 0 (slot menurut token terbukti, token salah
+  ditolak, match belum selesai oleh loopback).
 - **Harness bukti assignment** (`tools/run-server-proof-test.sh`,
   tahap assignment-nya): **ditambahkan sprint ini, hasil
   diverifikasi pemimpin tim**. Tahap ini menghubungkan rantai
@@ -192,6 +195,29 @@
   deterministik selesai 22 tembakan + 1 place sampai game over
   (winner Pemain 2) dan `replay()` mereproduksi `final_state`
   persis. Suite ini alat manual di luar CI (±4 menit).
+
+- **Suite verifier replay mandiri**
+  (`tests/core/run_verifier_tests.gd` via
+  `tools/run-verifier-tests.sh`, beserta CLI berkas
+  `tests/server/run_verifier_cli.gd`): **ditambahkan sprint ini,
+  hasil diverifikasi pemimpin tim**. Cakupannya adalah pemeriksaan
+  bukti `MatchRecorder.verify_replay_text` di luar backend dan di
+  luar proses server yang memainkan pertandingan: format v2 saja
+  yang diterima sebagai bukti (v1 ditolak), hash SHA-256 atas
+  string `replay_json` persis, putar ulang harus mereproduksi
+  `final_state`, winner harus game over, dan `replay_signature`
+  diverifikasi terhadap tuple hasil. Verifier ini adalah
+  pemeriksaan tersendiri, bukan syarat wajib backend sebelum hasil
+  diterima (backend hanya memverifikasi HMAC, bukan isi replay).
+  Dokumen ini tidak mencantumkan angka jumlah pemeriksaan untuk
+  bullet ini.
+- **Harness instance proof** (`tools/run-instance-proof-test.sh`):
+  **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
+  Harness ini menjalankan rantai per-instance end-to-end: backend
+  match+assignment -> launch server env (satu proses per match) ->
+  klien join token -> persist replay -> lapor bertanda tangan ->
+  verifier. Dokumen ini tidak mencantumkan angka jumlah
+  pemeriksaan atau nilai hasil untuk bullet ini.
 
 ## Target performa (target engineering — BUKAN hasil terukur)
 
