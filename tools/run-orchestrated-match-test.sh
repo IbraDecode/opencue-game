@@ -140,7 +140,7 @@ IMPORT_LOG=""
 SERVER_LOG=""
 VERIFIER_LOG=""
 SERVER_PID=""
-GODOT_BIN=""
+GODOT_BIN="${GODOT_BIN:-}"
 
 # State deteksi statis server (diisi tahap ORCHESTRATE_SERVER).
 SELFPLAY_OK=0
@@ -465,6 +465,8 @@ if [ -z "$GODOT_BIN" ]; then
     GODOT_BIN="$(command -v godot4)"
   elif [ -x /tmp/opencode/godot/Godot_v4.7.2-stable_linux.x86_64 ]; then
     GODOT_BIN=/tmp/opencode/godot/Godot_v4.7.2-stable_linux.x86_64
+  elif [ -x /tmp/godot/Godot_v4.7.2-stable_linux.x86_64 ]; then
+    GODOT_BIN=/tmp/godot/Godot_v4.7.2-stable_linux.x86_64
   else
     echo "GODOT_IMPORT: BLOCKED — biner Godot tidak ditemukan." >&2
     echo "Pasang Godot 4.x (https://godotengine.org/download/) atau set GODOT_BIN." >&2
