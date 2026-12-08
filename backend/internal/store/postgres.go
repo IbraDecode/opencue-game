@@ -68,10 +68,11 @@ func scanMatch(row rowScanner) (*Match, error) {
 	var reportedBy sql.NullInt64
 	var resultSource sql.NullString
 	var replayHash sql.NullString
+	var replaySignature sql.NullString
 	var finished sql.NullTime
 	err := row.Scan(
 		&m.ID, &m.Mode, &m.Player1ID, &m.Player2ID, &m.Status,
-		&winner, &reportedWinner, &reportedBy, &resultSource, &replayHash,
+		&winner, &reportedWinner, &reportedBy, &resultSource, &replayHash, &replaySignature,
 		&m.CreatedAt, &finished,
 	)
 	if err != nil {
@@ -102,7 +103,27 @@ func scanMatch(row rowScanner) (*Match, error) {
 		h := replayHash.String
 		m.ReplayHash = &h
 	}
+	if replaySignature.Valid && replaySignature.String != "" {
+		t := replaySignature.String
+		m.ReplaySignature = &t
+	}
 	return &m, nil
+}
+
+// kolomAssignment adalah daftar kolom match_assignments pada setiap
+// SELECT/RETURNING, dalam urutan yang sama dengan scanAssignment.
+const kolomAssignment = `match_id, player1_id, player2_id, mode, join_token_player1, join_token_player2, expires_at, created_at`
+
+func scanAssignment(row rowScanner) (*Assignment, error) {
+	var a Assignment
+	err := row.Scan(
+		&a.MatchID, &a.Player1ID, &a.Player2ID, &a.Mode,
+		&a.JoinTokenPlayer1, &a.JoinTokenPlayer2, &a.ExpiresAt, &a.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
 }
 
 func scanFriendship(row rowScanner) (*Friendship, error) {
@@ -246,11 +267,15 @@ func (s *PostgresStore) CreateMatch(ctx context.Context, match *Match) (*Match, 
 	if match.ReplayHash != nil && *match.ReplayHash != "" {
 		replayHashArg = sql.NullString{String: *match.ReplayHash, Valid: true}
 	}
+	var replaySignatureArg sql.NullString
+	if match.ReplaySignature != nil && *match.ReplaySignature != "" {
+		replaySignatureArg = sql.NullString{String: *match.ReplaySignature, Valid: true}
+	}
 	row := s.db.QueryRowContext(ctx,
-		`INSERT INTO matches (mode, player1_id, player2_id, status, result_source, replay_hash)
-		 VALUES ($1, $2, $3, $4, $5, $6)
-		 RETURNING id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, created_at, finished_at`,
-		match.Mode, match.Player1ID, match.Player2ID, status, resultSource, replayHashArg)
+		`INSERT INTO matches (mode, player1_id, player2_id, status, result_source, replay_hash, replay_signature)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		 RETURNING id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, created_at, finished_at`,
+		match.Mode, match.Player1ID, match.Player2ID, status, resultSource, replayHashArg, replaySignatureArg)
 	m, err := scanMatch(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -263,7 +288,7 @@ func (s *PostgresStore) CreateMatch(ctx context.Context, match *Match) (*Match, 
 
 func (s *PostgresStore) GetMatch(ctx context.Context, id int64) (*Match, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, created_at, finished_at
+		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, created_at, finished_at
 		   FROM matches WHERE id = $1`, id)
 	m, err := scanMatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -277,7 +302,7 @@ func (s *PostgresStore) GetMatch(ctx context.Context, id int64) (*Match, error) 
 
 func (s *PostgresStore) ListMatchesByPlayer(ctx context.Context, playerID int64) ([]*Match, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, created_at, finished_at
+		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, created_at, finished_at
 		   FROM matches
 		  WHERE player1_id = $1 OR player2_id = $1
 		  ORDER BY created_at DESC, id DESC
@@ -306,19 +331,21 @@ func (s *PostgresStore) ListMatchesByPlayer(ctx context.Context, playerID int64)
 // kedua pemain berurutan ID naik (menghindari deadlock) -> hitung Elo dari
 // rating yang terkunci -> perbarui pemain -> (ranked) sisipkan dua baris
 // ranking_history -> tandai match finished -> commit.
-// Jalur peserta biasa: result_source "participants", replay_hash NULL.
+// Jalur peserta biasa: result_source "participants", replay_hash dan
+// replay_signature NULL.
 func (s *PostgresStore) FinishMatch(ctx context.Context, matchID, winnerID int64) (*Match, error) {
-	return s.finishMatchInternal(ctx, matchID, winnerID, ResultSourceParticipants, "")
+	return s.finishMatchInternal(ctx, matchID, winnerID, ResultSourceParticipants, "", "")
 }
 
 // FinishMatchFromServer menyelesaikan match dalam transaksi yang sama
 // persis seperti FinishMatch, ditambah result_source "dedicated_server"
-// dan replay_hash disimpan dalam UPDATE yang sama sebelum commit.
-func (s *PostgresStore) FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash string) (*Match, error) {
-	return s.finishMatchInternal(ctx, matchID, winnerID, ResultSourceDedicatedServer, replayHash)
+// serta replay_hash dan replay_signature disimpan dalam UPDATE yang
+// sama sebelum commit.
+func (s *PostgresStore) FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash, replaySignature string) (*Match, error) {
+	return s.finishMatchInternal(ctx, matchID, winnerID, ResultSourceDedicatedServer, replayHash, replaySignature)
 }
 
-func (s *PostgresStore) finishMatchInternal(ctx context.Context, matchID, winnerID int64, resultSource, replayHash string) (*Match, error) {
+func (s *PostgresStore) finishMatchInternal(ctx context.Context, matchID, winnerID int64, resultSource, replayHash, replaySignature string) (*Match, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("memulai transaksi finish match: %w", err)
@@ -326,7 +353,7 @@ func (s *PostgresStore) finishMatchInternal(ctx context.Context, matchID, winner
 	defer tx.Rollback() // nol-op setelah Commit berhasil
 
 	row := tx.QueryRowContext(ctx,
-		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, created_at, finished_at
+		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, created_at, finished_at
 		   FROM matches WHERE id = $1 FOR UPDATE`, matchID)
 	m, err := scanMatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -399,9 +426,13 @@ func (s *PostgresStore) finishMatchInternal(ctx context.Context, matchID, winner
 	if replayHash != "" {
 		replayHashArg = sql.NullString{String: replayHash, Valid: true}
 	}
+	var replaySignatureArg sql.NullString
+	if replaySignature != "" {
+		replaySignatureArg = sql.NullString{String: replaySignature, Valid: true}
+	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE matches SET status = $1, winner_id = $2, result_source = $3, replay_hash = $4, finished_at = now() WHERE id = $5`,
-		StatusFinished, winnerArg, resultSource, replayHashArg, m.ID); err != nil {
+		`UPDATE matches SET status = $1, winner_id = $2, result_source = $3, replay_hash = $4, replay_signature = $5, finished_at = now() WHERE id = $6`,
+		StatusFinished, winnerArg, resultSource, replayHashArg, replaySignatureArg, m.ID); err != nil {
 		return nil, fmt.Errorf("menandai match selesai di dalam transaksi: %w", err)
 	}
 
@@ -425,6 +456,12 @@ func (s *PostgresStore) finishMatchInternal(ctx context.Context, matchID, winner
 	} else {
 		m.ReplayHash = nil
 	}
+	if replaySignature != "" {
+		t := replaySignature
+		m.ReplaySignature = &t
+	} else {
+		m.ReplaySignature = nil
+	}
 	m.EloChanges = eloChanges
 	return m, nil
 }
@@ -441,7 +478,7 @@ func (s *PostgresStore) ReportResult(ctx context.Context, matchID, reporterID, w
 	defer tx.Rollback()
 
 	row := tx.QueryRowContext(ctx,
-		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, created_at, finished_at
+		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, created_at, finished_at
 		   FROM matches WHERE id = $1 FOR UPDATE`, matchID)
 	m, err := scanMatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -531,7 +568,7 @@ func (s *PostgresStore) ReportResult(ctx context.Context, matchID, reporterID, w
 		winnerArg = sql.NullInt64{Int64: winnerID, Valid: true}
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE matches SET status = $1, winner_id = $2, result_source = 'participants', replay_hash = NULL, finished_at = now() WHERE id = $3`,
+		`UPDATE matches SET status = $1, winner_id = $2, result_source = 'participants', replay_hash = NULL, replay_signature = NULL, finished_at = now() WHERE id = $3`,
 		StatusFinished, winnerArg, m.ID); err != nil {
 		return nil, false, fmt.Errorf("menandai match selesai di dalam transaksi laporan: %w", err)
 	}
@@ -549,8 +586,94 @@ func (s *PostgresStore) ReportResult(ctx context.Context, matchID, reporterID, w
 	}
 	m.ResultSource = ResultSourceParticipants
 	m.ReplayHash = nil
+	m.ReplaySignature = nil
 	m.EloChanges = eloChanges
 	return m, true, nil
+}
+
+// CreateOrGetAssignment membuat assignment dalam satu transaksi:
+// kunci baris match (FOR UPDATE) -> validasi status -> bila assignment
+// sudah ada kembalikan apa adanya, bila belum sisipkan assignment baru
+// dengan token acak per pemain. Penguncian baris match membuat dua
+// pembuatan konkuren untuk match yang sama ter-serialisasi, sehingga
+// tepat satu assignment yang tercipta (idempoten). Semua nilai masuk
+// sebagai parameter terikat.
+func (s *PostgresStore) CreateOrGetAssignment(ctx context.Context, matchID int64) (*Assignment, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("memulai transaksi assignment: %w", err)
+	}
+	defer tx.Rollback() // nol-op setelah Commit berhasil
+
+	var mode, status string
+	var player1ID, player2ID int64
+	row := tx.QueryRowContext(ctx,
+		`SELECT mode, player1_id, player2_id, status FROM matches WHERE id = $1 FOR UPDATE`, matchID)
+	if err := row.Scan(&mode, &player1ID, &player2ID, &status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("mengunci match untuk assignment: %w", err)
+	}
+	if status == StatusFinished {
+		return nil, ErrMatchFinished
+	}
+
+	arow := tx.QueryRowContext(ctx,
+		`SELECT `+kolomAssignment+` FROM match_assignments WHERE match_id = $1 FOR UPDATE`, matchID)
+	ada, err := scanAssignment(arow)
+	if err == nil {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit transaksi assignment yang ada: %w", err)
+		}
+		return ada, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("membaca assignment di dalam transaksi: %w", err)
+	}
+
+	token1, err := buatTokenAssignment()
+	if err != nil {
+		return nil, err
+	}
+	token2, err := buatTokenAssignment()
+	if err != nil {
+		return nil, err
+	}
+	for token2 == token1 {
+		token2, err = buatTokenAssignment()
+		if err != nil {
+			return nil, err
+		}
+	}
+	expiresAt := time.Now().UTC().Add(DurasiBerlakuAssignment)
+	irow := tx.QueryRowContext(ctx,
+		`INSERT INTO match_assignments (match_id, player1_id, player2_id, mode, join_token_player1, join_token_player2, expires_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		 RETURNING `+kolomAssignment,
+		matchID, player1ID, player2ID, mode, token1, token2, expiresAt)
+	baru, err := scanAssignment(irow)
+	if err != nil {
+		return nil, fmt.Errorf("menyimpan assignment: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit transaksi assignment: %w", err)
+	}
+	return baru, nil
+}
+
+// GetAssignment mengambil assignment berdasarkan match ID (lihat Store).
+func (s *PostgresStore) GetAssignment(ctx context.Context, matchID int64) (*Assignment, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+kolomAssignment+` FROM match_assignments WHERE match_id = $1`, matchID)
+	a, err := scanAssignment(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("membaca assignment: %w", err)
+	}
+	return a, nil
 }
 
 func (s *PostgresStore) CreateFriendRequest(ctx context.Context, requesterID, addresseeID int64) (*Friendship, error) {

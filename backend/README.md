@@ -41,7 +41,10 @@ Acuan rancangan yang tidak berubah:
 | `POST /api/v1/friends/requests/{id}/decline` | Hanya addressee; `pending → declined` (baris dipertahankan, lihat seksi Friends). Non-addressee → 403; sudah ditanggapi → 409. |
 | `GET /api/v1/friends` | Teman `accepted` pemanggil sebagai profil publik **tanpa email**: `{"friends":[PublicPlayer…]}`. |
 | `DELETE /api/v1/friends/{player_id}` | Hapus relasi `accepted` dengan pemain itu → `{"status":"removed"}`. Tidak ada `accepted` → 404. |
-| `POST /internal/matches/{id}/result` | **Khusus server**, di luar `/api/v1`, tanpa Bearer pemain: header `X-Server-Token` (env `GODOT_SERVER_TOKEN`). Hasil dedikasi server diterapkan langsung dengan `result_source="dedicated_server"` + `replay_hash`. Env kosong → 503 `disabled`; token salah → 401. |
+| `POST /api/v1/matches/{id}/assignment` | **Hanya peserta.** Membuat assignment match bila belum ada atau mengembalikan yang ada — selalu 200, idempoten. Balasan hanya memuat `join_token` milik pemanggil. Match selesai → 409. |
+| `GET /api/v1/matches/{id}/assignment` | **Hanya peserta.** Mengembalikan assignment yang sudah dibuat lewat POST (404 bila belum dibuat), dengan `join_token` milik pemanggil saja. |
+| `POST /internal/matches/{id}/result` | **Khusus server**, di luar `/api/v1`, tanpa Bearer pemain: header `X-Server-Token` (env `GODOT_SERVER_TOKEN`, juga kunci HMAC). Body wajib `winner_id` + `replay_hash` (64-hex) + `config_version` (>= 1) + `replay_signature` (HMAC-SHA256 64-hex atas `"<id>\|<winner>\|<hash>\|<config>"`). Hasil diterapkan langsung dengan `result_source="dedicated_server"` + `replay_hash` + `replay_signature`. Env kosong → 503 `disabled`; token/signature salah → 401. |
+| `GET /internal/matches/{id}/assignment` | **Khusus server** (`X-Server-Token`): assignment match sebagai `token_hash_player1/2` (SHA-256 hex token, bukan token mentah). Belum dibuat → 404. Env kosong → 503; token salah → 401. |
 | `GET /healthz`, `GET /readyz` | Liveness selalu ok; readiness me-Ping PostgreSQL bila `DATABASE_URL` terisi (401/503 sesuai bentuk error standar). |
 
 ### Friends
@@ -62,22 +65,61 @@ itu dapat saling mengirim permintaan baru sesudahnya.
 ### Endpoint internal hasil server (`POST /internal/matches/{id}/result`)
 
 Jalur ini adalah satu-satunya jalur hasil selain laporan peserta:
-dedicated server Godot mengirim `{"winner_id": …, "replay_hash": …}`
-(`winner_id: 0` = seri, `replay_hash` maks. 128 karakter). Hasil
-diterapkan langsung lewat `FinishMatchFromServer` — melewati
-konfirmasi dua pihak karena sumbernya server pertandingan — dengan
-Elo ranked/statistik/riwayat yang sama persis seperti `FinishMatch`,
-dan dalam transaksi yang sama menyimpan
-`result_source="dedicated_server"` serta `replay_hash`. Jalur peserta
-biasa memakai `result_source="participants"` (default kolom) dengan
-`replay_hash` null; kedua field selalu muncul pada respons match.
-Match yang sudah selesai ditolak 409, winner bukan peserta 400.
+dedicated server Godot mengirim `{"winner_id": …, "replay_hash": …,
+"config_version": …, "replay_signature": …}` (`winner_id: 0` = seri;
+`replay_hash` wajib SHA-256 hex lowercase tepat 64 karakter;
+`config_version` wajib integer >= 1; `replay_signature` wajib
+HMAC-SHA256 hex lowercase 64 karakter dengan kunci byte
+`GODOT_SERVER_TOKEN` atas pesan
+`"<matchID>|<winnerID>|<replayHash>|<configVersion>"`).
+Urutan validasi: token header (503/401) → parse body → `winner_id`
+nil (400) → format `replay_hash` (400) → format
+`config_version`/`replay_signature` (400) → verifikasi HMAC
+constant-time (`hmac.Equal` atas byte mentah hasil hex-decode;
+salah → 401 dengan pesan generik `Tanda tangan hasil tidak valid.`)
+→ store finish. Hasil diterapkan langsung lewat
+`FinishMatchFromServer` — melewati konfirmasi dua pihak karena
+sumbernya server pertandingan — dengan Elo ranked/statistik/riwayat
+yang sama persis seperti `FinishMatch`, dan dalam transaksi yang sama
+menyimpan `result_source="dedicated_server"`, `replay_hash`, dan
+`replay_signature`. Jalur peserta biasa memakai
+`result_source="participants"` (default kolom) dengan `replay_hash`
+dan `replay_signature` null; ketiganya selalu muncul pada respons
+match. Match yang sudah selesai ditolak 409, winner bukan peserta 400.
 
 Backend tidak mensimulasikan bola dan tidak memverifikasi isi replay:
 `replay_hash` disimpan apa adanya sebagai penanda bukti dari server
-pertandingan, bukan bukti yang diverifikasi backend.
+pertandingan. Tanda tangan HMAC hanya membuktikan pengirim memegang
+shared secret dan mengikat (match, winner, hash, config) satu sama
+lain — ia **bukan** bukti bahwa hash itu benar-benar hash rekaman
+pertandingan tersebut (siapa pun pemegang token dapat menandatangani
+hash arbitrer; lihat Keterbatasan).
 
-Kontrak rinci (skema Player/Match/Error, securityScheme Bearer): lihat
+### Assignment match (pengikatan sesi Godot)
+
+Satu match `pending` dapat diikatkan ke sesi dedicated server Godot
+lewat assignment (`match_assignments`, satu baris per match): dua
+token join acak 32 byte hex (64 karakter), berbeda per pemain,
+kedaluwarsa 1 jam sejak dibuat (`DurasiBerlakuAssignment`).
+
+- `POST /api/v1/matches/{id}/assignment` (Bearer, hanya peserta):
+  membuat assignment bila belum ada, mengembalikan yang ada bila
+  sudah ada; **selalu 200** pada kedua kasus (idempoten — POST ulang
+  mengembalikan token yang sama). Balasan:
+  `{"match_id","player1_id","player2_id","mode","join_token","expires_at"}`
+  dengan `join_token` **hanya milik pemanggil** dan `expires_at`
+  RFC3339. Match selesai → 409.
+- `GET /api/v1/matches/{id}/assignment` (Bearer, hanya peserta):
+  hanya mengembalikan assignment yang sudah dibuat lewat POST;
+  bila belum dibuat → 404. Bentuk balasan sama dengan POST.
+- `GET /internal/matches/{id}/assignment` (`X-Server-Token`, pola
+  auth internal yang sama: env kosong 503, token salah 401):
+  `{"match_id","player1_id","player2_id","mode","token_hash_player1","token_hash_player2","expires_at"}`
+  dengan tiap hash = SHA-256 hex dari token mentah. Belum dibuat → 404.
+
+Non-peserta pada kedua endpoint peserta → 403; match tak ada → 404.
+
+Kontrak rinci (skema Player/Match/Assignment/InternalAssignment/Error, securityScheme Bearer): lihat
 `api/openapi.yaml`.
 
 ## Struktur
@@ -90,7 +132,7 @@ backend/
 │   ├── httputil/            Error JSON, decode body, konteks auth, logging, rate limiter
 │   ├── auth/                Bcrypt, token HS256 buatan sendiri, middleware Bearer, register/login
 │   ├── players/             Profil diri/publik dan daftar match pemain
-│   ├── matches/             Buat match + lapor hasil peserta + hasil internal server (Elo diterapkan store secara transaksional)
+│   ├── matches/             Buat match + lapor hasil peserta + hasil internal server + assignment sesi (Elo diterapkan store secara transaksional)
 │   ├── friends/             Permintaan pertemanan, tanggapan addressee, daftar teman, unfriend
 │   ├── ranking/elo.go       Matematika Elo K=32 murni (tanpa I/O)
 │   ├── rankings/            Handler papan peringkat (GET /rankings)
@@ -104,8 +146,8 @@ backend/
 ```
 
 Skema database (`players`, `matches` — termasuk `result_source`
-default `'participants'` dan `replay_hash` —, `friendships`,
-`ranking_history`) dibuat idempoten
+default `'participants'`, `replay_hash`, dan `replay_signature` —,
+`match_assignments`, `friendships`, `ranking_history`) dibuat idempoten
 saat startup bila `DATABASE_URL` terisi. `FinishMatch` pada PostgresStore
 berjalan dalam satu transaksi: kunci baris match dan kedua pemain
 (`FOR UPDATE`, urutan ID naik), hitung Elo dari rating terkunci, perbarui
@@ -120,7 +162,7 @@ dengan satu mutex tulis penuh.
 | `PORT` | Port dengar HTTP | `8080` |
 | `DATABASE_URL` | DSN PostgreSQL, mis. `postgres://user:pass@host:5432/db?sslmode=disable`. Kosong → store memori per proses | kosong (memori + peringatan keras di log `STORE MEMORI`) |
 | `AUTH_SECRET` | Secret penandatanganan token HS256. Kosong → server **menolak start**, kecuali `OPENCUE_DEV_MODE=1` khusus development lokal (secret dev terpublikasi) | wajib diisi |
-| `GODOT_SERVER_TOKEN` | Shared secret tunggal dedicated server Godot untuk `POST /internal/matches/{id}/result` (header `X-Server-Token`, dibandingkan constant-time). Kosong → endpoint internal nonaktif (503 `disabled`) | kosong (nonaktif) |
+| `GODOT_SERVER_TOKEN` | Shared secret tunggal dedicated server Godot untuk endpoint internal (`POST /internal/matches/{id}/result`, `GET /internal/matches/{id}/assignment`): header `X-Server-Token` dibandingkan constant-time **dan** byte token yang sama menjadi kunci HMAC-SHA256 `replay_signature`. Kosong → endpoint internal nonaktif (503 `disabled`) | kosong (nonaktif) |
 | `TEST_DATABASE_URL` | Hanya untuk tes integrasi store; kosong → tes di-skip | kosong |
 
 Jangan pernah menulis rahasia asli ke repositori (`.env` sudah
@@ -188,7 +230,10 @@ round-trip/rusak/kedaluwarsa, validasi register, hash bcrypt, alur
 register→login→me→patch, duplikat 409, tanpa token 401, match ranked
 rating ±16 dan replay 409, seri casual, urutan rankings, pairing
 matchmaking dua pemain matched dengan `match_id` sama dan pemain ketiga
-queued; tes integrasi PostgreSQL ter-skip pada run tanpa `TEST_DATABASE_URL`).
+queued; assignment peserta/internal (token sendiri saja, idempoten,
+non-peserta 403, hash internal = SHA-256 token) dan tanda tangan hasil
+internal (benar tersimpan, salah/format-invalid/winner-lain ditolak);
+tes integrasi PostgreSQL ter-skip pada run tanpa `TEST_DATABASE_URL`).
 
 ### Integration PostgreSQL
 
@@ -237,13 +282,27 @@ sprint ini (lihat BELUM TERVERIFIKASI).
   ada identitas per-server, tidak ada rotasi token, dan tidak ada
   pencabutan per-server pada sprint ini. Siapa pun yang memegang token
   itu dapat mengirim hasil resmi (`dedicated_server`) untuk match
-  mana pun; token wajib diperlakukan sebagai rahasia produksi. Rotasi
-  token saat ini hanya berarti mengganti env dan restart layanan
-  (semua server lama otomatis kehilangan akses).
-- **`replay_hash` tidak diverifikasi backend.** Hash disimpan apa
-  adanya (maks. 128 karakter) bersama hasil server; backend tidak
-  memeriksa formatnya terhadap replay dan tidak dapat membuktikan
-  bahwa hash itu benar-benar hash replay pertandingan tersebut.
+  mana pun (termasuk menandatangani hash arbitrer secara valid);
+  token wajib diperlakukan sebagai rahasia produksi. Rotasi token
+  saat ini hanya berarti mengganti env dan restart layanan (semua
+  server lama otomatis kehilangan akses, dan tanda tangan hasil lama
+  tidak lagi dapat diverifikasi dengan kunci baru).
+- **`replay_hash` tidak diverifikasi backend terhadap isi replay.**
+  Formatnya wajib SHA-256 hex 64 karakter dan `replay_signature`
+  HMAC-SHA256 kini diverifikasi handler, tetapi backend tidak
+  mensimulasikan bola dan tidak dapat membuktikan bahwa hash itu
+  benar-benar hash replay pertandingan tersebut (lihat ADR 0003).
+- **Token join assignment mentah tersimpan di database (prototipe
+  loopback).** `match_assignments.join_token_player1/2` menyimpan
+  token mentah apa adanya agar endpoint peserta dapat mengembalikan
+  token yang sama secara idempoten dan endpoint internal dapat
+  menghitung hashnya. Siapa pun yang membaca database/kebocoran DB
+  dapat memakai token itu untuk bergabung ke sesi. **Ini hanya aman
+  untuk prototipe loopback lokal**; sebelum produksi token harus
+  disimpan sebagai hash saja dan diberikan sekali saat pembuatan,
+  dengan rotasi/kedaluwarsa yang ditegakkan server. Backend saat ini
+  juga tidak menolak token kedaluwarsa pada pembacaan assignment —
+  `expires_at` dicatat untuk ditampilkan/ditegakkan dedicated server.
 - **Friends: declined memblokir permanen pasangan itu.** Baris declined
   dipertahankan agar spam ulang tertolak 409 (lihat seksi Friends);
   konsekuensinya pasangan yang pernah menolak tidak dapat berteman
@@ -272,6 +331,13 @@ sprint ini (lihat BELUM TERVERIFIKASI).
 - **`go run ./cmd/api` langsung di host: BELUM TERVERIFIKASI** karena
   `go` tidak terpasang di host tugas (`go: command not found`); jalur Go
   native menunggu mesin bertolchain.
+- **Jalur PostgreSQL untuk assignment dan `replay_signature`: BELUM
+  TERVERIFIKASI terhadap PostgreSQL nyata pada sprint ini.** Kode
+  PostgresStore-nya terkompilasi/lolos `go vet` dan tes handler
+  MemoryStore lulus, tetapi pembuatan/bacaan `match_assignments` dan
+  penyimpanan signature lewat transaksi Postgres belum dijalankan
+  terhadap database nyata pada sprint ini (tes integrasi store lama
+  tetap ter-skip tanpa `TEST_DATABASE_URL`).
 - **Validasi OpenAPI dengan validator resmi: BELUM TERVERIFIKASI.**
   Struktur YAML dapat diuraikan, tetapi kepatuhan penuh OpenAPI 3.0.3
   terhadap validator resmi belum diperiksa pada sprint ini.

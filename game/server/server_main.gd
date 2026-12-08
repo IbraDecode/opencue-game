@@ -13,6 +13,9 @@ extends Node
 ##
 ## Protokol RPC final (dikunci bersama sisi klien):
 ##   C->S reliable: client_hello(token = ""),
+##     # mode assignment: token gabung backend (SHA-256-nya harus
+##     # cocok token_hash slot assignment); mode lama: token
+##     # reconnect lobby. Lihat client_hello().
 ##     submit_shot_rpc(dir_x, dir_y, speed, off_x, off_y),
 ##     place_cue_rpc(x, y)
 ##   S->C reliable: slot_assigned(player, token)
@@ -36,18 +39,27 @@ extends Node
 ## token hanya dipakai untuk mengklaim ulang slot itu lalu menerima
 ## snapshot_state_data() sesi terkini lewat match_state — state
 ## pertandingan sebelum putus TIDAK dipulihkan. Recorder replay
-## hanya hidup di memori proses server sprint ini (server tidak
-## menulisnya ke berkas); replay_json pada shot_result adalah
-## snapshot rekaman terkini dari memori itu. Penolakan peer
+## hidup di memori selama pertandingan; replay_json pada shot_result
+## adalah snapshot rekaman terkini dari memori itu, dan saat game
+## over server menulis salinan persistennya ke OPENCUE_REPLAY_DIR
+## (beserta berkas .sig). Penolakan peer
 ## berlebih memakai disconnect_peer segera setelah
 ## slot_assigned(0, "") dikirim, sehingga pesan itu best-effort
 ## (bisa tidak sempat terkirim sebelum peer diputus). Backend Go
 ## tidak terlibat di sini dan tidak boleh mensimulasikan bola;
 ## simulasi hanya di proses server ini. Reporter hasil ke backend
-## (game/server/backend_reporter.gd) hanya mengirim winner_id sesi
-## ditambah hash recorder ke endpoint internal backend saat game
-## over (bila OPENCUE_BACKEND_MATCH_ID disetel); ia tidak
-## mensimulasikan bola dan backend tidak mensimulasikan di sini.
+## (game/server/backend_reporter.gd) mengirim winner_id sesi,
+## hash recorder, replay_signature HMAC, dan config_version ke
+## endpoint internal backend saat game over (bila
+## OPENCUE_BACKEND_MATCH_ID disetel); ia tidak mensimulasikan bola
+## dan backend tidak mensimulasikan di sini. Bila match_id itu
+## disetel, server mengambil payload assignment backend dulu
+## (GET /internal/matches/{id}/assignment): peer lalu wajib
+## memverifikasi token gabung lewat client_hello — SHA-256 token
+## harus cocok dengan token_hash slot assignment-nya — sebelum
+## menempati slot lobby. Fetch assignment yang gagal membuat server
+## tetap listen tanpa assignment (mode loopback lama, dengan log
+## SERVER_ASSIGNMENT_GAGAL yang jelas).
 
 var lobby: Lobby
 var session: MatchSession
@@ -69,6 +81,34 @@ var _backend_report_skip_logged: bool = false
 var _pending_report_match_id: int = 0
 var _pending_report_hash: String = ""
 
+## Token server (env GODOT_SERVER_TOKEN) untuk header internal dan
+## kunci replay_signature HMAC; reporter.configure() mendapat nilai
+## yang sama. Tidak pernah dicetak.
+var _server_token: String = ""
+
+## Direktori salinan replay persisten server saat game over
+## (env OPENCUE_REPLAY_DIR, default "user://replays/server").
+var _replay_dir: String = "user://replays/server"
+
+## Guard persist replay: salinan game over ditulis paling banyak
+## satu kali per pertandingan (di-reset saat match_started).
+var _replay_persisted: bool = false
+
+## Payload assignment backend yang sudah lolos validasi server_main
+## ({} = mode lama tanpa assignment). Field int sudah dinormalisasi
+## ke int dan hash token ke lowercase di _validate_assignment().
+var _assignment: Dictionary = {}
+var _assignment_loaded: bool = false
+
+## Peer yang sedang menunggu verifikasi token gabung assignment
+## (peer_id -> true). Peer pending belum join lobby dan belum
+## menerima slot_assigned apa pun.
+var _pending_assignment_peers: Dictionary = {}
+
+## True setelah ENet server benar-benar di-bind; mencegah bind ganda
+## pada jalur startup langsung maupun yang tertunda fetch assignment.
+var _server_bound: bool = false
+
 ## Token cadangan lama per peer yang baru terhubung pada slot yang
 ## sebelumnya dicadangkan. join() lobby menghapus reservasi slot itu
 ## saat slot diambil peer baru, sedangkan client_hello(token lama)
@@ -82,16 +122,39 @@ func _ready() -> void:
 	lobby = Lobby.new()
 	session = MatchSession.new()
 	_backend_match_id = _read_backend_match_id()
+	_replay_dir = _read_replay_dir()
+	_server_token = OS.get_environment("GODOT_SERVER_TOKEN").strip_edges()
 	_backend_reporter = BackendReporter.new()
 	add_child(_backend_reporter)
-	_backend_reporter.configure(_read_backend_url(), OS.get_environment("GODOT_SERVER_TOKEN").strip_edges())
+	_backend_reporter.configure(_read_backend_url(), _server_token)
 	_backend_reporter.report_completed.connect(_on_backend_report_completed)
+	_backend_reporter.assignment_fetched.connect(_on_assignment_fetched)
 	_port = _read_port()
+	if _backend_match_id > 0:
+		# Mode binding: tunda bind ENet/SERVER_READY sampai fetch
+		# assignment selesai atau gagal; handler
+		# _on_assignment_fetched yang memanggil _bind_server() pada
+		# kedua jalur (sukses maupun gagal).
+		print("SERVER_ASSIGNMENT_FETCH match_id=%d" % _backend_match_id)
+		_backend_reporter.fetch_assignment_async(_backend_match_id)
+		return
+	_bind_server()
+
+
+## Bind ENet dan umumkan SERVER_READY. Dipanggil langsung dari
+## _ready pada mode lama, atau dari _on_assignment_fetched pada mode
+## binding setelah fetch assignment selesai/gagal. Guard
+## _server_bound membuat panggilan ganda tidak pernah membuat
+## server kedua.
+func _bind_server() -> void:
+	if _server_bound:
+		return
 	var peer := ENetMultiplayerPeer.new()
 	var err := peer.create_server(_port, 8)
 	if err != OK:
 		push_error("Gagal membuat server ENet di port %d (error %d)." % [_port, err])
 		return
+	_server_bound = true
 	multiplayer.multiplayer_peer = peer
 	multiplayer.peer_connected.connect(_on_peer_connected)
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
@@ -132,6 +195,122 @@ func _read_backend_match_id() -> int:
 		return 0
 	return int(raw)
 
+
+## Direktori replay persisten server dari env OPENCUE_REPLAY_DIR;
+## kosong menjadi default "user://replays/server". Nilai env adalah
+## konfigurasi operator server (bukan masukan klien) dan dipakai apa
+## adanya setelah strip tepi; garis miring penutup dibuang di helper
+## persistensi.
+func _read_replay_dir() -> String:
+	var raw := OS.get_environment("OPENCUE_REPLAY_DIR").strip_edges()
+	if raw == "":
+		return "user://replays/server"
+	return raw
+
+
+## Selesai fetch assignment startup: validasi payload; sukses ->
+## mode assignment aktif dan log SERVER_ASSIGNMENT_OK (hash token
+## hanya prefix 12 karakter, tidak pernah penuh). Gagal apa pun
+## (transport/HTTP/parse dari reporter, atau field assignment tidak
+## lengkap/tidak sah) -> log SERVER_ASSIGNMENT_GAGAL yang jelas dan
+## server TETAP bind tanpa assignment (mode loopback lama), sesuai
+## keputusan terkunci bahwa assignment bersifat opsional per
+## konfigurasi. Pada kedua jalur _bind_server() dipanggil agar
+## SERVER_READY tidak menggantung.
+func _on_assignment_fetched(data: Dictionary, error: String) -> void:
+	if error != "":
+		_assignment = {}
+		_assignment_loaded = false
+		print("SERVER_ASSIGNMENT_GAGAL match_id=%d error=%s server tetap listen tanpa assignment (mode loopback lama)" % [_backend_match_id, error])
+		_bind_server()
+		return
+	var validated := _validate_assignment(data)
+	if not bool(validated[0]):
+		_assignment = {}
+		_assignment_loaded = false
+		print("SERVER_ASSIGNMENT_GAGAL match_id=%d error=%s server tetap listen tanpa assignment (mode loopback lama)" % [_backend_match_id, str(validated[2])])
+		_bind_server()
+		return
+	_assignment = validated[1]
+	_assignment_loaded = true
+	print("SERVER_ASSIGNMENT_OK match_id=%d mode=%s slot1_hash_prefix=%s slot2_hash_prefix=%s" % [int(_assignment.get("match_id", _backend_match_id)), str(_assignment.get("mode", "")), str(_assignment.get("token_hash_player1", "")).left(12), str(_assignment.get("token_hash_player2", "")).left(12)])
+	_bind_server()
+
+
+## Validasi payload assignment dari reporter sebelum dipercaya untuk
+## verifikasi token dan pemetaan winner. Mengembalikan
+## [berhasil, Dictionary ternormalisasi, alasan]. Syarat: match_id
+## sama dengan OPENCUE_BACKEND_MATCH_ID proses ini; player1_id dan
+## player2_id int positif dan berbeda; mode string tidak kosong;
+## expires_at wajib ada (nilainya tidak ditafsir/ditagih di sini —
+## bentuk dan penegakannya urusan backend); token_hash_player1/2
+## string hex 64 karakter (dinormalisasi ke lowercase). Field
+## tambahan backend diteruskan apa adanya lewat salinan.
+func _validate_assignment(data: Dictionary) -> Array:
+	var match_conv := _assignment_int_value(data.get("match_id", null))
+	if not bool(match_conv[0]) or int(match_conv[1]) != _backend_match_id:
+		return [false, {}, "match_id assignment tidak cocok dengan OPENCUE_BACKEND_MATCH_ID"]
+	var p1_conv := _assignment_int_value(data.get("player1_id", null))
+	var p2_conv := _assignment_int_value(data.get("player2_id", null))
+	if not bool(p1_conv[0]) or not bool(p2_conv[0]) \
+			or int(p1_conv[1]) <= 0 or int(p2_conv[1]) <= 0:
+		return [false, {}, "player1_id/player2_id assignment harus int positif"]
+	if int(p1_conv[1]) == int(p2_conv[1]):
+		return [false, {}, "player1_id dan player2_id assignment harus berbeda"]
+	var mode_raw: Variant = data.get("mode", null)
+	if not (mode_raw is String) or str(mode_raw).strip_edges() == "":
+		return [false, {}, "mode assignment harus string tidak kosong"]
+	if not data.has("expires_at") or data.get("expires_at") == null:
+		return [false, {}, "expires_at assignment wajib ada"]
+	var hash1 := _assignment_hash_value(data.get("token_hash_player1", null))
+	var hash2 := _assignment_hash_value(data.get("token_hash_player2", null))
+	if hash1 == "" or hash2 == "":
+		return [false, {}, "token_hash_player1/token_hash_player2 assignment harus hex 64 karakter"]
+	var normalized: Dictionary = data.duplicate(true)
+	normalized["match_id"] = int(match_conv[1])
+	normalized["player1_id"] = int(p1_conv[1])
+	normalized["player2_id"] = int(p2_conv[1])
+	normalized["mode"] = str(mode_raw)
+	normalized["token_hash_player1"] = hash1
+	normalized["token_hash_player2"] = hash2
+	return [true, normalized, ""]
+
+
+## Nilai bilangan bulat dari field assignment JSON: int langsung,
+## atau float integral finite hasil JSON.parse (mis. 42.0).
+## Bool, string, float pecahan, dan magnitudo di luar rentang aman
+## float ditolak. Mengembalikan [berhasil, int].
+func _assignment_int_value(raw: Variant) -> Array:
+	if typeof(raw) == TYPE_INT:
+		return [true, int(raw)]
+	if typeof(raw) == TYPE_FLOAT:
+		var value := float(raw)
+		if value == value and absf(value) != INF \
+				and value == floorf(value) \
+				and absf(value) <= 9007199254740991.0:
+			return [true, int(value)]
+	return [false, 0]
+
+
+## Normalisasi hash token assignment menjadi hex lowercase tepat 64
+## karakter; "" bila nilai bukan string hex64 seperti itu. Huruf
+## besar diterima lalu diturunkan agar perbandingan dengan
+## sha256_hex() (selalu lowercase) tidak bergantung ejaan backend.
+func _assignment_hash_value(raw: Variant) -> String:
+	if not (raw is String):
+		return ""
+	var text := str(raw).strip_edges().to_lower()
+	if text.length() != 64:
+		return ""
+	for i in range(text.length()):
+		var ch := text.substr(i, 1)
+		var is_digit := ch >= "0" and ch <= "9"
+		var is_hex_letter := ch >= "a" and ch <= "f"
+		if not is_digit and not is_hex_letter:
+			return ""
+	return text
+
+
 func _snapshot_json() -> String:
 	if session == null:
 		return "[]"
@@ -149,14 +328,24 @@ func _begin_recorder() -> void:
 	_recorder.begin(session)
 
 
-## Peer terhubung: daftarkan ke slot bebas terendah, terbitkan
-## token reconnect kandidat baru untuk slot itu, dan kirim bersama
-## slot_assigned. Reservasi token slot yang diambil join()
+## Peer terhubung: pada mode assignment peer hanya masuk daftar
+## pending (belum join, belum menerima slot_assigned) sampai token
+## gabungnya terverifikasi di client_hello. Selain itu (mode lama):
+## daftarkan ke slot bebas terendah, terbitkan token reconnect
+## kandidat baru untuk slot itu, dan kirim bersama slot_assigned.
+## Reservasi token slot yang diambil join()
 ## dihapus di lobby (pendatang menggantikan pemilik lama); token
 ## cadangannya sebelum join disimpan per peer di
 ## _pending_reclaim_token_by_peer agar client_hello(token lama)
 ## peer ini tetap dapat diverifikasi setelah peer_connected.
 func _on_peer_connected(peer_id: int) -> void:
+	if _assignment_loaded:
+		# Mode assignment: peer BELUM join lobby dan belum menerima
+		# slot_assigned apa pun. Ia menunggu verifikasi token gabung
+		# lewat client_hello; hanya hash yang cocok dengan assignment
+		# yang boleh join_as ke slotnya.
+		_pending_assignment_peers[peer_id] = true
+		return
 	var reserved_before: Dictionary = {}
 	if lobby != null:
 		reserved_before = lobby.reserved_token_by_slot.duplicate()
@@ -173,17 +362,31 @@ func _on_peer_connected(peer_id: int) -> void:
 			_pending_reclaim_token_by_peer[peer_id] = stale_token
 	var token := lobby.issue_token(peer_id)
 	rpc_id(peer_id, "slot_assigned", slot, token)
-	if lobby.both_connected() and not _started:
-		session.reset_match()
-		_begin_recorder()
-		_backend_report_skip_logged = false
-		_started = true
-		rpc("match_started", _snapshot_json())
+	_maybe_start_match()
+
+
+## Mulai pertandingan bila kedua slot lobby terisi dan pertandingan
+## belum berjalan: reset sesi, recorder baru, flag laporan/persist
+## direset, lalu broadcast match_started. Dipakai jalur mode lama
+## saat peer_connected dan jalur mode assignment saat slot kedua
+## terverifikasi lewat client_hello.
+func _maybe_start_match() -> void:
+	if lobby == null or session == null or _started:
+		return
+	if not lobby.both_connected():
+		return
+	session.reset_match()
+	_begin_recorder()
+	_backend_report_skip_logged = false
+	_replay_persisted = false
+	_started = true
+	rpc("match_started", _snapshot_json())
 
 
 func _on_peer_disconnected(peer_id: int) -> void:
 	var slot_before := lobby.player_of(peer_id)
 	_pending_reclaim_token_by_peer.erase(peer_id)
+	_pending_assignment_peers.erase(peer_id)
 	if slot_before != 0 and _started:
 		# Putus di tengah pertandingan terhubung: slot + token peer
 		# dicadangkan (bukan dilepas) agar dapat diklaim ulang
@@ -213,15 +416,20 @@ func _on_peer_disconnected(peer_id: int) -> void:
 
 @rpc("any_peer", "reliable")
 func client_hello(token: String = "") -> void:
-	# Slot sudah ditentukan saat peer_connected. Bila klien
+	var sender_id := multiplayer.get_remote_sender_id()
+	if lobby == null or session == null:
+		return
+	if _assignment_loaded:
+		_handle_assignment_hello(sender_id, token)
+		return
+	# Mode lama: slot sudah ditentukan saat peer_connected. Bila klien
 	# menyerahkan token non-empty yang cocok dengan token cadangan
 	# slot pengirim (reservasi lobby masih ada, atau kandidat token
 	# lama yang disimpan server saat peer_connected mengambil slot
 	# cadangan itu), reservasi dibersihkan dan pengirim menerima
 	# match_state berisi snapshot_state_data() sesi terkini.
 	# Selain itu hello adalah no-op.
-	var sender_id := multiplayer.get_remote_sender_id()
-	if token == "" or lobby == null or session == null:
+	if token == "":
 		return
 	var slot := lobby.player_of(sender_id)
 	if slot == 0:
@@ -233,6 +441,69 @@ func client_hello(token: String = "") -> void:
 		_pending_reclaim_token_by_peer.erase(sender_id)
 		rpc_id(sender_id, "match_state",
 			JSON.stringify(session.snapshot_state_data()))
+
+
+## Verifikasi token gabung satu peer pada mode assignment.
+## SHA-256 atas token mentah dari klien dibandingkan dengan
+## token_hash_player1/2 assignment yang sudah dinormalisasi:
+## cocok slot s -> lobby.join_as(peer, s), lalu slot_assigned(s,
+## token reconnect lobby) dikirim dan _maybe_start_match() dipanggil
+## (pertandingan mulai begitu kedua slot terverifikasi). Token
+## kosong/tidak cocok -> error_notice "Token gabung tidak valid."
+## lalu disconnect_peer. Slot cocok tetapi sudah terisi peer lain
+## (join_as false) -> error_notice "Slot pertandingan sudah
+## terisi." lalu disconnect_peer. Peer yang sudah menempati slot
+## (hello ulang sesudah terverifikasi) adalah no-op.
+func _handle_assignment_hello(peer_id: int, token: String) -> void:
+	if lobby.player_of(peer_id) != 0:
+		return
+	if not _pending_assignment_peers.has(peer_id):
+		# Peer jaringan tanpa jejak pending assignment tidak punya
+		# jalur join lain pada mode ini.
+		_reject_assignment_peer(peer_id, "Token gabung tidak valid.")
+		return
+	if token == "":
+		_pending_assignment_peers.erase(peer_id)
+		_reject_assignment_peer(peer_id, "Token gabung tidak valid.")
+		return
+	var token_hash := BackendReporter.sha256_hex(token)
+	var slot := 0
+	if token_hash != "" and token_hash == str(_assignment.get("token_hash_player1", "")):
+		slot = 1
+	elif token_hash != "" and token_hash == str(_assignment.get("token_hash_player2", "")):
+		slot = 2
+	if slot == 0:
+		_pending_assignment_peers.erase(peer_id)
+		_reject_assignment_peer(peer_id, "Token gabung tidak valid.")
+		return
+	if not lobby.join_as(peer_id, slot):
+		_pending_assignment_peers.erase(peer_id)
+		_reject_assignment_peer(peer_id, "Slot pertandingan sudah terisi.")
+		return
+	_pending_assignment_peers.erase(peer_id)
+	var lobby_token := lobby.issue_token(peer_id)
+	rpc_id(peer_id, "slot_assigned", slot, lobby_token)
+	_maybe_start_match()
+
+
+## Tolak peer mode assignment: error_notice ke peer itu, jeda
+## singkat, lalu disconnect_peer. Jeda 0,25 detik itu disengaja:
+## disconnect_peer segera setelah rpc terbukti dapat membuat pesan
+## penolakan hilang di wire (pelajaran slot_assigned(0) mode lama),
+## sedangkan teks error penolakan assignment adalah bagian kontrak
+## yang harus terbaca klien. Fungsi ini async hanya pada jeda itu;
+## pemanggil tidak menunggu (peer pending sudah dihapus sebelum
+## penolakan untuk jalur hello yang pernah terdaftar pending).
+func _reject_assignment_peer(peer_id: int, message: String) -> void:
+	rpc_id(peer_id, "error_notice", message)
+	await get_tree().create_timer(0.25).timeout
+	if multiplayer == null or multiplayer.multiplayer_peer == null:
+		return
+	if not multiplayer.get_peers().has(peer_id):
+		# Peer sudah putus sendiri sesudah menerima pesan; tidak ada
+		# yang perlu diputus dan disconnect_peer tidak dipanggil.
+		return
+	multiplayer.multiplayer_peer.disconnect_peer(peer_id)
 
 
 @rpc("any_peer", "reliable")
@@ -278,6 +549,10 @@ func submit_shot_rpc(dir_x: float, dir_y: float, speed: float,
 		payload["replay_json"] = replay_json
 		rpc("shot_result", _snapshot_json(), JSON.stringify(payload),
 			shooter_slot)
+		# Broadcast shot_result selesai lebih dulu; persistensi replay
+		# server dan laporan backend di dalam _maybe_report_result
+		# berjalan sesudahnya (persist sinkron hanya tulis berkas
+		# lokal, laporan backend tetap asinkron; tidak ada await).
 		_maybe_report_result(result, replay_json)
 	else:
 		rpc_id(sender_id, "error_notice",
@@ -292,10 +567,17 @@ func submit_shot_rpc(dir_x: float, dir_y: float, speed: float,
 ## skip per pertandingan. Bila recorder tidak aktif saat game
 ## over, lewati pelaporan dengan log (jalur tembakan sendiri
 ## sudah fail-closed tanpa recorder, jadi ini hanya pengaman).
-## Hash dihitung dari _recorder.to_json() terkini via
-## BackendReporter.sha256_hex(); reporter mengirimnya asinkron
+## Hash dihitung dari replay_json kanonik yang sama dengan yang
+## disiarkan pada shot_result (string tangkapan sinkron pemanggil,
+## bukan to_json() kedua) via BackendReporter.sha256_hex();
+## replay_signature adalah BackendReporter.sign_result() atas
+## match_id|winner|hash|config_version, dan config_version adalah
+## MatchSession.CONFIG_VERSION sesi. Reporter mengirimnya asinkron
 ## dan handler _on_backend_report_completed yang mencatatnya.
-## ID pemain backend untuk slot sesi dari env
+## Sebelum keputusan laporan itu, salinan replay persisten server
+## ditulis lebih dulu (_persist_replay_server), juga pada loopback
+## tanpa match_id. ID pemain backend untuk slot sesi diambil dari
+## assignment backend bila assignment termuat, selain itu dari env
 ## OPENCUE_BACKEND_PLAYER1_ID / OPENCUE_BACKEND_PLAYER2_ID (0 = belum
 ## dipetakan). Winner sesi adalah nomor slot; backend menuntut
 ## player_id — mengirim slot mentah akan ditolak atau, lebih buruk,
@@ -308,6 +590,24 @@ func _read_backend_player_id(slot: int) -> int:
 	return 0
 
 
+## ID pemain backend untuk slot pemenang sesi: assignment backend
+## menang bila termuat (player1_id/player2_id menurut slot, tanpa
+## fallback env bila assignment ada tetapi tak lengkap); tanpa
+## assignment, fallback env lama. Slot tak sah atau pemetaan tak
+## lengkap menghasilkan 0, dan pemanggil fail-closed melewati
+## laporan dengan log skip.
+func _backend_winner_for_slot(winner_slot: int) -> int:
+	if winner_slot != 1 and winner_slot != 2:
+		return 0
+	if _assignment_loaded:
+		var key := "player1_id" if winner_slot == 1 else "player2_id"
+		var conv := _assignment_int_value(_assignment.get(key, null))
+		if bool(conv[0]):
+			return int(conv[1])
+		return 0
+	return _read_backend_player_id(winner_slot)
+
+
 func _maybe_report_result(result: Dictionary, replay_json: String = "") -> void:
 	var inner_variant: Variant = result.get("result", {})
 	var game_over := false
@@ -315,6 +615,24 @@ func _maybe_report_result(result: Dictionary, replay_json: String = "") -> void:
 		game_over = bool((inner_variant as Dictionary).get("game_over", false))
 	if not game_over:
 		return
+	# Persist salinan server lebih dulu pada jalur ini (broadcast
+	# shot_result sudah dikirim pemanggil sebelum fungsi ini).
+	# Persist juga berjalan pada loopback tanpa match_id backend —
+	# nama berkasnya memakai 'loopback' — dan kegagalannya hanya
+	# dicatat SERVER_REPLAY_GAGAL, tidak menggagalkan laporan di bawah.
+	var winner_slot: int = session.winner_id() if session != null else 0
+	var backend_winner := _backend_winner_for_slot(winner_slot)
+	var replay_hash := BackendReporter.sha256_hex(replay_json) \
+		if replay_json != "" else ""
+	var signature := ""
+	if replay_hash != "" and _backend_match_id > 0 and backend_winner > 0:
+		# Signature hanya dihitung untuk identitas backend yang
+		# benar-benar dapat dilaporkan; selain itu .sig kosong dan
+		# tidak ada HMAC atas id 0 yang tampak sah.
+		signature = BackendReporter.sign_result(_backend_match_id,
+			backend_winner, replay_hash, MatchSession.CONFIG_VERSION,
+			_server_token)
+	_persist_replay_server(replay_json, signature)
 	if _backend_match_id <= 0:
 		if not _backend_report_skip_logged:
 			_backend_report_skip_logged = true
@@ -326,26 +644,85 @@ func _maybe_report_result(result: Dictionary, replay_json: String = "") -> void:
 	if _backend_reporter == null or session == null:
 		print("SERVER_REPORT_GAGAL match_id=%d error=reporter_atau_sesi_tidak_aktif" % _backend_match_id)
 		return
-	var winner_slot := session.winner_id()
 	if winner_slot != 1 and winner_slot != 2:
 		print("SERVER_REPORT_GAGAL match_id=%d error=winner_sesi_tidak_sah slot=%d" % [_backend_match_id, winner_slot])
 		return
-	var backend_winner := _read_backend_player_id(winner_slot)
 	if backend_winner <= 0:
 		if not _backend_report_skip_logged:
 			_backend_report_skip_logged = true
-			print("SERVER_REPORT_SKIP pemetaan player backend untuk slot %d belum disetel (OPENCUE_BACKEND_PLAYER%d_ID)" % [winner_slot, winner_slot])
+			var skip_detail := "assignment backend"
+			if not _assignment_loaded:
+				skip_detail = "OPENCUE_BACKEND_PLAYER%d_ID" % winner_slot
+			print("SERVER_REPORT_SKIP pemetaan player backend untuk slot %d belum lengkap (%s)" % [winner_slot, skip_detail])
 		return
 	if replay_json == "":
 		print("SERVER_REPORT_GAGAL match_id=%d error=replay_json_kosong" % _backend_match_id)
 		return
-	var replay_hash := BackendReporter.sha256_hex(replay_json)
 	if replay_hash == "":
 		print("SERVER_REPORT_GAGAL match_id=%d error=hash_replay_gagal_dihitung" % _backend_match_id)
 		return
 	_pending_report_match_id = _backend_match_id
 	_pending_report_hash = replay_hash
-	_backend_reporter.report_result_async(_backend_match_id, backend_winner, replay_hash)
+	_backend_reporter.report_result_async(_backend_match_id, backend_winner,
+		replay_hash, signature, MatchSession.CONFIG_VERSION)
+
+
+## Tulis salinan persisten replay game over ke direktori
+## OPENCUE_REPLAY_DIR: berkas JSON berisi replay_json persis string
+## tangkapan sinkron yang disiarkan/dihash pemanggil, dan berkas
+## .sig berisi signature hex + newline (newline saja bila signature
+## kosong — token server kosong atau identitas backend belum
+## lengkap). Nama berkas match_<backend_match_id atau
+## 'loopback'>_<shot_index>.json; shot_index dibaca dari
+## snapshot_state_data() sesi, nilai yang sama dengan payload
+## shot_index pada shot_result pemanggil. Paling banyak satu kali
+## per pertandingan. Sukses hanya mencatat SERVER_REPLAY_SAVED
+## dengan path berkas JSON; kegagalan direktori/tulis mencatat
+## SERVER_REPLAY_GAGAL dan tidak melempar apa pun — broadcast sudah
+## terjadi sebelum ini dan laporan backend tetap berjalan sesudahnya.
+func _persist_replay_server(replay_json: String, signature: String) -> void:
+	if _replay_persisted:
+		return
+	_replay_persisted = true
+	if replay_json == "":
+		print("SERVER_REPLAY_GAGAL error=replay_json_kosong")
+		return
+	var shot_index := 0
+	if session != null:
+		shot_index = int(session.snapshot_state_data().get("shot_index", 0))
+	var dir := _replay_dir.strip_edges()
+	while dir.length() > 1 and dir.ends_with("/"):
+		dir = dir.left(dir.length() - 1)
+	if dir == "":
+		print("SERVER_REPLAY_GAGAL error=direktori_replay_kosong")
+		return
+	var dir_err := DirAccess.make_dir_recursive_absolute(dir)
+	if dir_err != OK:
+		print("SERVER_REPLAY_GAGAL path=%s error=buat_direktori_gagal_%d" % [dir, dir_err])
+		return
+	var match_label := str(_backend_match_id) if _backend_match_id > 0 else "loopback"
+	var base_name := "match_%s_%d" % [match_label, shot_index]
+	var json_path := dir + "/" + base_name + ".json"
+	var sig_path := dir + "/" + base_name + ".sig"
+	var json_file := FileAccess.open(json_path, FileAccess.WRITE)
+	if json_file == null:
+		print("SERVER_REPLAY_GAGAL path=%s error=buka_json_gagal_%d" % [json_path, FileAccess.get_open_error()])
+		return
+	var json_ok := json_file.store_string(replay_json)
+	json_file.close()
+	if not json_ok:
+		print("SERVER_REPLAY_GAGAL path=%s error=tulis_json_gagal" % json_path)
+		return
+	var sig_file := FileAccess.open(sig_path, FileAccess.WRITE)
+	if sig_file == null:
+		print("SERVER_REPLAY_GAGAL path=%s error=buka_sig_gagal_%d" % [sig_path, FileAccess.get_open_error()])
+		return
+	var sig_ok := sig_file.store_string(signature + "\n")
+	sig_file.close()
+	if not sig_ok:
+		print("SERVER_REPLAY_GAGAL path=%s error=tulis_sig_gagal" % sig_path)
+		return
+	print("SERVER_REPLAY_SAVED path=%s" % json_path)
 
 
 ## Catat hasil satu laporan backend. Hanya log: SERVER_REPORT_OK

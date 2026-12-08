@@ -17,6 +17,7 @@ func _init() -> void:
 	_test_snapshot_data_roundtrip_and_rejection()
 	_test_token_issue_reserve_reclaim()
 	_test_token_join_newcomer_clears_reservation()
+	_test_join_as_slot_tertentu()
 	print("=== Hasil: %d lulus, %d gagal ===" % [_pass, _fail])
 	quit(1 if _fail > 0 else 0)
 
@@ -272,3 +273,59 @@ func _test_token_join_newcomer_clears_reservation() -> void:
 			and lobby.matches_reserved_token(1, new_token) \
 			and not lobby.matches_reserved_token(1, old_token),
 		"player33=%d peer1=%d" % [lobby.player_of(33), lobby.peer_of(1)])
+
+
+## Mode assignment backend: join_as(peer, slot) menempatkan peer pada
+## slot tertentu yang sudah diverifikasi server, bukan slot bebas
+## terendah. Pilihan idempoten (dipilih dan dicatat di lobby.gd):
+## peer yang sama join_as pada slot yang sama lagi mengembalikan
+## true tanpa mengubah pemetaan; slot terisi peer lain, peer yang
+## sudah di slot lain, dan peer/slot tidak sah ditolak tanpa mutasi.
+func _test_join_as_slot_tertentu() -> void:
+	var lobby := Lobby.new()
+	var placed2 := lobby.join_as(101, 2)
+	_check("join_as menempatkan peer langsung pada slot yang diminta (slot 2, bukan bebas terendah)",
+		placed2 and lobby.player_of(101) == 2 and lobby.peer_of(2) == 101
+			and lobby.peer_of(1) == 0,
+		"placed=%s player101=%d peer1=%d peer2=%d"
+			% [str(placed2), lobby.player_of(101), lobby.peer_of(1),
+				lobby.peer_of(2)])
+	_check("join_as peer sama pada slot yang sama idempoten (true, pemetaan tidak berubah)",
+		lobby.join_as(101, 2) and lobby.player_of(101) == 2
+			and lobby.peer_of(2) == 101 and lobby.peer_of(1) == 0,
+		"player101=%d peer1=%d peer2=%d"
+			% [lobby.player_of(101), lobby.peer_of(1), lobby.peer_of(2)])
+	_check("join_as peer yang sudah terdaftar di slot lain ditolak tanpa mutasi",
+		not lobby.join_as(101, 1) and lobby.player_of(101) == 2
+			and lobby.peer_of(1) == 0 and lobby.peer_of(2) == 101,
+		"player101=%d peer1=%d peer2=%d"
+			% [lobby.player_of(101), lobby.peer_of(1), lobby.peer_of(2)])
+	_check("join_as slot yang sudah terisi peer lain ditolak tanpa mutasi",
+		not lobby.join_as(202, 2) and lobby.player_of(202) == 0
+			and lobby.peer_of(2) == 101,
+		"player202=%d peer2=%d" % [lobby.player_of(202), lobby.peer_of(2)])
+	_check("join_as peer/slot tidak sah ditolak (peer 0 dan negatif, slot 0 dan 3)",
+		not lobby.join_as(0, 1) and not lobby.join_as(-3, 1)
+			and not lobby.join_as(303, 0) and not lobby.join_as(303, 3)
+			and lobby.player_of(303) == 0,
+		"player303=%d player101=%d"
+			% [lobby.player_of(303), lobby.player_of(101)])
+	var placed1 := lobby.join_as(202, 1)
+	_check("join_as slot bebas lain mengisi lobby sampai penuh",
+		placed1 and lobby.is_full() and lobby.both_connected()
+			and lobby.player_of(202) == 1 and lobby.player_of(101) == 2,
+		"placed=%s player202=%d player101=%d"
+			% [str(placed1), lobby.player_of(202), lobby.player_of(101)])
+
+	var lobby2 := Lobby.new()
+	lobby2.join(11)
+	lobby2.join(22)
+	var old_token := lobby2.issue_token(11)
+	lobby2.reserve_disconnect(11)
+	var matched_before := lobby2.matches_reserved_token(1, old_token)
+	var taken := lobby2.join_as(33, 1)
+	_check("join_as pada slot cadangan menghapus reservasi token lama seperti join()",
+		matched_before and taken
+			and not lobby2.matches_reserved_token(1, old_token)
+			and lobby2.player_of(33) == 1 and lobby2.peer_of(1) == 33,
+		"taken=%s player33=%d" % [str(taken), lobby2.player_of(33)])

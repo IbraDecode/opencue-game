@@ -26,6 +26,10 @@ extends Node
 ## ball_in_hand_pending/next_is_break/balls) untuk sinkronisasi
 ## ulang saat reconnect; token dari slot_assigned disimpan di
 ## reconnect_token dan dikirim lagi lewat client_hello(token).
+## Bila pemanggil mengisi join_token (token gabung per-pemain dari
+## assignment backend) sebelum connect, join_token itulah yang
+## dikirim lewat client_hello dan menentukan slot di server mode
+## assignment; reconnect_token hanya dipakai bila join_token kosong.
 ##
 ## CATATAN NAMA SINYAL/RPC: slot_assigned, match_started, dan
 ## match_state adalah nama fungsi penerima RPC persis seperti
@@ -84,6 +88,18 @@ var my_player: int = 0
 ## persistensi antar-proses adalah tanggung jawab pemanggil
 ## (playable_game.gd menyimpan token ini ke ConfigFile user://).
 var reconnect_token: String = ""
+
+## Token gabung (join token) per-pemain dari assignment backend.
+## Diisi pemanggil sebelum connect_to_server(); bila non-empty,
+## nilai inilah yang dikirim lewat client_hello(token) saat
+## terhubung sehingga slot ditentukan token oleh server (bukan
+## urutan connect), dan reconnect_token diabaikan untuk hello
+## tersebut. Bila kosong, client_hello memakai reconnect_token
+## seperti perilaku semula. Token pada argumen RPC
+## slot_assigned(player, token) adalah token reconnect lobby dan
+## hanya disimpan ke reconnect_token; join_token TIDAK pernah
+## ditimpa dari sana.
+var join_token: String = ""
 
 
 func _init() -> void:
@@ -192,7 +208,10 @@ func _is_connected() -> bool:
 
 func _on_connected_to_server() -> void:
 	connected_to_server.emit()
-	rpc_id(1, "client_hello", reconnect_token)
+	# Prioritas hello: join_token assignment bila terisi,
+	# selainnya reconnect_token (perilaku lama).
+	var hello_token := join_token if join_token != "" else reconnect_token
+	rpc_id(1, "client_hello", hello_token)
 
 
 func _on_disconnected_from_server() -> void:
@@ -253,6 +272,8 @@ func slot_assigned(player: int, token: String) -> void:
 	# Simpan token reconnect untuk client_hello berikutnya.
 	# Sinyal slot_assigned tetap satu argumen (player) seperti
 	# semula; pemanggil membaca token lewat reconnect_token.
+	# Token argumen ini adalah token reconnect lobby; JANGAN
+	# timpa join_token assignment dari sini.
 	reconnect_token = token
 	emit_signal("slot_assigned", player)
 

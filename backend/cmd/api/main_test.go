@@ -32,15 +32,16 @@ type authJSON struct {
 }
 
 type matchJSON struct {
-	ID           int64          `json:"id"`
-	Mode         string         `json:"mode"`
-	Player1ID    int64          `json:"player1_id"`
-	Player2ID    int64          `json:"player2_id"`
-	Status       string         `json:"status"`
-	WinnerID     *int64         `json:"winner_id"`
-	ResultSource string         `json:"result_source"`
-	ReplayHash   *string        `json:"replay_hash"`
-	EloChanges   map[string]int `json:"elo_changes"`
+	ID              int64          `json:"id"`
+	Mode            string         `json:"mode"`
+	Player1ID       int64          `json:"player1_id"`
+	Player2ID       int64          `json:"player2_id"`
+	Status          string         `json:"status"`
+	WinnerID        *int64         `json:"winner_id"`
+	ResultSource    string         `json:"result_source"`
+	ReplayHash      *string        `json:"replay_hash"`
+	ReplaySignature *string        `json:"replay_signature"`
+	EloChanges      map[string]int `json:"elo_changes"`
 }
 
 type errorJSON struct {

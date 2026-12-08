@@ -87,6 +87,12 @@ jobs:
         run: |
           chmod +x tools/run-recorder-tests.sh
           ./tools/run-recorder-tests.sh
+      - name: Jalankan suite tanda tangan replay
+        env:
+          GODOT_BIN: /tmp/godot/Godot_v4.7.2-stable_linux.x86_64
+        run: |
+          chmod +x tools/run-signature-tests.sh
+          ./tools/run-signature-tests.sh
       - name: Jalankan suite lobby dan serialisasi
         env:
           GODOT_BIN: /tmp/godot/Godot_v4.7.2-stable_linux.x86_64

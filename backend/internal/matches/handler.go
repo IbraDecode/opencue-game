@@ -5,21 +5,28 @@
 // Catatan kejujuran cakupan: endpoint result mencatat hasil yang
 // dilaporkan peserta (winner_id). Endpoint internal
 // POST /internal/matches/{id}/result menerima hasil dari dedicated
-// server Godot (diverifikasi header X-Server-Token, lihat
-// InternalResult) beserta replay_hash yang disimpan apa adanya.
-// Backend domain ini tetap TIDAK mensimulasikan bola/tembakan dan
-// TIDAK memverifikasi isi replay — simulasi server-authoritative
-// adalah domain dedicated server Godot (lihat
-// docs/06-MULTIPLAYER.md), terpisah dari backend Go sesuai pemisahan
-// tanggung jawab AGENTS.md.
+// server Godot (diverifikasi header X-Server-Token dan tanda tangan
+// HMAC-SHA256 replay, lihat InternalResult) beserta replay_hash yang
+// disimpan apa adanya. Handler assignment mengelola token join
+// pengikatan sesi Godot per peserta (POST/GET assignment) dan bacaan
+// hash-nya untuk server internal. Backend domain ini tetap TIDAK
+// mensimulasikan bola/tembakan dan TIDAK memverifikasi isi replay —
+// simulasi server-authoritative adalah domain dedicated server Godot
+// (lihat docs/06-MULTIPLAYER.md), terpisah dari backend Go sesuai
+// pemisahan tanggung jawab AGENTS.md.
 package matches
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"opencue/backend/internal/httputil"
@@ -51,20 +58,53 @@ type resultRequest struct {
 // ([0-9a-f]{64}) bukti replay dari dedicated server Godot; format
 // itu wajib agar label dedicated_server tidak encer (audit arsitek).
 // Hash yang lolos validasi disimpan apa adanya oleh backend.
+// config_version (wajib, >= 1) adalah versi format konfigurasi fisika
+// recorder server; replay_signature (wajib, 64-hex lowercase) adalah
+// HMAC-SHA256 dengan kunci byte GODOT_SERVER_TOKEN atas pesan
+// "<matchID>|<winnerID>|<replayHash>|<configVersion>" yang diverifikasi
+// handler sebelum hasil diterapkan.
 type internalResultRequest struct {
-	WinnerID   *int64 `json:"winner_id"`
-	ReplayHash string `json:"replay_hash"`
+	WinnerID        *int64 `json:"winner_id"`
+	ReplayHash      string `json:"replay_hash"`
+	ConfigVersion   *int   `json:"config_version"`
+	ReplaySignature string `json:"replay_signature"`
+}
+
+// assignmentPesertaResponse adalah DTO balasan assignment untuk satu
+// peserta: join_token hanya token milik pemanggil, tidak pernah token
+// lawan. ExpiresAt diformat RFC3339 secara eksplisit oleh handler.
+type assignmentPesertaResponse struct {
+	MatchID   int64  `json:"match_id"`
+	Player1ID int64  `json:"player1_id"`
+	Player2ID int64  `json:"player2_id"`
+	Mode      string `json:"mode"`
+	JoinToken string `json:"join_token"`
+	ExpiresAt string `json:"expires_at"`
+}
+
+// assignmentInternalResponse adalah DTO balasan assignment untuk
+// dedicated server: hanya hash SHA-256 hex dari token mentah, tidak
+// pernah token mentah itu sendiri.
+type assignmentInternalResponse struct {
+	MatchID          int64  `json:"match_id"`
+	Player1ID        int64  `json:"player1_id"`
+	Player2ID        int64  `json:"player2_id"`
+	Mode             string `json:"mode"`
+	TokenHashPlayer1 string `json:"token_hash_player1"`
+	TokenHashPlayer2 string `json:"token_hash_player2"`
+	ExpiresAt        string `json:"expires_at"`
 }
 
 func modeValid(mode string) bool {
 	return mode == store.ModeRanked || mode == store.ModeCasual
 }
 
-// replayHashSHA256Valid melaporkan apakah s persis hash SHA-256 hex
-// lowercase 64 karakter ([0-9a-f]{64}), format hash yang dihasilkan
-// dedicated server Godot. Pemeriksaan manual sederhana per byte
-// tanpa dependensi baru; string kosong atau format lain tidak valid.
-func replayHashSHA256Valid(s string) bool {
+// hex64KecilValid melaporkan apakah s persis 64 karakter hex
+// lowercase ([0-9a-f]{64}) — format replay_hash (SHA-256) maupun
+// replay_signature (HMAC-SHA256) dari dedicated server Godot.
+// Pemeriksaan manual sederhana per byte tanpa dependensi baru;
+// string kosong atau format lain tidak valid.
+func hex64KecilValid(s string) bool {
 	if len(s) != 64 {
 		return false
 	}
@@ -209,6 +249,192 @@ func (h *Handler) Result(w http.ResponseWriter, r *http.Request) {
 	httputil.WriteJSON(w, http.StatusOK, hasil)
 }
 
+// cekTokenServer memeriksa header X-Server-Token terhadap token
+// server (env GODOT_SERVER_TOKEN): env kosong membalas 503 disabled
+// (endpoint internal nonaktif), token salah membalas 401. Mengembali
+// true hanya bila token cocok secara constant-time.
+func (h *Handler) cekTokenServer(w http.ResponseWriter, r *http.Request) bool {
+	tokenHarapan := strings.TrimSpace(h.ServerToken)
+	if tokenHarapan == "" {
+		httputil.WriteError(w, http.StatusServiceUnavailable, "disabled", "Endpoint internal server tidak aktif.")
+		return false
+	}
+	diberikan := r.Header.Get("X-Server-Token")
+	if subtle.ConstantTimeCompare([]byte(diberikan), []byte(tokenHarapan)) != 1 {
+		httputil.WriteError(w, http.StatusUnauthorized, "unauthorized", "Token server tidak valid.")
+		return false
+	}
+	return true
+}
+
+// pesertaAssignment menyelesaikan prasyarat handler assignment
+// peserta: autentikasi pemanggil (middleware RequireAuth sudah
+// berjalan, pemeriksaan 0 adalah pertahanan berlapis seperti handler
+// lain), parsing ID match, keberadaan match, dan kepesertaan
+// pemanggil. Pada kegagalan ia sudah menulis respons error dan
+// mengembalikan ok=false.
+func (h *Handler) pesertaAssignment(w http.ResponseWriter, r *http.Request) (callerID, matchID int64, ok bool) {
+	callerID = httputil.MustPlayerID(r.Context())
+	if callerID == 0 {
+		httputil.WriteError(w, http.StatusUnauthorized, "unauthorized", "Token autentikasi diperlukan.")
+		return 0, 0, false
+	}
+	matchID, parsed := httputil.ParseIDParam(r, "id")
+	if !parsed {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Pertandingan tidak ditemukan.")
+		return 0, 0, false
+	}
+	match, err := h.Store.GetMatch(r.Context(), matchID)
+	if errors.Is(err, store.ErrNotFound) {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Pertandingan tidak ditemukan.")
+		return 0, 0, false
+	}
+	if err != nil {
+		log.Printf("gagal membaca match %d untuk assignment: %v", matchID, err)
+		httputil.WriteInternalError(w)
+		return 0, 0, false
+	}
+	if callerID != match.Player1ID && callerID != match.Player2ID {
+		httputil.WriteError(w, http.StatusForbidden, "forbidden", "Hanya peserta pertandingan yang dapat mengakses assignment ini.")
+		return 0, 0, false
+	}
+	return callerID, matchID, true
+}
+
+// assignmentPesertaDTO memetakan assignment menjadi balasan peserta:
+// join_token adalah token milik pemanggil saja.
+func assignmentPesertaDTO(a *store.Assignment, callerID int64) assignmentPesertaResponse {
+	token := a.JoinTokenPlayer1
+	if callerID == a.Player2ID {
+		token = a.JoinTokenPlayer2
+	}
+	return assignmentPesertaResponse{
+		MatchID:   a.MatchID,
+		Player1ID: a.Player1ID,
+		Player2ID: a.Player2ID,
+		Mode:      a.Mode,
+		JoinToken: token,
+		ExpiresAt: a.ExpiresAt.UTC().Format(time.RFC3339),
+	}
+}
+
+// hashTokenSHA256 menghitung hash SHA-256 hex lowercase dari token
+// join mentah untuk balasan internal assignment.
+func hashTokenSHA256(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// Assignment adalah dispatcher satu pola routing
+// /api/v1/matches/{id}/assignment berdasarkan metode: POST membuat
+// atau mengembalikan assignment, GET hanya mengembalikan assignment
+// yang sudah ada; metode lain membalas 404 JSON seperti handler lain.
+func (h *Handler) Assignment(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		h.PostAssignment(w, r)
+	case http.MethodGet:
+		h.GetAssignment(w, r)
+	default:
+		httputil.WriteNotFound(w)
+	}
+}
+
+// PostAssignment menangani POST /api/v1/matches/{id}/assignment:
+// hanya peserta; membuat assignment bila belum ada dan selalu
+// membalas 200 (pembuatan pertama maupun panggilan ulang idempoten
+// sama-sama 200) dengan token milik pemanggil saja. Match yang sudah
+// selesai ditolak 409 lewat ErrMatchFinished dari store.
+func (h *Handler) PostAssignment(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		httputil.WriteNotFound(w)
+		return
+	}
+	callerID, matchID, ok := h.pesertaAssignment(w, r)
+	if !ok {
+		return
+	}
+	a, err := h.Store.CreateOrGetAssignment(r.Context(), matchID)
+	if errors.Is(err, store.ErrMatchFinished) {
+		httputil.WriteError(w, http.StatusConflict, "conflict", "Pertandingan sudah selesai.")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Pertandingan tidak ditemukan.")
+		return
+	}
+	if err != nil {
+		log.Printf("gagal membuat assignment match %d: %v", matchID, err)
+		httputil.WriteInternalError(w)
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, assignmentPesertaDTO(a, callerID))
+}
+
+// GetAssignment menangani GET /api/v1/matches/{id}/assignment: hanya
+// peserta; hanya mengembalikan assignment yang sudah dibuat lewat
+// POST (404 bila belum dibuat) dengan token milik pemanggil saja.
+func (h *Handler) GetAssignment(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		httputil.WriteNotFound(w)
+		return
+	}
+	callerID, matchID, ok := h.pesertaAssignment(w, r)
+	if !ok {
+		return
+	}
+	a, err := h.Store.GetAssignment(r.Context(), matchID)
+	if errors.Is(err, store.ErrNotFound) {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Assignment pertandingan belum dibuat.")
+		return
+	}
+	if err != nil {
+		log.Printf("gagal membaca assignment match %d: %v", matchID, err)
+		httputil.WriteInternalError(w)
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, assignmentPesertaDTO(a, callerID))
+}
+
+// InternalAssignment menangani GET /internal/matches/{id}/assignment:
+// khusus dedicated server (header X-Server-Token, pola yang sama
+// dengan InternalResult). Balasan memuat hash SHA-256 token kedua
+// pemain, tidak pernah token mentah. Assignment yang belum dibuat
+// membalas 404.
+func (h *Handler) InternalAssignment(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		httputil.WriteNotFound(w)
+		return
+	}
+	if !h.cekTokenServer(w, r) {
+		return
+	}
+	matchID, ok := httputil.ParseIDParam(r, "id")
+	if !ok {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Pertandingan tidak ditemukan.")
+		return
+	}
+	a, err := h.Store.GetAssignment(r.Context(), matchID)
+	if errors.Is(err, store.ErrNotFound) {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Assignment pertandingan belum dibuat.")
+		return
+	}
+	if err != nil {
+		log.Printf("gagal membaca assignment internal match %d: %v", matchID, err)
+		httputil.WriteInternalError(w)
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, assignmentInternalResponse{
+		MatchID:          a.MatchID,
+		Player1ID:        a.Player1ID,
+		Player2ID:        a.Player2ID,
+		Mode:             a.Mode,
+		TokenHashPlayer1: hashTokenSHA256(a.JoinTokenPlayer1),
+		TokenHashPlayer2: hashTokenSHA256(a.JoinTokenPlayer2),
+		ExpiresAt:        a.ExpiresAt.UTC().Format(time.RFC3339),
+	})
+}
+
 // InternalResult menangani POST /internal/matches/{id}/result: hasil
 // resmi dari dedicated server Godot, di luar /api/v1 dan TANPA Bearer
 // pemain. Akses memakai header X-Server-Token yang dibandingkan
@@ -217,23 +443,25 @@ func (h *Handler) Result(w http.ResponseWriter, r *http.Request) {
 // token salah membalas 401. Hasil diterapkan langsung lewat
 // store.FinishMatchFromServer (melewati konfirmasi dua pihak, karena
 // sumbernya server pertandingan) dengan result_source
-// "dedicated_server" dan replay_hash tersimpan dalam transaksi yang
-// sama. Backend tidak mensimulasikan atau memverifikasi isi replay.
+// "dedicated_server" dan replay_hash/replay_signature tersimpan dalam
+// transaksi yang sama. Backend tidak mensimulasikan atau memverifikasi
+// isi replay.
+//
+// Urutan validasi: token header -> parse body -> winner nil (400) ->
+// replay_hash format 64-hex (400) -> config_version/signature format
+// (400) -> verifikasi HMAC-SHA256 (401 generik) -> store finish.
+// Kunci HMAC adalah byte token server lingkungan dan pesannya
+// "<matchID>|<winnerID>|<replayHash>|<configVersion>"; perbandingan
+// memakai hmac.Equal atas byte mentah hasil hex-decode tanda tangan.
 func (h *Handler) InternalResult(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		httputil.WriteNotFound(w)
 		return
 	}
+	if !h.cekTokenServer(w, r) {
+		return
+	}
 	tokenHarapan := strings.TrimSpace(h.ServerToken)
-	if tokenHarapan == "" {
-		httputil.WriteError(w, http.StatusServiceUnavailable, "disabled", "Endpoint internal server tidak aktif.")
-		return
-	}
-	diberikan := r.Header.Get("X-Server-Token")
-	if subtle.ConstantTimeCompare([]byte(diberikan), []byte(tokenHarapan)) != 1 {
-		httputil.WriteError(w, http.StatusUnauthorized, "unauthorized", "Token server tidak valid.")
-		return
-	}
 	matchID, ok := httputil.ParseIDParam(r, "id")
 	if !ok {
 		httputil.WriteError(w, http.StatusNotFound, "not_found", "Pertandingan tidak ditemukan.")
@@ -252,14 +480,33 @@ func (h *Handler) InternalResult(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_hash maksimal 128 karakter.")
 		return
 	}
-	if !replayHashSHA256Valid(req.ReplayHash) {
+	if !hex64KecilValid(req.ReplayHash) {
 		// Label dedicated_server tanpa bukti replay SHA-256 yang
 		// valid adalah semantik yang encer (audit arsitek): hash
 		// wajib persis 64 karakter hex lowercase.
 		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_hash harus berupa hash SHA-256 hex 64 karakter.")
 		return
 	}
-	hasil, err := h.Store.FinishMatchFromServer(r.Context(), matchID, *req.WinnerID, req.ReplayHash)
+	if req.ConfigVersion == nil || *req.ConfigVersion < 1 {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "config_version wajib diisi dan bernilai minimal 1.")
+		return
+	}
+	if !hex64KecilValid(req.ReplaySignature) {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_signature harus berupa tanda tangan HMAC-SHA256 hex 64 karakter.")
+		return
+	}
+	mac := hmac.New(sha256.New, []byte(tokenHarapan))
+	mac.Write([]byte(fmt.Sprintf("%d|%d|%s|%d", matchID, *req.WinnerID, req.ReplayHash, *req.ConfigVersion)))
+	tandaDiberikan, err := hex.DecodeString(req.ReplaySignature)
+	if err != nil {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_signature harus berupa tanda tangan HMAC-SHA256 hex 64 karakter.")
+		return
+	}
+	if !hmac.Equal(tandaDiberikan, mac.Sum(nil)) {
+		httputil.WriteError(w, http.StatusUnauthorized, "unauthorized", "Tanda tangan hasil tidak valid.")
+		return
+	}
+	hasil, err := h.Store.FinishMatchFromServer(r.Context(), matchID, *req.WinnerID, req.ReplayHash, req.ReplaySignature)
 	if errors.Is(err, store.ErrMatchFinished) {
 		httputil.WriteError(w, http.StatusConflict, "conflict", "Pertandingan sudah selesai.")
 		return

@@ -36,6 +36,31 @@ extends Node
 ## tersendiri yang eksplisit di log (disconnected_tanpa_slot), bukan
 ## disamarkan sebagai slot_assigned(0).
 ##
+## Join token assignment (mode match-binding): bila runner memasang
+## env OPENCUE_JOIN_TOKEN, probe menyetelnya ke var join_token milik
+## MultiplayerClient SEBELUM connect (bila var itu ada) agar server
+## menempatkan probe pada slot menurut token itu (A->slot 1,
+## B->slot 2), bukan urutan sambung. Nilai token TIDAK PERNAH
+## dicetak (hanya ada/panjang/var-ada). Bila env itu terpasang
+## tetapi var join_token tidak ada di klien, probe gagal eksplisit
+## (PROBE_JOIN_TOKEN_BLOCKED): tanpa var itu token tidak dapat
+## disajikan sama sekali. Bila env absen, perilaku lama persis
+## (loopback tanpa assignment).
+## Peran bad dengan token salah (mode assignment): runner memasang
+## OPENCUE_JOIN_TOKEN=salah khusus bad; probe berhasil bila
+## ditolak dalam bentuk apa pun tanpa slot>0 (slot 0, server_error
+## apa pun, atau disconnected). Alasannya dibedakan eksplisit
+## sebagai token_assignment_ditolak_* dari bad lama di atas; bad
+## lama (tanpa env join token) tetap memakai kriteria lama.
+## Reconnect p2 pada mode assignment: hello ulang menyajikan
+## join_token yang sama (prioritas klien atas reconnect_token);
+## server memverifikasi hash-nya, mengklaim slot yang sama, lalu
+## memulai match lagi (match_started berisi 16 bola). Bentuk itu
+## diterima sebagai sukses reconnect assignment dengan alasan
+## eksplisit reconnect=assignment_join_ulung_match_started —
+## dibedakan dari reconnect mode lama lewat match_state di bawah,
+## yang tetap berlaku bila server assignment mengirimnya.
+##
 ## Reconnect (best effort, hanya peran p2): bila dukungan token di
 ## klien sudah ada (var reconnect_token + sinyal match_state), sesudah
 ## shot_resolved sukses probe TIDAK langsung quit: ia memutuskan
@@ -94,6 +119,11 @@ var _reconnect_in_progress: bool = false
 var _reconnect_disconnect_wait: int = 0
 var _reconnect_at_msec: int = 0
 var _reconnect_blocked_reason: String = ""
+# Join token assignment dari env OPENCUE_JOIN_TOKEN (nilai tidak
+# pernah dicetak) dan kapabilitas var join_token di klien.
+var _join_token_env: String = ""
+var _has_join_token_var: bool = false
+var _assignment_mode: bool = false
 # Status replay_json dari shot_resolved: "belum_diterima" sampai handler
 # tembakan pertama tiba, lalu "valid" atau "absen" (absen = kompatibilitas
 # mundur, mencetak PROBE_REPLAY_ABSEN, bukan kegagalan).
@@ -122,6 +152,14 @@ func _ready() -> void:
 	_has_match_state_signal = _object_has_signal(_client, "match_state")
 	print("PROBE_KAPABILITAS_KLIEN reconnect_token_var=%s sinyal_match_state=%s"
 			% [str(_has_token_var), str(_has_match_state_signal)])
+	_join_token_env = OS.get_environment("OPENCUE_JOIN_TOKEN").strip_edges()
+	_has_join_token_var = _object_has_property(_client, "join_token")
+	_assignment_mode = _join_token_env != ""
+	print("PROBE_JOIN_TOKEN_KAPABILITAS env_join_token_terpasang=%s join_token_var=%s panjang_join_token=%d mode_assignment=%s"
+			% [str(_assignment_mode), str(_has_join_token_var), _join_token_env.length(), str(_assignment_mode)])
+	if _assignment_mode:
+		if not _apply_join_token("sebelum_connect"):
+			return
 
 	if not _connect_all_signals():
 		return
@@ -235,6 +273,23 @@ func _token_text() -> String:
 		if value != null:
 			return str(value)
 	return ""
+
+
+## Setel join_token assignment dari env ke klien (bila var-nya ada).
+## Dipakai sebelum connect pertama dan sebelum reconnect. Nilai
+## token tidak pernah dicetak. Mengembalikan false (sesudah
+## _fail) bila env terpasang tetapi klien tidak punya var
+## join_token, sehingga token sama sekali tidak dapat disajikan.
+func _apply_join_token(tahap: String) -> bool:
+	if _join_token_env == "":
+		return true
+	if not _has_join_token_var:
+		print("PROBE_JOIN_TOKEN_BLOCKED tahap=%s alasan=var_join_token_tidak_ada_di_MultiplayerClient" % tahap)
+		_fail("OPENCUE_JOIN_TOKEN terpasang (panjang=%d) tetapi MultiplayerClient tidak punya var join_token; token assignment tidak dapat disajikan ke server" % _join_token_env.length())
+		return false
+	_client.set("join_token", _join_token_env)
+	print("PROBE_JOIN_TOKEN_TERSET tahap=%s join_token_var=true panjang_join_token=%d" % [tahap, _join_token_env.length()])
+	return true
 
 
 ## Ambil daftar bola dari muatan match_state yang bentuk akhirnya
@@ -374,7 +429,10 @@ func _on_disconnected_from_server() -> void:
 		# ditolak server; catat dengan alasan yang berbeda dari
 		# slot_assigned(0)/server_error agar kehilangan pesan terlihat.
 		_stage = "selesai_bad"
-		print("PROBE_BAD_DISCONNECTED_TANPA_SLOT tahap=disconnected_from_server")
+		print("PROBE_BAD_DISCONNECTED_TANPA_SLOT tahap=disconnected_from_server mode_assignment=%s" % str(_assignment_mode))
+		if _assignment_mode:
+			_succeed("PROBE_BAD_OK alasan=token_assignment_ditolak_disconnected_tanpa_slot")
+			return
 		_succeed("PROBE_BAD_OK alasan=disconnected_tanpa_slot_sesudah_connected")
 		return
 	_fail("disconnected_from_server diterima sebelum probe selesai")
@@ -386,12 +444,15 @@ func _on_slot_assigned(player, token = null) -> void:
 	var slot := int(player)
 	var token_ada := token != null and str(token) != ""
 	if _role == "bad":
-		print("PROBE_BAD_SLOT player=%s token_arg_sinyal=%s" % [str(player), str(token_ada)])
+		print("PROBE_BAD_SLOT player=%s token_arg_sinyal=%s mode_assignment=%s" % [str(player), str(token_ada), str(_assignment_mode)])
 		if slot == 0:
 			_stage = "selesai_bad"
+			if _assignment_mode:
+				_succeed("PROBE_BAD_OK alasan=token_assignment_ditolak_slot0")
+				return
 			_succeed("PROBE_BAD_OK alasan=slot_assigned_0")
 			return
-		_fail("klien ketiga (bad) mendapat slot %d; harus ditolak (slot 0)" % slot)
+		_fail("klien bad mendapat slot %d; harus ditolak tanpa slot>0 (mode_assignment=%s)" % [slot, str(_assignment_mode)])
 		return
 	print("PROBE_SLOT player=%s my_player=%s token_arg_sinyal=%s token_di_var=%s"
 			% [str(player), str(_client.get("my_player")), str(token_ada), str(_token_text() != "")])
@@ -404,9 +465,13 @@ func _on_slot_assigned(player, token = null) -> void:
 	if _reconnect_in_progress:
 		_stage = "reconnect_menunggu_match_state"
 		print("PROBE_RECONNECT_SLOT_OK player=%d menunggu_match_state" % slot)
+		if _assignment_mode:
+			print("PROBE_RECONNECT_ASSIGNMENT_SLOT_OK player=%d menunggu_match_started_assignment" % slot)
 		return
 	_stage = "match_started"
 	print("PROBE_SLOT_OK player=%d menunggu_match_started" % slot)
+	if _assignment_mode:
+		print("PROBE_ASSIGNMENT_SLOT_OK peran=%s player=%d join_token_terpasang=true" % [_role, slot])
 
 
 func _on_match_started(snapshot) -> void:
@@ -419,10 +484,28 @@ func _on_match_started(snapshot) -> void:
 		return
 	if _reconnect_in_progress:
 		# Server terkini juga me-broadcast match_started restart
-		# saat peer reclaim join (lobby penuh kembali). Itu dicatat
-		# apa adanya, tetapi TIDAK dihitung sukses: syarat sukses
-		# reconnect tetap match_state yang berisi state v2.
+		# saat peer reclaim join (lobby penuh kembali). Pada mode
+		# lama itu dicatat apa adanya tetapi TIDAK dihitung sukses:
+		# syarat sukses reconnect tetap match_state berisi state v2.
 		print("PROBE_RECONNECT_MATCH_STARTED_BARU (dicatat, tetap menunggu match_state)")
+		if _assignment_mode:
+			# Mode assignment tidak memakai match_state untuk
+			# hello ulang: join_token yang sama terverifikasi
+			# hash-nya, slot yang sama diklaim ulang (join_as),
+			# lalu server memulai match lagi. Snapshot 16 bola
+			# dari match_started restart inilah bukti sukses
+			# reconnect assignment, dengan alasan tersendiri.
+			if not (snapshot is Array):
+				_fail("match_started restart reconnect assignment membawa snapshot bukan Array: %s" % typeof(snapshot))
+				return
+			var balls_assign: Array = snapshot
+			if balls_assign.size() != 16:
+				_fail("match_started restart reconnect assignment harus membawa 16 bola, diterima %d entri" % balls_assign.size())
+				return
+			print("PROBE_RECONNECT_ASSIGNMENT_MATCH_STARTED jumlah_bola=%d" % balls_assign.size())
+			_stage = "selesai"
+			_write_release_file()
+			_succeed("PROBE_OK slot=%d illegal_p2_ditolak=true got_error=true reconnect=assignment_join_ulung_match_started jumlah_bola_match_started=%d replay_status=%s" % [_player, balls_assign.size(), _replay_status])
 		return
 	if _role == "bad":
 		_fail("bad menerima match_started; klien ketiga harus ditolak sebelum pertandingan dimulai untuknya")
@@ -681,6 +764,8 @@ func _do_reconnect_connect() -> void:
 	if port < 0:
 		return
 	_stage = "reconnect_connect"
+	if not _apply_join_token("reconnect"):
+		return
 	if _has_token_var:
 		_client.set("reconnect_token", _slot_token if _slot_token != null else _token_text())
 	print("PROBE_RECONNECT_CONNECT address=127.0.0.1 port=%d" % port)
@@ -750,6 +835,15 @@ func _on_opponent_gone() -> void:
 		# lewat opponent_left. P1 tetap ditahan menempati slot 1.
 		print("PROBE_P1_OPPONENT_GONE_SAAT_TAHAN (dicatat, tetap menunggu rilis reconnect p2)")
 		return
+	if _role == "bad":
+		# Bad belum pernah mendapat slot>0; terminal apa pun sebelum
+		# slot berarti ia tidak pernah termasuk pertandingan — itu
+		# persis kriteria penolakan probe bad (balapan broadcast
+		# opponent_left dari putusnya P2 untuk reconnect tidak boleh
+		# menggagalkan bad yang belum terdaftar).
+		_stage = "selesai_bad"
+		_succeed("PROBE_BAD_OK alasan=token_assignment_ditolak_opponent_gone_tanpa_slot mode_assignment=%s" % str(_assignment_mode))
+		return
 	_fail("opponent_gone diterima sebelum probe selesai")
 
 
@@ -759,7 +853,16 @@ func _on_server_error(message) -> void:
 	var msg := str(message)
 	_last_server_error = msg
 	if _role == "bad":
-		print("PROBE_BAD_SERVER_ERROR pesan=%s" % msg)
+		print("PROBE_BAD_SERVER_ERROR pesan=%s mode_assignment=%s" % [msg, str(_assignment_mode)])
+		if _assignment_mode:
+			# Token salah pada mode assignment: penolakan server
+			# dalam bentuk server_error apa pun adalah sukses,
+			# asalkan tanpa slot>0 (jalur slot>0 gagal di
+			# _on_slot_assigned). Dibedakan dari kriteria lobby
+			# penuh bad lama di bawah.
+			_stage = "selesai_bad"
+			_succeed("PROBE_BAD_OK alasan=token_assignment_ditolak_server_error pesan=%s" % msg)
+			return
 		if _is_lobby_rejection_message(msg):
 			_stage = "selesai_bad"
 			_succeed("PROBE_BAD_OK alasan=server_error_lobby_penuh pesan=%s" % msg)

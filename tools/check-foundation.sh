@@ -111,6 +111,8 @@ wajib=(
   "tools/run-recorder-fullgame-tests.sh"
   "tools/run-server-proof-test.sh"
   "tools/proof_setup.py"
+  "tests/core/run_signature_tests.gd"
+  "tools/run-signature-tests.sh"
 )
 
 for f in "${wajib[@]}"; do
