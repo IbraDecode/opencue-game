@@ -41,10 +41,31 @@ const (
 	ModeCasual = "casual"
 )
 
-// Status match yang valid.
+// Status match yang valid. pending_verification adalah hasil yang
+// sudah dilaporkan dedicated server tetapi Elo/statistiknya BELUM
+// diterapkan (menunggu ApplyServerVerification); rejected_verification
+// adalah hasil server yang ditolak verifikator sehingga Elo tidak
+// pernah diterapkan.
 const (
-	StatusPending  = "pending"
-	StatusFinished = "finished"
+	StatusPending              = "pending"
+	StatusFinished             = "finished"
+	StatusPendingVerification  = "pending_verification"
+	StatusRejectedVerification = "rejected_verification"
+)
+
+// Nilai verification_status yang valid (terpisah dari status match):
+// unverified untuk match baru/jalur peserta yang belum selesai,
+// pending_verification selama hasil dedicated server menunggu
+// verifikasi, verified sesudah ApplyServerVerification(true),
+// rejected sesudah ApplyServerVerification(false), dan
+// participant_confirmed untuk penyelesaian lewat jalur peserta
+// (FinishMatch langsung maupun konfirmasi ReportResult).
+const (
+	VerificationStatusUnverified           = "unverified"
+	VerificationStatusPendingVerification  = "pending_verification"
+	VerificationStatusVerified             = "verified"
+	VerificationStatusRejected             = "rejected"
+	VerificationStatusParticipantConfirmed = "participant_confirmed"
 )
 
 // Sumber hasil match yang valid. Jalur peserta biasa memakai
@@ -77,6 +98,14 @@ var (
 	// ErrMatchFinished berarti match sudah selesai dan tidak dapat
 	// dilaporkan hasilnya dua kali.
 	ErrMatchFinished = errors.New("pertandingan sudah selesai")
+	// ErrVerificationNotPending berarti ApplyServerVerification
+	// dipanggil pada match yang statusnya bukan pending_verification.
+	ErrVerificationNotPending = errors.New("pertandingan tidak sedang menunggu verifikasi")
+	// ErrVerificationPending berarti jalur peserta mencoba melaporkan
+	// hasil pada match yang hasil dedicated server-nya masih menunggu
+	// verifikasi replay (pending_verification) atau sudah ditolak
+	// verifikator (rejected_verification).
+	ErrVerificationPending = errors.New("hasil server menunggu verifikasi replay")
 	// ErrInvalidWinner berarti winner_id bukan salah satu peserta
 	// (dan bukan 0 untuk seri).
 	ErrInvalidWinner = errors.New("winner harus salah satu peserta atau 0 untuk seri")
@@ -120,6 +149,14 @@ type Player struct {
 // lain nil sehingga terserialisasi sebagai null sesuai kontrak.
 // ResultSource mencatat asal hasil: "participants" untuk jalur peserta
 // biasa, "dedicated_server" untuk hasil dari server pertandingan.
+// VerificationStatus adalah keadaan verifikasi hasil (unverified,
+// pending_verification, verified, rejected, participant_confirmed).
+// ServerWinnerID adalah winner yang dilaporkan dedicated server
+// (0 = seri) khusus jalur internal; nil bila belum ada laporan server.
+// Field itu sengaja TIDAK diserialisasi (json:"-"): winner publik
+// selalu dari WinnerID, yang bernilai nil untuk seri, dan
+// ServerWinnerID hanya dipakai store saat ApplyServerVerification
+// menerapkan hasil seri yang tersimpan.
 // ReplayHash hanya terisi pada jalur dedicated server; nil pada tempat
 // lain sehingga terserialisasi sebagai null. ReplaySignature adalah
 // tanda tangan HMAC-SHA256 hex dari hasil dedicated server; nil pada
@@ -132,22 +169,24 @@ type Player struct {
 // membacanya. ConfigVersion adalah config_version dari body hasil
 // internal (>= 1 pada jalur dedicated server); nil pada jalur peserta.
 type Match struct {
-	ID               int64         `json:"id"`
-	Mode             string        `json:"mode"`
-	Player1ID        int64         `json:"player1_id"`
-	Player2ID        int64         `json:"player2_id"`
-	Status           string        `json:"status"`
-	WinnerID         *int64        `json:"winner_id"`
-	ReportedWinnerID *int64        `json:"reported_winner_id"`
-	ReportedByID     *int64        `json:"reported_by_id"`
-	ResultSource     string        `json:"result_source"`
-	ReplayHash       *string       `json:"replay_hash"`
-	ReplaySignature  *string       `json:"replay_signature"`
-	ConfigVersion    *int          `json:"-"`
-	ReplayJSON       *string       `json:"-"`
-	EloChanges       map[int64]int `json:"elo_changes"`
-	CreatedAt        time.Time     `json:"-"`
-	FinishedAt       *time.Time    `json:"-"`
+	ID                 int64         `json:"id"`
+	Mode               string        `json:"mode"`
+	Player1ID          int64         `json:"player1_id"`
+	Player2ID          int64         `json:"player2_id"`
+	Status             string        `json:"status"`
+	WinnerID           *int64        `json:"winner_id"`
+	ReportedWinnerID   *int64        `json:"reported_winner_id"`
+	ReportedByID       *int64        `json:"reported_by_id"`
+	ResultSource       string        `json:"result_source"`
+	VerificationStatus string        `json:"verification_status"`
+	ServerWinnerID     *int64        `json:"-"`
+	ReplayHash         *string       `json:"replay_hash"`
+	ReplaySignature    *string       `json:"replay_signature"`
+	ConfigVersion      *int          `json:"-"`
+	ReplayJSON         *string       `json:"-"`
+	EloChanges         map[int64]int `json:"elo_changes"`
+	CreatedAt          time.Time     `json:"-"`
+	FinishedAt         *time.Time    `json:"-"`
 }
 
 // Assignment adalah pengikatan satu match backend ke sesi dedicated
@@ -249,34 +288,57 @@ type Store interface {
 	// Ranked: rating kedua pemain diperbarui dengan Elo K=32, statistik
 	// W/L/D diperbarui, dan dua baris ranking_history ditulis; match yang
 	// dikembalikan membawa EloChanges. Casual: hanya statistik W/L/D.
-	// Match yang sudah finished menghasilkan ErrMatchFinished; winner
-	// bukan peserta menghasilkan ErrInvalidWinner.
+	// Penyelesaian jalur peserta ini menandai verification_status
+	// "participant_confirmed". Match yang sudah finished menghasilkan
+	// ErrMatchFinished; winner bukan peserta menghasilkan
+	// ErrInvalidWinner.
 	FinishMatch(ctx context.Context, matchID, winnerID int64) (*Match, error)
 	// ReportResult mencatat laporan hasil dari satu peserta. Laporan
 	// pertama hanya disimpan (applied=false, Elo belum berubah);
 	// laporan kedua dari peserta lain dengan winner yang sama
-	// menerapkan penyelesaian persis FinishMatch (applied=true).
+	// menerapkan penyelesaian persis FinishMatch (applied=true) dengan
+	// verification_status "participant_confirmed".
 	// Reporter yang sama melaporkan ulang winner yang sama bersifat
 	// idempoten (applied=false); winner berbeda menghasilkan
 	// ErrReportConflict. Reporter bukan peserta menghasilkan
-	// ErrNotParticipant.
+	// ErrNotParticipant. Match berstatus pending_verification atau
+	// rejected_verification menghasilkan ErrVerificationPending agar
+	// hasil server yang menunggu/ditolak verifikasi tidak dapat
+	// ditimpa peserta.
 	ReportResult(ctx context.Context, matchID, reporterID, winnerID int64) (*Match, bool, error)
-	// FinishMatchFromServer menyelesaikan match langsung (melewati
-	// konfirmasi dua pihak) karena sumbernya server pertandingan
-	// (dedicated server Godot), dengan semantik penyelesaian yang sama
-	// persis seperti FinishMatch (Elo ranked, statistik, riwayat).
-	// Dalam transaksi yang sama, result_source disimpan
-	// "dedicated_server" dan replayHash/replaySignature disimpan apa
-	// adanya (string kosong disimpan sebagai NULL/null). replayJSON
-	// (string kosong disimpan sebagai NULL) dan configVersion
-	// (0 disimpan sebagai NULL; handler wajib sudah memvalidasi >= 1)
-	// disimpan dalam transaksi yang sama agar dapat dibaca kemudian
-	// lewat endpoint internal replay. Isi replay TIDAK diverifikasi
+	// FinishMatchFromServer MEREKAM (fase pertama dua fase) hasil yang
+	// dilaporkan dedicated server Godot, melewati konfirmasi dua
+	// pihak: dalam satu transaksi ia hanya boleh dipanggil dari
+	// status "pending" (status lain menghasilkan ErrMatchFinished),
+	// memvalidasi winner peserta, lalu menyetel status dan
+	// verification_status menjadi "pending_verification",
+	// result_source "dedicated_server", winner_id (nil untuk seri),
+	// server_winner_id (= winnerID, 0 untuk seri) dan
+	// replayHash/replaySignature/replayJSON/configVersion apa adanya
+	// (string kosong disimpan sebagai NULL/null; configVersion <= 0
+	// disimpan sebagai NULL; handler wajib sudah memvalidasi >= 1 dan
+	// ikatan hash-isi replay). Elo, statistik, dan ranking_history
+	// TIDAK diterapkan pada fase ini; match yang dikembalikan selalu
+	// membawa EloChanges nil. Penerapan hasil dilakukan kemudian
+	// lewat ApplyServerVerification. Isi replay TIDAK diverifikasi
 	// store terhadap replayHash — store hanya menyimpannya.
 	// Verifikasi tanda tangan HMAC adalah tugas handler, bukan store.
-	// Match yang sudah finished menghasilkan ErrMatchFinished; winner
-	// bukan peserta menghasilkan ErrInvalidWinner.
+	// Winner bukan peserta menghasilkan ErrInvalidWinner.
 	FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash, replaySignature, replayJSON string, configVersion int) (*Match, error)
+	// ApplyServerVerification adalah fase kedua dua fase: menerapkan
+	// keputusan verifikator atas match berstatus pending_verification
+	// (status lain menghasilkan ErrVerificationNotPending). Bila
+	// verified=false, match menjadi rejected_verification dengan
+	// verification_status "rejected" dan Elo tidak pernah diterapkan.
+	// Bila verified=true, store menerapkan penyelesaian yang sama
+	// persis seperti FinishMatch lama (hitungHasil, pembaruan pemain,
+	// ranking_history ranked) memakai winner yang tersimpan di
+	// server_winner_id (0 = seri; WinnerID kolom winner_id yang nil
+	// untuk seri tidak cukup untuk membedakannya), lalu menandai
+	// status finished dengan verification_status "verified" dan
+	// EloChanges terisi. Replay dan sumber hasil yang tersimpan pada
+	// fase perekaman dipertahankan apa adanya.
+	ApplyServerVerification(ctx context.Context, matchID int64, verified bool) (*Match, error)
 
 	// CreateOrGetAssignment mengambil assignment match, atau membuat
 	// satu assignment baru (token join acak 32 byte hex per pemain,
@@ -360,6 +422,12 @@ func copyMatch(m *Match) *Match {
 	if m.ReportedByID != nil {
 		r := *m.ReportedByID
 		c.ReportedByID = &r
+	}
+	// VerificationStatus adalah string biasa sehingga sudah tersalin
+	// oleh c := *m di atas; ServerWinnerID pointer perlu salinan baru.
+	if m.ServerWinnerID != nil {
+		w := *m.ServerWinnerID
+		c.ServerWinnerID = &w
 	}
 	if m.ReplayHash != nil {
 		h := *m.ReplayHash

@@ -62,21 +62,27 @@ func TestPostgresIntegration(t *testing.T) {
 		t.Fatalf("CreateMatch: %v", err)
 	}
 
+	// Match tambahan untuk jalur server dua fase di bawah; ID-nya
+	// diisi setelah dibuat agar cleanup selalu mencakupnya.
+	var match2ID, match3ID int64
+
 	// Bersihkan hanya baris uji ini (urut dependents: history -> match ->
 	// player), bukan tabel.
 	t.Cleanup(func() {
 		cleanCtx := context.Background()
-		for _, stmt := range []struct {
-			sql  string
-			args []any
-		}{
-			{"DELETE FROM ranking_history WHERE match_id = $1", []any{match.ID}},
-			{"DELETE FROM matches WHERE id = $1", []any{match.ID}},
-			{"DELETE FROM players WHERE id IN ($1, $2)", []any{p1.ID, p2.ID}},
-		} {
-			if _, err := st.db.ExecContext(cleanCtx, stmt.sql, stmt.args...); err != nil {
-				t.Logf("cleanup peringatan (%s): %v", stmt.sql, err)
+		for _, id := range []int64{match.ID, match2ID, match3ID} {
+			if id == 0 {
+				continue
 			}
+			if _, err := st.db.ExecContext(cleanCtx, "DELETE FROM ranking_history WHERE match_id = $1", id); err != nil {
+				t.Logf("cleanup peringatan (ranking_history match %d): %v", id, err)
+			}
+			if _, err := st.db.ExecContext(cleanCtx, "DELETE FROM matches WHERE id = $1", id); err != nil {
+				t.Logf("cleanup peringatan (matches %d): %v", id, err)
+			}
+		}
+		if _, err := st.db.ExecContext(cleanCtx, "DELETE FROM players WHERE id IN ($1, $2)", p1.ID, p2.ID); err != nil {
+			t.Logf("cleanup peringatan (players): %v", err)
 		}
 	})
 
@@ -85,7 +91,8 @@ func TestPostgresIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FinishMatch: %v", err)
 	}
-	if hasil.Status != StatusFinished || hasil.WinnerID == nil || *hasil.WinnerID != p1.ID {
+	if hasil.Status != StatusFinished || hasil.WinnerID == nil || *hasil.WinnerID != p1.ID ||
+		hasil.VerificationStatus != VerificationStatusParticipantConfirmed {
 		t.Fatalf("hasil FinishMatch tidak sesuai: %+v", hasil)
 	}
 	if hasil.EloChanges[p1.ID] != 16 || hasil.EloChanges[p2.ID] != -16 {
@@ -128,5 +135,102 @@ func TestPostgresIntegration(t *testing.T) {
 	// Finish kedua harus ditolak ErrMatchFinished (semantik transaksional).
 	if _, err := st.FinishMatch(ctx, match.ID, p2.ID); !errors.Is(err, ErrMatchFinished) {
 		t.Fatalf("FinishMatch kedua: err=%v, ingin ErrMatchFinished", err)
+	}
+
+	// --- Jalur server dua fase pada PostgresStore ---
+	match2, err := st.CreateMatch(ctx, &Match{
+		Mode: ModeRanked, Player1ID: p1.ID, Player2ID: p2.ID, Status: StatusPending,
+	})
+	if err != nil {
+		t.Fatalf("CreateMatch kedua: %v", err)
+	}
+	match2ID = match2.ID
+	if match2.VerificationStatus != VerificationStatusUnverified {
+		t.Fatalf("match2 baru harus unverified: %+v", match2)
+	}
+
+	sebelum1, err := st.GetPlayerByID(ctx, p1.ID)
+	if err != nil {
+		t.Fatalf("baca p1 sebelum fase server: %v", err)
+	}
+	sebelum2, err := st.GetPlayerByID(ctx, p2.ID)
+	if err != nil {
+		t.Fatalf("baca p2 sebelum fase server: %v", err)
+	}
+
+	// Fase pertama: perekaman saja, Elo belum diterapkan.
+	rekaman, err := st.FinishMatchFromServer(ctx, match2.ID, p2.ID, "hash-rekaman-uji", "sig-rekaman-uji", `{"config_version":2}`, 2)
+	if err != nil {
+		t.Fatalf("FinishMatchFromServer: %v", err)
+	}
+	if rekaman.Status != StatusPendingVerification || rekaman.VerificationStatus != VerificationStatusPendingVerification ||
+		rekaman.WinnerID == nil || *rekaman.WinnerID != p2.ID ||
+		rekaman.ServerWinnerID == nil || *rekaman.ServerWinnerID != p2.ID ||
+		rekaman.EloChanges != nil || rekaman.ResultSource != ResultSourceDedicatedServer {
+		t.Fatalf("rekaman server tidak sesuai: %+v", rekaman)
+	}
+	if got, _ := st.GetPlayerByID(ctx, p1.ID); got.Rating != sebelum1.Rating {
+		t.Fatalf("rating p1 berubah pada fase perekaman: %d -> %d", sebelum1.Rating, got.Rating)
+	}
+	if got, _ := st.GetPlayerByID(ctx, p2.ID); got.Rating != sebelum2.Rating {
+		t.Fatalf("rating p2 berubah pada fase perekaman: %d -> %d", sebelum2.Rating, got.Rating)
+	}
+
+	// Laporan internal kedua dan laporan peserta ditolak pada fase ini.
+	if _, err := st.FinishMatchFromServer(ctx, match2.ID, p1.ID, "hash-rekaman-uji", "sig-rekaman-uji", `{"config_version":2}`, 2); !errors.Is(err, ErrMatchFinished) {
+		t.Fatalf("FinishMatchFromServer kedua: err=%v, ingin ErrMatchFinished", err)
+	}
+	if _, _, err := st.ReportResult(ctx, match2.ID, p1.ID, p2.ID); !errors.Is(err, ErrVerificationPending) {
+		t.Fatalf("ReportResult saat pending_verification: err=%v, ingin ErrVerificationPending", err)
+	}
+
+	// Fase kedua verified: finished/verified dan Elo diterapkan.
+	terverifikasi, err := st.ApplyServerVerification(ctx, match2.ID, true)
+	if err != nil {
+		t.Fatalf("ApplyServerVerification verified: %v", err)
+	}
+	if terverifikasi.Status != StatusFinished || terverifikasi.VerificationStatus != VerificationStatusVerified ||
+		terverifikasi.WinnerID == nil || *terverifikasi.WinnerID != p2.ID || terverifikasi.EloChanges == nil {
+		t.Fatalf("hasil verifikasi server tidak sesuai: %+v", terverifikasi)
+	}
+	if got, _ := st.GetPlayerByID(ctx, p2.ID); got.Rating <= sebelum2.Rating {
+		t.Fatalf("rating p2 tidak naik sesudah verifikasi: %d -> %d", sebelum2.Rating, got.Rating)
+	}
+	if got, _ := st.GetPlayerByID(ctx, p1.ID); got.Rating >= sebelum1.Rating {
+		t.Fatalf("rating p1 tidak turun sesudah verifikasi: %d -> %d", sebelum1.Rating, got.Rating)
+	}
+	// Verifikasi kedua harus ErrVerificationNotPending.
+	if _, err := st.ApplyServerVerification(ctx, match2.ID, true); !errors.Is(err, ErrVerificationNotPending) {
+		t.Fatalf("ApplyServerVerification kedua: err=%v, ingin ErrVerificationNotPending", err)
+	}
+
+	// Match ketiga: verifikasi rejected tidak pernah menerapkan Elo.
+	match3, err := st.CreateMatch(ctx, &Match{
+		Mode: ModeRanked, Player1ID: p1.ID, Player2ID: p2.ID, Status: StatusPending,
+	})
+	if err != nil {
+		t.Fatalf("CreateMatch ketiga: %v", err)
+	}
+	match3ID = match3.ID
+	sebelum1, _ = st.GetPlayerByID(ctx, p1.ID)
+	sebelum2, _ = st.GetPlayerByID(ctx, p2.ID)
+	if _, err := st.FinishMatchFromServer(ctx, match3.ID, p1.ID, "hash-rekaman-uji", "sig-rekaman-uji", `{"config_version":2}`, 2); err != nil {
+		t.Fatalf("FinishMatchFromServer ketiga: %v", err)
+	}
+	ditolak, err := st.ApplyServerVerification(ctx, match3.ID, false)
+	if err != nil {
+		t.Fatalf("ApplyServerVerification rejected: %v", err)
+	}
+	if ditolak.Status != StatusRejectedVerification || ditolak.VerificationStatus != VerificationStatusRejected || ditolak.EloChanges != nil {
+		t.Fatalf("hasil rejected tidak sesuai: %+v", ditolak)
+	}
+	if got, _ := st.GetPlayerByID(ctx, p1.ID); got.Rating != sebelum1.Rating {
+		t.Fatalf("rating p1 berubah padahal rejected: %d -> %d", sebelum1.Rating, got.Rating)
+	}
+	if got, _ := st.GetPlayerByID(ctx, p2.ID); got.Rating != sebelum2.Rating {
+		t.Fatalf("rating p2 berubah padahal rejected: %d -> %d", sebelum2.Rating, got.Rating)
+	}
+	if _, _, err := st.ReportResult(ctx, match3.ID, p1.ID, p1.ID); !errors.Is(err, ErrVerificationPending) {
+		t.Fatalf("ReportResult sesudah rejected: err=%v, ingin ErrVerificationPending", err)
 	}
 }

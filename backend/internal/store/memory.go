@@ -145,6 +145,10 @@ func (s *MemoryStore) CreateMatch(ctx context.Context, match *Match) (*Match, er
 	if baru.ResultSource == "" {
 		baru.ResultSource = ResultSourceParticipants
 	}
+	if baru.VerificationStatus == "" {
+		baru.VerificationStatus = VerificationStatusUnverified
+	}
+	baru.ServerWinnerID = nil
 	baru.ReplayHash = nil
 	baru.ReplaySignature = nil
 	baru.ConfigVersion = nil
@@ -195,19 +199,24 @@ func (s *MemoryStore) FinishMatch(ctx context.Context, matchID, winnerID int64) 
 	if !ok {
 		return nil, ErrNotFound
 	}
+	if m.Status == StatusPendingVerification || m.Status == StatusRejectedVerification {
+		return nil, ErrVerificationPending
+	}
 	if m.Status == StatusFinished {
 		return nil, ErrMatchFinished
 	}
 	if err := validasiWinner(m, winnerID); err != nil {
 		return nil, err
 	}
-	return s.selesaikanMatchLocked(m, winnerID, ResultSourceParticipants, nil, nil, nil, 0)
+	return s.selesaikanMatchLocked(m, winnerID, ResultSourceParticipants, nil, nil, nil, 0, VerificationStatusParticipantConfirmed, nil)
 }
 
-// FinishMatchFromServer menyelesaikan match langsung dari jalur server
-// pertandingan (lihat Store). Sumber, replay_hash, replay_signature,
-// replay_json, dan config_version disimpan bersama penyelesaian dalam
-// kunci/mutex yang sama.
+// FinishMatchFromServer MEREKAM hasil jalur server pertandingan
+// (fase pertama dua fase, lihat Store): dari status pending saja,
+// ia menyetel pending_verification beserta sumber dedicated_server,
+// winner_id (nil untuk seri), server_winner_id, dan bukti replay
+// dalam kunci/mutex yang sama — tanpa Elo/statistik/riwayat.
+// Match yang dikembalikan selalu membawa EloChanges nil.
 func (s *MemoryStore) FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash, replaySignature, replayJSON string, configVersion int) (*Match, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -216,13 +225,94 @@ func (s *MemoryStore) FinishMatchFromServer(ctx context.Context, matchID, winner
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if m.Status == StatusFinished {
+	if m.Status != StatusPending {
 		return nil, ErrMatchFinished
 	}
 	if err := validasiWinner(m, winnerID); err != nil {
 		return nil, err
 	}
-	return s.selesaikanMatchLocked(m, winnerID, ResultSourceDedicatedServer, &replayHash, &replaySignature, &replayJSON, configVersion)
+	nowWinner := winnerID
+	m.ServerWinnerID = &nowWinner
+	if winnerID == 0 {
+		m.WinnerID = nil
+	} else {
+		w := winnerID
+		m.WinnerID = &w
+	}
+	m.Status = StatusPendingVerification
+	m.VerificationStatus = VerificationStatusPendingVerification
+	m.ResultSource = ResultSourceDedicatedServer
+	if replayHash != "" {
+		h := replayHash
+		m.ReplayHash = &h
+	} else {
+		m.ReplayHash = nil
+	}
+	if replaySignature != "" {
+		t := replaySignature
+		m.ReplaySignature = &t
+	} else {
+		m.ReplaySignature = nil
+	}
+	if replayJSON != "" {
+		r := replayJSON
+		m.ReplayJSON = &r
+	} else {
+		m.ReplayJSON = nil
+	}
+	if configVersion > 0 {
+		v := configVersion
+		m.ConfigVersion = &v
+	} else {
+		m.ConfigVersion = nil
+	}
+	m.FinishedAt = nil
+	m.EloChanges = nil
+	return copyMatch(m), nil
+}
+
+// ApplyServerVerification menerapkan keputusan verifikator atas hasil
+// server yang direkam FinishMatchFromServer (fase kedua, lihat
+// Store): hanya dari pending_verification. Penolakan menandai
+// rejected_verification tanpa pernah menyentuh Elo; persetujuan
+// menerapkan penyelesaian yang sama persis seperti FinishMatch lama
+// memakai winner dari server_winner_id (0 = seri).
+func (s *MemoryStore) ApplyServerVerification(ctx context.Context, matchID int64, verified bool) (*Match, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	m, ok := s.matches[matchID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if m.Status != StatusPendingVerification {
+		return nil, ErrVerificationNotPending
+	}
+	if !verified {
+		m.Status = StatusRejectedVerification
+		m.VerificationStatus = VerificationStatusRejected
+		return copyMatch(m), nil
+	}
+	// Winner dilaporkan server ada di ServerWinnerID (0 = seri);
+	// WinnerID kolom publik nil untuk seri sehingga tidak dapat
+	// membedakan seri dari belum ada pemenang. Fallback WinnerID
+	// hanya untuk ketahanan baris lama tanpa server_winner_id.
+	winnerID := int64(0)
+	if m.ServerWinnerID != nil {
+		winnerID = *m.ServerWinnerID
+	} else if m.WinnerID != nil {
+		winnerID = *m.WinnerID
+	}
+	if err := validasiWinner(m, winnerID); err != nil {
+		return nil, err
+	}
+	configVersion := 0
+	if m.ConfigVersion != nil {
+		configVersion = *m.ConfigVersion
+	}
+	// Bukti replay yang tersimpan diteruskan apa adanya agar
+	// selesaikanMatchLocked menyimpannya kembali persis sama.
+	return s.selesaikanMatchLocked(m, winnerID, ResultSourceDedicatedServer, m.ReplayHash, m.ReplaySignature, m.ReplayJSON, configVersion, VerificationStatusVerified, &winnerID)
 }
 
 // CreateOrGetAssignment membuat assignment baru bila belum ada (lihat
@@ -286,7 +376,10 @@ func (s *MemoryStore) GetAssignment(ctx context.Context, matchID int64) (*Assign
 // wajib sudah memegang s.mu dan sudah memvalidasi status/winner.
 // replayHash/replaySignature/replayJSON nil atau string kosong disimpan
 // sebagai nil (JSON null); configVersion <= 0 disimpan sebagai nil.
-func (s *MemoryStore) selesaikanMatchLocked(m *Match, winnerID int64, resultSource string, replayHash, replaySignature, replayJSON *string, configVersion int) (*Match, error) {
+// verificationStatus kosong berarti participant_confirmed (jalur
+// peserta); serverWinnerID nil membersihkan winner internal server,
+// non-nil menyimpannya (jalur verifikasi dedicated server).
+func (s *MemoryStore) selesaikanMatchLocked(m *Match, winnerID int64, resultSource string, replayHash, replaySignature, replayJSON *string, configVersion int, verificationStatus string, serverWinnerID *int64) (*Match, error) {
 	p1, ok1 := s.players[m.Player1ID]
 	p2, ok2 := s.players[m.Player2ID]
 	if !ok1 || !ok2 {
@@ -334,6 +427,16 @@ func (s *MemoryStore) selesaikanMatchLocked(m *Match, winnerID int64, resultSour
 		resultSource = ResultSourceParticipants
 	}
 	m.ResultSource = resultSource
+	if verificationStatus == "" {
+		verificationStatus = VerificationStatusParticipantConfirmed
+	}
+	m.VerificationStatus = verificationStatus
+	if serverWinnerID != nil {
+		w := *serverWinnerID
+		m.ServerWinnerID = &w
+	} else {
+		m.ServerWinnerID = nil
+	}
 	if replayHash != nil && *replayHash != "" {
 		h := *replayHash
 		m.ReplayHash = &h
@@ -375,6 +478,9 @@ func (s *MemoryStore) ReportResult(ctx context.Context, matchID, reporterID, win
 	m, ok := s.matches[matchID]
 	if !ok {
 		return nil, false, ErrNotFound
+	}
+	if m.Status == StatusPendingVerification || m.Status == StatusRejectedVerification {
+		return nil, false, ErrVerificationPending
 	}
 	if m.Status == StatusFinished {
 		return nil, false, ErrMatchFinished
@@ -445,6 +551,8 @@ func (s *MemoryStore) ReportResult(ctx context.Context, matchID, reporterID, win
 		m.WinnerID = &w
 	}
 	m.ResultSource = ResultSourceParticipants
+	m.VerificationStatus = VerificationStatusParticipantConfirmed
+	m.ServerWinnerID = nil
 	m.ReplayHash = nil
 	m.ReplaySignature = nil
 	m.ConfigVersion = nil

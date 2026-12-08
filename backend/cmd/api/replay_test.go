@@ -138,8 +138,10 @@ func TestInternalReplayTersimpan(t *testing.T) {
 		t.Fatalf("GET replay sesudah hash beda: pesan = %q body %s", errRes.Error.Message, raw)
 	}
 
-	// Hasil internal dengan replay_json -> 200, dan replay_json TIDAK
-	// ikut pada respons match hasil itu (json:"-").
+	// Hasil internal dengan replay_json -> 200 DIREKAM sebagai
+	// pending_verification (fase pertama; Elo belum diterapkan),
+	// dan replay_json TIDAK ikut pada respons match hasil itu
+	// (json:"-").
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathResult, map[string]any{
 		"winner_id":        b.Player.ID,
 		"replay_hash":      replayHash,
@@ -154,10 +156,11 @@ func TestInternalReplayTersimpan(t *testing.T) {
 		t.Fatalf("respons match hasil internal tidak boleh memuat replay_json: %s", raw)
 	}
 	hasil := decodeJSON[matchJSON](t, raw)
-	if hasil.Status != "finished" || hasil.WinnerID == nil || *hasil.WinnerID != b.Player.ID ||
+	if hasil.Status != "pending_verification" || hasil.VerificationStatus != "pending_verification" ||
+		hasil.WinnerID == nil || *hasil.WinnerID != b.Player.ID || hasil.EloChanges != nil ||
 		hasil.ReplayHash == nil || *hasil.ReplayHash != replayHash ||
 		hasil.ReplaySignature == nil || *hasil.ReplaySignature != sigBenar {
-		t.Fatalf("hasil internal tidak sesuai: %+v body %s", hasil, raw)
+		t.Fatalf("rekaman internal harus pending_verification tanpa Elo: %+v body %s", hasil, raw)
 	}
 
 	// Daftar match peserta juga tidak memuat replay_json.
@@ -193,6 +196,25 @@ func TestInternalReplayTersimpan(t *testing.T) {
 		t.Fatalf("GET replay: sha256(replay_json) != replay_hash tersimpan")
 	}
 
+	// Fase kedua: verifikasi verified menerapkan Elo (A kalah
+	// 1000->984, B menang 1000->1016) dan menandai finished/verified.
+	// Replay tersimpan tetap terbaca identik sesudahnya.
+	terverifikasi := verifikasiVerified(t, h, match.ID, tokenServer)
+	keyA := fmt.Sprintf("%d", a.Player.ID)
+	keyB := fmt.Sprintf("%d", b.Player.ID)
+	if terverifikasi.Status != "finished" || terverifikasi.VerificationStatus != "verified" ||
+		terverifikasi.EloChanges[keyA] != -16 || terverifikasi.EloChanges[keyB] != 16 {
+		t.Fatalf("hasil sesudah verifikasi replay tidak sesuai: %+v", terverifikasi)
+	}
+	code, raw = doReqServerToken(t, h, http.MethodGet, pathReplay, nil, tokenServer)
+	if code != http.StatusOK {
+		t.Fatalf("GET replay sesudah verifikasi: status %d body %s, ingin 200", code, raw)
+	}
+	if replaySesudah := decodeJSON[internalReplayJSON](t, raw); replaySesudah.ReplayJSON != replayJSON ||
+		replaySesudah.WinnerID == nil || *replaySesudah.WinnerID != b.Player.ID {
+		t.Fatalf("GET replay sesudah verifikasi berubah: %+v body %s", replaySesudah, raw)
+	}
+
 	// Match kedua yang selesai lewat jalur peserta (kedua peserta
 	// melaporkan hasil yang sama): replay_json NULL -> GET replay
 	// internal 404 dengan pesan replay belum tersimpan.
@@ -211,8 +233,9 @@ func TestInternalReplayTersimpan(t *testing.T) {
 			t.Fatalf("result peserta casual: status %d body %s, ingin 200", code, raw)
 		}
 	}
-	if selesai := decodeJSON[matchJSON](t, raw); selesai.Status != "finished" {
-		t.Fatalf("match casual peserta harus finished: %+v body %s", selesai, raw)
+	if selesai := decodeJSON[matchJSON](t, raw); selesai.Status != "finished" ||
+		selesai.VerificationStatus != "participant_confirmed" {
+		t.Fatalf("match casual peserta harus finished/participant_confirmed: %+v body %s", selesai, raw)
 	}
 	code, raw = doReqServerToken(t, h, http.MethodGet, fmt.Sprintf("/internal/matches/%d/replay", casual.ID), nil, tokenServer)
 	if code != http.StatusNotFound {

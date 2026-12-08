@@ -50,6 +50,13 @@
 #            (dibersihkan tepat sebelum launch; TIDAK dihapus di
 #            cleanup agar dapat diperiksa sesudah run),
 #          OPENCUE_EXIT_AFTER_REPORT=1,
+#          OPENCUE_VERIFY_AFTER_REPORT=1,
+#          OPENCUE_INSTANCE_ID=orchestrator-1 HANYA bila kode
+#            server_main aktual membacanya (deteksi grep pada tahap
+#            ORCHESTRATE_SERVER; bila env itu belum ada di kode,
+#            env tidak disuntikkan, identitas instance tidak
+#            diklaim, dan untuk OPENCUE_VERIFY_AFTER_REPORT tahap
+#            terkait dinyatakan BLOCKED — tidak pernah diasumsikan),
 #          OPENCUE_MATCH_DEADLINE_SEC=900,
 #          OPENCUE_SELFPLAY=1.
 #        Log server ditulis ke berkas temp runner. Tunggu selesai
@@ -74,7 +81,10 @@
 #        token A dari berkas token sementara (token tidak lewat
 #        argumen CLI/env runner dan tidak dicetak; stdout subcommand
 #        yang memuat replay_hash penuh hanya ditangkap, diurai, lalu
-#        dibuang). Syarat: entri match itu finished, result_source
+#        dibuang). Syarat: entri match itu finished DAN
+#        verification_status verified (gerbang dua fase: status
+#        pending_verification sesudah laporan fase satu tidak
+#        pernah diakui lulus di sini), result_source
 #        dedicated_server, winner_id numerik > 0 milik A atau B, dan
 #        replay_hash hex 64 karakter. Hanya prefiks hash yang dicetak.
 #      VERIFY_CLI     : godot --headless --path game --script
@@ -92,6 +102,17 @@
 #        (A=slot 1, B=slot 2). Bila .sig ada tetapi kosong/tidak ada,
 #        batas dinyatakan eksplisit (replay-ok internal saja, bukan
 #        kecocokan tanda tangan).
+#      VERIFY_BACKEND : bacaan AKHIR backend sesudah VERIFY_CLI
+#        (proof_setup.py match-result sekali lagi): GET match pemain
+#        A wajib status finished + verification_status verified
+#        (bukan pending_verification), result_source
+#        dedicated_server, winner_id sama dengan tahap
+#        BACA_HASIL_BACKEND, replay_hash sama dengan hash tersimpan
+#        tahap itu DAN prefiksnya sama dengan hash berkas replay
+#        persisten server yang diverifikasi VERIFY_CLI pada tahap
+#        sebelumnya; serta server terbukti sudah keluar 0 alami
+#        lewat jalur exit-after-report pada ORCHESTRATE_SERVER
+#        (bukan dibunuh harness — kill hanya pada timeout poll).
 #   7. CLEANUP         : trap EXIT selalu membunuh hanya PID server
 #        milik skrip ini bila masih hidup, menjalankan compose down
 #        -v proyek opencue_orch hanya bila stack dimulai skrip ini,
@@ -113,6 +134,12 @@
 # klien sungguhan. Backend juga tetap tidak memverifikasi isi replay
 # terhadap berkasnya (hanya format hash + HMAC tuple hasil); pemeriksaan
 # isi replay pada run ini dilakukan verifier CLI sebagai tahap terpisah.
+# Atestasi gerbang verifikasi (verify-after-report) pada sprint ini
+# dilakukan oleh PROSES PRODUCER YANG SAMA yang melaporkan hasil
+# (self-attestation oleh proses server itu sendiri sesudah verifikasi
+# lokal replay-nya): run ini membuktikan backend hanya menyelesaikan
+# match sesudah atestasi POST verify itu (finished+verified), bukan
+# verifikasi independen oleh proses/pihak ketiga yang terpisah.
 #
 set -u
 
@@ -148,6 +175,9 @@ EXIT_AFTER_REPORT_OK=0
 MATCH_DEADLINE_OK=0
 REPLAY_DIR_CODE_OK=0
 REPORT_DONE_CODE_OK=0
+VERIFY_AFTER_REPORT_OK=0
+INSTANCE_ID_OK=0
+BACKEND_VERIFY_GATE_OK=0
 
 catat_kegagalan() {
   # Kegagalan pertama yang tercatat menjadi exit akhir; berikutnya
@@ -660,10 +690,39 @@ fi
 if grep -q "OPENCUE_REPLAY_DIR" "$SERVER_MAIN" 2>/dev/null; then
   REPLAY_DIR_CODE_OK=1
 fi
-if grep -q "SERVER_REPORT_DONE" "$SERVER_MAIN" 2>/dev/null; then
+if grep -qE "SERVER_REPORT_DONE|SERVER_VERIFY_DONE|SERVER_VERIFY_OK|SERVER_ATTESTATION_OK|SERVER_ATTEST_OK|SERVER_ATTEST_DONE|SERVER_VERIFIED|SERVER_VERIFICATION_OK" "$SERVER_MAIN" 2>/dev/null; then
   REPORT_DONE_CODE_OK=1
 fi
-echo "ORCHESTRATE_SERVER: deteksi statis pada $SERVER_MAIN — OPENCUE_SELFPLAY=$SELFPLAY_OK OPENCUE_EXIT_AFTER_REPORT=$EXIT_AFTER_REPORT_OK OPENCUE_MATCH_DEADLINE_SEC=$MATCH_DEADLINE_OK OPENCUE_REPLAY_DIR=$REPLAY_DIR_CODE_OK SERVER_REPORT_DONE=$REPORT_DONE_CODE_OK."
+if grep -q "OPENCUE_VERIFY_AFTER_REPORT" "$SERVER_MAIN" 2>/dev/null; then
+  VERIFY_AFTER_REPORT_OK=1
+fi
+if grep -q "OPENCUE_INSTANCE_ID" "$SERVER_MAIN" 2>/dev/null; then
+  INSTANCE_ID_OK=1
+fi
+# Gerbang backend dua fase: kedua string kontrak wajib ada pada
+# kode backend aktual (handler/store/cmd), bukan diasumsikan.
+if grep -rq "pending_verification" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null \
+    && grep -rq "verification_status" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null \
+    && grep -rqE "InternalVerify|/verify" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null; then
+  BACKEND_VERIFY_GATE_OK=1
+fi
+echo "ORCHESTRATE_SERVER: deteksi statis pada $SERVER_MAIN — OPENCUE_SELFPLAY=$SELFPLAY_OK OPENCUE_EXIT_AFTER_REPORT=$EXIT_AFTER_REPORT_OK OPENCUE_MATCH_DEADLINE_SEC=$MATCH_DEADLINE_OK OPENCUE_REPLAY_DIR=$REPLAY_DIR_CODE_OK SERVER_REPORT_DONE=$REPORT_DONE_CODE_OK OPENCUE_VERIFY_AFTER_REPORT=$VERIFY_AFTER_REPORT_OK OPENCUE_INSTANCE_ID=$INSTANCE_ID_OK GERBANG_VERIFY_BACKEND=$BACKEND_VERIFY_GATE_OK."
+echo "ORCHESTRATE_SERVER: bukti grep OPENCUE_VERIFY_AFTER_REPORT pada server_main.gd:"
+if grep -n "OPENCUE_VERIFY_AFTER_REPORT" "$SERVER_MAIN" 2>/dev/null; then
+  :
+else
+  echo "  (tidak ditemukan kata OPENCUE_VERIFY_AFTER_REPORT pada server_main.gd)" >&2
+fi
+echo "ORCHESTRATE_SERVER: bukti grep OPENCUE_INSTANCE_ID pada server_main.gd:"
+if grep -n "OPENCUE_INSTANCE_ID" "$SERVER_MAIN" 2>/dev/null; then
+  :
+else
+  echo "  (tidak ditemukan kata OPENCUE_INSTANCE_ID pada server_main.gd; env instance tidak disuntikkan)"
+fi
+echo "ORCHESTRATE_SERVER: bukti grep gerbang backend (pending_verification/verification_status/verify pada backend/internal dan backend/cmd):"
+grep -rn "pending_verification" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null | head -n 5 || echo "  (pending_verification tidak ditemukan pada kode backend)"
+grep -rn "verification_status" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null | head -n 5 || echo "  (verification_status tidak ditemukan pada kode backend)"
+grep -rnE "InternalVerify|/verify" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null | head -n 5 || echo "  (endpoint verify tidak ditemukan pada kode backend)"
 echo "ORCHESTRATE_SERVER: bukti grep OPENCUE_SELFPLAY pada server_main.gd:"
 if grep -n "OPENCUE_SELFPLAY" "$SERVER_MAIN" 2>/dev/null; then
   :
@@ -675,9 +734,10 @@ grep -n "base_name :=" "$SERVER_MAIN" 2>/dev/null || echo "  (baris base_name _p
 
 if [ "$SELFPLAY_OK" -ne 1 ] || [ "$EXIT_AFTER_REPORT_OK" -ne 1 ] \
     || [ "$MATCH_DEADLINE_OK" -ne 1 ] || [ "$REPLAY_DIR_CODE_OK" -ne 1 ] \
-    || [ "$REPORT_DONE_CODE_OK" -ne 1 ]; then
+    || [ "$REPORT_DONE_CODE_OK" -ne 1 ] || [ "$VERIFY_AFTER_REPORT_OK" -ne 1 ] \
+    || [ "$BACKEND_VERIFY_GATE_OK" -ne 1 ]; then
   ORCH_BLOCKED=1
-  echo "ORCHESTRATE_SERVER: BLOCKED — kontrak selfplay per-instance belum mendarat lengkap pada checkpoint ini (OPENCUE_SELFPLAY=$SELFPLAY_OK OPENCUE_EXIT_AFTER_REPORT=$EXIT_AFTER_REPORT_OK OPENCUE_MATCH_DEADLINE_SEC=$MATCH_DEADLINE_OK OPENCUE_REPLAY_DIR=$REPLAY_DIR_CODE_OK SERVER_REPORT_DONE=$REPORT_DONE_CODE_OK), dengan bukti grep di atas. Server SENGAJA tidak diluncurkan: tanpa pembaca OPENCUE_SELFPLAY, proses server hanya akan menunggu klien sampai deadline tanpa memainkan pertandingan. Tahap ini tidak diklaim lulus." >&2
+  echo "ORCHESTRATE_SERVER: BLOCKED — kontrak selfplay per-instance dan/atau gerbang verify-after-report belum mendarat lengkap pada checkpoint ini (OPENCUE_SELFPLAY=$SELFPLAY_OK OPENCUE_EXIT_AFTER_REPORT=$EXIT_AFTER_REPORT_OK OPENCUE_MATCH_DEADLINE_SEC=$MATCH_DEADLINE_OK OPENCUE_REPLAY_DIR=$REPLAY_DIR_CODE_OK SERVER_REPORT_DONE=$REPORT_DONE_CODE_OK OPENCUE_VERIFY_AFTER_REPORT=$VERIFY_AFTER_REPORT_OK GERBANG_VERIFY_BACKEND=$BACKEND_VERIFY_GATE_OK), dengan bukti grep di atas. Server SENGAJA tidak diluncurkan: tanpa selfplay proses server hanya akan menunggu klien sampai deadline, dan tanpa verify-after-report/gerbang backend dua fase kriteria finished+verified tidak dapat dibuktikan — tahap terkait dinyatakan BLOCKED, bukan diasumsikan. Tahap ini tidak diklaim lulus." >&2
   catat_kegagalan 2
 elif [ "$IMPORT_OK" -ne 1 ]; then
   echo "ORCHESTRATE_SERVER: SKIPPED — tahap GODOT_IMPORT belum lulus." >&2
@@ -758,9 +818,20 @@ else
   fi
 
   if [ "$ORCH_BLOCKED" -ne 1 ] && [ -n "$GAME_PORT_ORCH" ]; then
+    # OPENCUE_INSTANCE_ID hanya disuntikkan bila kode server aktual
+    # membacanya (deteksi grep di atas); selain itu env dicabut agar
+    # nilai warisan pemanggil tidak pernah diklaim sebagai identitas
+    # instance atestasi run ini.
+    if [ "$INSTANCE_ID_OK" -eq 1 ]; then
+      export OPENCUE_INSTANCE_ID="orchestrator-1"
+      echo "ORCHESTRATE_SERVER: OPENCUE_INSTANCE_ID dibaca server_main.gd (deteksi=1); disetel orchestrator-1 untuk atestasi verify-after-report server ini."
+    else
+      unset OPENCUE_INSTANCE_ID
+      echo "ORCHESTRATE_SERVER: OPENCUE_INSTANCE_ID TIDAK dibaca server_main.gd pada checkpoint ini (deteksi=0); env tidak disuntikkan dan identitas instance atestasi tidak diklaim dari run ini."
+    fi
     SERVER_LOG="$(mktemp /tmp/opencode/orch_server.XXXXXX.log)"
-    echo "ORCHESTRATE_SERVER: menjalankan dedicated server mode selfplay dengan env OPENCUE_PORT=$GAME_PORT_ORCH OPENCUE_BACKEND_MATCH_ID=$MATCH_ID OPENCUE_BACKEND_URL=http://127.0.0.1:$API_PORT GODOT_SERVER_TOKEN=<token generate per run, tidak dicetak> OPENCUE_REPLAY_DIR=$REPLAY_DIR OPENCUE_EXIT_AFTER_REPORT=1 OPENCUE_MATCH_DEADLINE_SEC=900 OPENCUE_SELFPLAY=1 ..."
-    OPENCUE_PORT="$GAME_PORT_ORCH" OPENCUE_BACKEND_MATCH_ID="$MATCH_ID" OPENCUE_BACKEND_URL="http://127.0.0.1:$API_PORT" GODOT_SERVER_TOKEN="$GODOT_SERVER_TOKEN" OPENCUE_REPLAY_DIR="$REPLAY_DIR" OPENCUE_EXIT_AFTER_REPORT=1 OPENCUE_MATCH_DEADLINE_SEC=900 OPENCUE_SELFPLAY=1 "$GODOT_BIN" --headless --path "$ROOT/game" res://server/server_main.tscn >"$SERVER_LOG" 2>&1 &
+    echo "ORCHESTRATE_SERVER: menjalankan dedicated server mode selfplay dengan env OPENCUE_PORT=$GAME_PORT_ORCH OPENCUE_BACKEND_MATCH_ID=$MATCH_ID OPENCUE_BACKEND_URL=http://127.0.0.1:$API_PORT GODOT_SERVER_TOKEN=<token generate per run, tidak dicetak> OPENCUE_REPLAY_DIR=$REPLAY_DIR OPENCUE_EXIT_AFTER_REPORT=1 OPENCUE_VERIFY_AFTER_REPORT=1 OPENCUE_INSTANCE_ID=${OPENCUE_INSTANCE_ID:-<tidak disuntikkan>} OPENCUE_MATCH_DEADLINE_SEC=900 OPENCUE_SELFPLAY=1 ..."
+    OPENCUE_PORT="$GAME_PORT_ORCH" OPENCUE_BACKEND_MATCH_ID="$MATCH_ID" OPENCUE_BACKEND_URL="http://127.0.0.1:$API_PORT" GODOT_SERVER_TOKEN="$GODOT_SERVER_TOKEN" OPENCUE_REPLAY_DIR="$REPLAY_DIR" OPENCUE_EXIT_AFTER_REPORT=1 OPENCUE_VERIFY_AFTER_REPORT=1 OPENCUE_MATCH_DEADLINE_SEC=900 OPENCUE_SELFPLAY=1 "$GODOT_BIN" --headless --path "$ROOT/game" res://server/server_main.tscn >"$SERVER_LOG" 2>&1 &
     SERVER_PID=$!
     echo "ORCHESTRATE_SERVER: server PID=$SERVER_PID; polling Python maks 900 detik menunggu proses keluar (status dibaca dari /proc agar zombie tidak terbaca hidup); kriteria lulus: exit 0 DAN log memuat SERVER_REPORT_DONE."
     if [ "$PYTHON_OK" -eq 1 ]; then
@@ -811,8 +882,8 @@ PYEOF_POLL
 
     if [ "$POLL_RC" -eq 124 ]; then
       echo "ORCHESTRATE_SERVER: GAGAL — timeout poll Python 900 detik (exit poll=124); mematikan hanya server milik skrip ini (PID $SERVER_PID) lalu menampilkan tail log." >&2
-      lines_done="$(grep -c "SERVER_REPORT_DONE" "$SERVER_LOG" 2>/dev/null)" || lines_done="0"
-      echo "ORCHESTRATE_SERVER: jumlah baris SERVER_REPORT_DONE pada log saat timeout: $lines_done" >&2
+      lines_done="$(grep -cE "SERVER_REPORT_DONE|SERVER_VERIFY_DONE|SERVER_VERIFY_OK|SERVER_ATTESTATION_OK|SERVER_ATTEST_OK|SERVER_ATTEST_DONE" "$SERVER_LOG" 2>/dev/null)" || lines_done="0"
+      echo "ORCHESTRATE_SERVER: jumlah baris penanda selesai (SERVER_REPORT_DONE/SERVER_VERIFY_*/SERVER_ATTEST_*) pada log saat timeout: $lines_done" >&2
       kill "$SERVER_PID" 2>/dev/null || true
       wait "$SERVER_PID" 2>/dev/null || true
       SERVER_PID=""
@@ -824,22 +895,28 @@ PYEOF_POLL
       SERVER_PID=""
       echo "ORCHESTRATE_SERVER_EXIT=$SERVER_RC poll_python_exit=$POLL_RC"
       echo "ORCHESTRATE_SERVER: baris laporan pada log server:"
-      grep "SERVER_REPORT_DONE\|SERVER_REPORT_OK\|SERVER_REPORT_GAGAL" "$SERVER_LOG" 2>/dev/null || echo "  (tidak ada baris SERVER_REPORT_* pada log server)" >&2
+      grep "SERVER_REPORT_DONE\|SERVER_REPORT_OK\|SERVER_REPORT_GAGAL\|SERVER_VERIFY\|SERVER_ATTEST" "$SERVER_LOG" 2>/dev/null || echo "  (tidak ada baris SERVER_REPORT_*/SERVER_VERIFY_*/SERVER_ATTEST_* pada log server)" >&2
+      SERVER_DONE_MARKER=""
+      if grep -q "SERVER_REPORT_DONE" "$SERVER_LOG" 2>/dev/null; then
+        SERVER_DONE_MARKER="SERVER_REPORT_DONE"
+      elif grep -qE "SERVER_VERIFY_DONE|SERVER_VERIFY_OK|SERVER_ATTESTATION_OK|SERVER_ATTEST_OK|SERVER_ATTEST_DONE|SERVER_VERIFIED|SERVER_VERIFICATION_OK" "$SERVER_LOG" 2>/dev/null; then
+        SERVER_DONE_MARKER="$(grep -oE "SERVER_VERIFY_DONE|SERVER_VERIFY_OK|SERVER_ATTESTATION_OK|SERVER_ATTEST_OK|SERVER_ATTEST_DONE|SERVER_VERIFIED|SERVER_VERIFICATION_OK" "$SERVER_LOG" 2>/dev/null | head -n 1)"
+      fi
       if [ "$POLL_RC" -ne 0 ]; then
         echo "ORCHESTRATE_SERVER: GAGAL — poll Python keluar non-nol (exit=$POLL_RC) padahal proses server sudah berhenti (exit server=$SERVER_RC); kegagalan poller tidak disamarkan sebagai lulus." >&2
         tampilkan_log_tersembunyi "$SERVER_LOG" "Tail log dedicated server selfplay (poller gagal)" 120
         catat_kegagalan "$POLL_RC"
       elif [ "$SERVER_RC" -ne 0 ]; then
-        echo "ORCHESTRATE_SERVER: GAGAL — dedicated server keluar dengan exit=$SERVER_RC (lulus mensyaratkan exit 0 DAN SERVER_REPORT_DONE)." >&2
+        echo "ORCHESTRATE_SERVER: GAGAL — dedicated server keluar dengan exit=$SERVER_RC (lulus mensyaratkan exit 0 alami lewat jalur exit-after-report/verify-after-report DAN penanda selesai pada log)." >&2
         tampilkan_log_tersembunyi "$SERVER_LOG" "Tail log dedicated server selfplay (exit non-nol)" 120
         catat_kegagalan 1
-      elif ! grep -q "SERVER_REPORT_DONE" "$SERVER_LOG" 2>/dev/null; then
-        echo "ORCHESTRATE_SERVER: GAGAL — dedicated server keluar 0 TETAPI log tidak memuat SERVER_REPORT_DONE; laporan sukses ke backend tidak terbukti pada run ini." >&2
-        tampilkan_log_tersembunyi "$SERVER_LOG" "Tail log dedicated server selfplay (tanpa SERVER_REPORT_DONE)" 120
+      elif [ -z "$SERVER_DONE_MARKER" ]; then
+        echo "ORCHESTRATE_SERVER: GAGAL — dedicated server keluar 0 TETAPI log tidak memuat penanda selesai (SERVER_REPORT_DONE atau SERVER_VERIFY_*/SERVER_ATTEST_*); laporan+atestasi sukses ke backend tidak terbukti pada run ini." >&2
+        tampilkan_log_tersembunyi "$SERVER_LOG" "Tail log dedicated server selfplay (tanpa penanda selesai)" 120
         catat_kegagalan 1
       else
         ORCH_OK=1
-        echo "ORCHESTRATE_SERVER: LULUS (server keluar 0 dan log memuat SERVER_REPORT_DONE; durasi tahap $(durasi_sejak "$TAHAP_MULAI") detik)"
+        echo "ORCHESTRATE_SERVER: LULUS (server keluar 0 alami lewat jalur exit-after-report dan log memuat penanda $SERVER_DONE_MARKER; harness tidak membunuh proses ini pada jalur sukses, kill hanya pada timeout poll; durasi tahap $(durasi_sejak "$TAHAP_MULAI") detik)"
         tampilkan_log_tersembunyi "$SERVER_LOG" "Log dedicated server selfplay (akhir)" 120
       fi
     fi
@@ -906,6 +983,7 @@ BACKEND_WINNER_ID=""
 BACKEND_REPLAY_HASH=""
 BACKEND_STATUS=""
 BACKEND_SOURCE=""
+BACKEND_VERIFICATION=""
 if [ "$REPLAY_OK" -ne 1 ]; then
   echo "BACA_HASIL_BACKEND: SKIPPED — tahap FIND_REPLAY belum lulus, jadi tidak ada berkas replay untuk dicocokkan dengan hasil backend." >&2
 elif [ "$PYTHON_OK" -ne 1 ]; then
@@ -922,12 +1000,13 @@ else
     echo "BACA_HASIL_BACKEND: GAGAL exit=$MATCH_RESULT_RC pada pembacaan hasil backend (diagnostik proof_setup ditampilkan apa adanya di atas)." >&2
     catat_kegagalan "$MATCH_RESULT_RC"
   else
-    PARSED_RESULT="$(printf '%s' "$MATCH_RESULT_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); w=d.get("winner_id"); print("%s\t%s\t%s\t%s" % ("" if w is None else w, d.get("replay_hash") or "", d.get("status") or "", d.get("result_source") or ""))' 2>/dev/null)" || PARSED_RESULT=""
+    PARSED_RESULT="$(printf '%s' "$MATCH_RESULT_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); w=d.get("winner_id"); print("%s\t%s\t%s\t%s\t%s" % ("" if w is None else w, d.get("replay_hash") or "", d.get("status") or "", d.get("result_source") or "", d.get("verification_status") or ""))' 2>/dev/null)" || PARSED_RESULT=""
     unset MATCH_RESULT_JSON
     BACKEND_WINNER_ID="$(printf '%s' "$PARSED_RESULT" | cut -f1)"
     BACKEND_REPLAY_HASH="$(printf '%s' "$PARSED_RESULT" | cut -f2)"
     BACKEND_STATUS="$(printf '%s' "$PARSED_RESULT" | cut -f3)"
     BACKEND_SOURCE="$(printf '%s' "$PARSED_RESULT" | cut -f4)"
+    BACKEND_VERIFICATION="$(printf '%s' "$PARSED_RESULT" | cut -f5)"
     case "$BACKEND_WINNER_ID" in
       ''|*[!0-9]*) BACKEND_WINNER_ID="" ;;
     esac
@@ -947,14 +1026,17 @@ else
       echo "BACA_HASIL_BACKEND: GAGAL — winner_id backend $BACKEND_WINNER_ID bukan peserta match ini (A=$PLAYER_A_ID B=$PLAYER_B_ID)." >&2
       catat_kegagalan 1
     elif [ "$BACKEND_STATUS" != "finished" ] || [ "$BACKEND_SOURCE" != "dedicated_server" ]; then
-      echo "BACA_HASIL_BACKEND: GAGAL — hasil backend belum berupa hasil dedicated server yang selesai (status='$BACKEND_STATUS' result_source='$BACKEND_SOURCE'; diharapkan finished/dedicated_server)." >&2
+      echo "BACA_HASIL_BACKEND: GAGAL — hasil backend belum berupa hasil dedicated server yang selesai (status='$BACKEND_STATUS' result_source='$BACKEND_SOURCE' verification_status='$BACKEND_VERIFICATION'; diharapkan finished/dedicated_server/verified)." >&2
+      catat_kegagalan 1
+    elif [ "$BACKEND_VERIFICATION" != "verified" ]; then
+      echo "BACA_HASIL_BACKEND: GAGAL — verification_status backend '$BACKEND_VERIFICATION' bukan 'verified' (status='$BACKEND_STATUS'); gerbang verifikasi dua fase belum lolos (match masih pending_verification atau atestasi POST verify belum terjadi/berhasil)." >&2
       catat_kegagalan 1
     elif [ "$HASH_VALID" -ne 1 ]; then
       echo "BACA_HASIL_BACKEND: GAGAL — replay_hash tersimpan backend tidak berformat hex 64 karakter (panjang terbaca: ${#BACKEND_REPLAY_HASH})." >&2
       catat_kegagalan 1
     else
       BACKEND_RESULT_OK=1
-      echo "BACA_HASIL_BACKEND: LULUS (match_id=$MATCH_ID status=$BACKEND_STATUS result_source=$BACKEND_SOURCE winner_id=$BACKEND_WINNER_ID replay_hash_prefix=${BACKEND_REPLAY_HASH:0:12} panjang_replay_hash=${#BACKEND_REPLAY_HASH}; replay_hash penuh tidak dicetak)"
+      echo "BACA_HASIL_BACKEND: LULUS (match_id=$MATCH_ID status=$BACKEND_STATUS verification_status=$BACKEND_VERIFICATION result_source=$BACKEND_SOURCE winner_id=$BACKEND_WINNER_ID replay_hash_prefix=${BACKEND_REPLAY_HASH:0:12} panjang_replay_hash=${#BACKEND_REPLAY_HASH}; replay_hash penuh tidak dicetak)"
     fi
   fi
 fi
@@ -965,6 +1047,7 @@ fi
 # ---------------------------------------------------------------------------
 echo "=== [VERIFY_CLI] Menjalankan verifier CLI atas berkas replay persisten server ==="
 VERIFY_CLI_OK=0
+VERIFY_HASH_PREFIX=""
 VERIFIER_CLI_FILE=""
 if [ -f "$ROOT/tests/server/run_verifier_cli.gd" ]; then
   VERIFIER_CLI_FILE="$ROOT/tests/server/run_verifier_cli.gd"
@@ -1027,6 +1110,70 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Tahap 6d: VERIFY_BACKEND — gerbang verifikasi dua fase dibuktikan
+# pada bacaan AKHIR backend sesudah VERIFY_CLI: GET match pemain A
+# wajib finished + verification_status verified + result_source
+# dedicated_server, winner_id dan replay_hash sama dengan tahap
+# BACA_HASIL_BACKEND, prefiks replay_hash sama dengan hash berkas
+# replay persisten server yang diverifikasi VERIFY_CLI pada tahap
+# sebelumnya, dan server sudah keluar 0 alami lewat jalur
+# exit-after-report pada ORCHESTRATE_SERVER (ORCH_OK; bukan dibunuh
+# harness — kill hanya terjadi pada timeout poll di sana).
+# ---------------------------------------------------------------------------
+echo "=== [VERIFY_BACKEND] Memverifikasi gerbang backend finished+verified sesudah verifier CLI ==="
+VERIFY_BACKEND_OK=0
+if [ "$VERIFY_CLI_OK" -ne 1 ]; then
+  echo "VERIFY_BACKEND: SKIPPED — tahap VERIFY_CLI belum lulus, jadi hash berkas persisten belum terverifikasi untuk dicocokkan." >&2
+elif [ "$ORCH_OK" -ne 1 ]; then
+  echo "VERIFY_BACKEND: SKIPPED — tahap ORCHESTRATE_SERVER belum lulus (server tidak keluar 0 alami lewat jalur exit-after-report), jadi gerbang backend tidak dinilai." >&2
+elif [ "$PYTHON_OK" -ne 1 ]; then
+  echo "VERIFY_BACKEND: BLOCKED — python3 tidak tersedia; proof_setup.py match-result tidak dapat dijalankan untuk bacaan akhir." >&2
+  catat_kegagalan 2
+elif [ ! -f "$PROOF_SETUP" ]; then
+  echo "VERIFY_BACKEND: BLOCKED — berkas $PROOF_SETUP tidak ditemukan." >&2
+  catat_kegagalan 2
+else
+  echo "VERIFY_BACKEND: menjalankan python3 tools/proof_setup.py match-result sekali lagi untuk bacaan akhir GET /players/{A}/matches (token A dari berkas token sementara 0600, tidak lewat argumen CLI/env runner dan tidak dicetak; replay_hash penuh hanya ditangkap lalu dibuang sesudah diurai) ..."
+  VB_JSON="$(python3 "$PROOF_SETUP" match-result --base-url "http://127.0.0.1:$API_PORT" --match-id "$MATCH_ID" --tokens-file "$TOKENS_FILE")"
+  VB_RC=$?
+  if [ "$VB_RC" -ne 0 ]; then
+    echo "VERIFY_BACKEND: GAGAL exit=$VB_RC pada bacaan akhir hasil backend (diagnostik proof_setup ditampilkan apa adanya di atas)." >&2
+    catat_kegagalan "$VB_RC"
+  else
+    VB_PARSED="$(printf '%s' "$VB_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); w=d.get("winner_id"); print("%s\t%s\t%s\t%s\t%s" % ("" if w is None else w, d.get("replay_hash") or "", d.get("status") or "", d.get("result_source") or "", d.get("verification_status") or ""))' 2>/dev/null)" || VB_PARSED=""
+    unset VB_JSON
+    VB_WINNER="$(printf '%s' "$VB_PARSED" | cut -f1)"
+    VB_HASH="$(printf '%s' "$VB_PARSED" | cut -f2)"
+    VB_STATUS="$(printf '%s' "$VB_PARSED" | cut -f3)"
+    VB_SOURCE="$(printf '%s' "$VB_PARSED" | cut -f4)"
+    VB_VERIFIKASI="$(printf '%s' "$VB_PARSED" | cut -f5)"
+    VB_HASH="${VB_HASH,,}"
+    if [ "$VB_STATUS" != "finished" ]; then
+      echo "VERIFY_BACKEND: GAGAL — status akhir '$VB_STATUS' bukan 'finished' (verification_status='$VB_VERIFIKASI'); match belum lolos gerbang verifikasi dua fase." >&2
+      catat_kegagalan 1
+    elif [ "$VB_VERIFIKASI" != "verified" ]; then
+      echo "VERIFY_BACKEND: GAGAL — verification_status akhir '$VB_VERIFIKASI' bukan 'verified'; atestasi verify oleh server (verify-after-report) belum terjadi/berhasil pada run ini." >&2
+      catat_kegagalan 1
+    elif [ "$VB_SOURCE" != "dedicated_server" ]; then
+      echo "VERIFY_BACKEND: GAGAL — result_source akhir '$VB_SOURCE' bukan 'dedicated_server'." >&2
+      catat_kegagalan 1
+    elif [ -z "$VB_WINNER" ] || [ "$VB_WINNER" != "$BACKEND_WINNER_ID" ]; then
+      echo "VERIFY_BACKEND: GAGAL — winner_id bacaan akhir ('$VB_WINNER') tidak sama dengan winner backend tahap BACA_HASIL_BACKEND ('$BACKEND_WINNER_ID')." >&2
+      catat_kegagalan 1
+    elif [ "$VB_HASH" != "$BACKEND_REPLAY_HASH" ]; then
+      echo "VERIFY_BACKEND: GAGAL — replay_hash bacaan akhir (prefiks ${VB_HASH:0:12}) tidak sama dengan replay_hash tahap BACA_HASIL_BACKEND (prefiks ${BACKEND_REPLAY_HASH:0:12})." >&2
+      catat_kegagalan 1
+    elif [ -z "$VERIFY_HASH_PREFIX" ] || [ "$VERIFY_HASH_PREFIX" != "${VB_HASH:0:12}" ]; then
+      echo "VERIFY_BACKEND: GAGAL — prefiks hash berkas replay persisten yang diverifikasi VERIFY_CLI ('${VERIFY_HASH_PREFIX:-kosong}') tidak cocok dengan replay_hash akhir backend (prefiks ${VB_HASH:0:12}); berkas yang diverifikasi bukan hasil tersimpan yang terverifikasi." >&2
+      catat_kegagalan 1
+    else
+      VERIFY_BACKEND_OK=1
+      echo "VERIFY_BACKEND: LULUS (GET match A: status=finished verification_status=verified result_source=dedicated_server winner_id=$VB_WINNER replay_hash_prefix=${VB_HASH:0:12} cocok hash berkas persisten yang diverifikasi VERIFY_CLI dan hash tersimpan tahap BACA_HASIL_BACKEND; server keluar 0 alami lewat jalur exit-after-report pada tahap ORCHESTRATE_SERVER, bukan dibunuh harness)"
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # Ringkasan jujur + batas yang dinyatakan eksplisit. Exit akhir =
 # kegagalan pertama yang tercatat di atas.
 # ---------------------------------------------------------------------------
@@ -1037,7 +1184,7 @@ if [ "$RUN_DURASI" -lt 0 ]; then
   RUN_DURASI=0
 fi
 echo "=== Ringkasan tahap bukti orkestrasi ==="
-echo "GODOT_IMPORT=$IMPORT_OK API_STACK=$API_OK SETUP_MATCH=$SETUP_OK BUAT_ASSIGNMENT=$ASSIGN_OK DETEKSI_OPENCUE_SELFPLAY=$SELFPLAY_OK DETEKSI_EXIT_AFTER_REPORT=$EXIT_AFTER_REPORT_OK DETEKSI_MATCH_DEADLINE=$MATCH_DEADLINE_OK DETEKSI_REPLAY_DIR=$REPLAY_DIR_CODE_OK DETEKSI_REPORT_DONE=$REPORT_DONE_CODE_OK ORCHESTRATE_SERVER=$ORCH_OK FIND_REPLAY=$REPLAY_OK BACA_HASIL_BACKEND=$BACKEND_RESULT_OK VERIFY_CLI=$VERIFY_CLI_OK"
+echo "GODOT_IMPORT=$IMPORT_OK API_STACK=$API_OK SETUP_MATCH=$SETUP_OK BUAT_ASSIGNMENT=$ASSIGN_OK DETEKSI_OPENCUE_SELFPLAY=$SELFPLAY_OK DETEKSI_EXIT_AFTER_REPORT=$EXIT_AFTER_REPORT_OK DETEKSI_MATCH_DEADLINE=$MATCH_DEADLINE_OK DETEKSI_REPLAY_DIR=$REPLAY_DIR_CODE_OK DETEKSI_REPORT_DONE=$REPORT_DONE_CODE_OK DETEKSI_VERIFY_AFTER_REPORT=$VERIFY_AFTER_REPORT_OK DETEKSI_INSTANCE_ID=$INSTANCE_ID_OK DETEKSI_GERBANG_VERIFY_BACKEND=$BACKEND_VERIFY_GATE_OK ORCHESTRATE_SERVER=$ORCH_OK FIND_REPLAY=$REPLAY_OK BACA_HASIL_BACKEND=$BACKEND_RESULT_OK VERIFY_CLI=$VERIFY_CLI_OK VERIFY_BACKEND=$VERIFY_BACKEND_OK"
 echo "Waktu run: mulai $RUN_START_LABEL selesai $RUN_END_LABEL durasi_total≈${RUN_DURASI} detik."
 echo "KETERBATASAN DAN ADAPTASI PADA RUN INI (dinyatakan eksplisit):"
 if [ "$SELFPLAY_OK" -eq 1 ]; then
@@ -1045,6 +1192,17 @@ if [ "$SELFPLAY_OK" -eq 1 ]; then
 else
   echo "- OPENCUE_SELFPLAY TIDAK dibaca server_main.gd pada checkpoint ini (bukti grep pada tahap ORCHESTRATE_SERVER); dedicated server SENGAJA tidak diluncurkan dan bukti pertandingan orkestrasi BELUM dicakup run ini selain pernyataan BLOCKED tersebut. Exit akhir karena blokir ini adalah 2 bila tidak ada kegagalan yang lebih dulu tercatat."
 fi
+if [ "$VERIFY_AFTER_REPORT_OK" -eq 1 ]; then
+  echo "- OPENCUE_VERIFY_AFTER_REPORT dibaca server_main.gd pada checkpoint ini dan disetel ke 1 pada tahap ORCHESTRATE_SERVER; atestasi verify sesudah laporan adalah bagian jalur exit-after-report yang dibuktikan run ini (bila tahap itu lulus)."
+else
+  echo "- OPENCUE_VERIFY_AFTER_REPORT TIDAK dibaca server_main.gd pada checkpoint ini (bukti grep pada tahap ORCHESTRATE_SERVER); tahap terkait dinyatakan BLOCKED dan gerbang finished+verified BELUM dicakup run ini selain pernyataan BLOCKED tersebut."
+fi
+if [ "$INSTANCE_ID_OK" -eq 1 ]; then
+  echo "- OPENCUE_INSTANCE_ID dibaca server_main.gd pada checkpoint ini dan disetel ke orchestrator-1 untuk proses server run ini."
+else
+  echo "- OPENCUE_INSTANCE_ID TIDAK dibaca server_main.gd pada checkpoint ini (bukti grep pada tahap ORCHESTRATE_SERVER); env tidak disuntikkan dan identitas instance atestasi tidak diklaim dari run ini."
+fi
+echo "- Atestasi gerbang verifikasi pada sprint ini dilakukan proses producer yang sama (self-attestation oleh server yang melaporkan, sesudah verifikasi lokal replay-nya sendiri); run ini membuktikan backend menyelesaikan match hanya sesudah atestasi itu (finished+verified pada VERIFY_BACKEND), bukan verifikasi independen pihak ketiga. Pemeriksaan independen pada run ini tetap verifier CLI (VERIFY_CLI) atas berkas persisten."
 echo "- Mode selfplay memainkan kedua sisi oleh planner yang sama di satu proses server — bukan pertandingan dua klien jaringan; run ini tidak membuktikan jalur join token assignment/RPC klien sungguhan."
 echo "- Backend tetap tidak memverifikasi isi replay terhadap berkasnya; pemeriksaan isi pada run ini adalah verifier CLI (VERIFY_CLI) sebagai tahap terpisah sesudah winner/hash dibaca dari backend."
 echo "- Direktori replay $REPLAY_DIR ditinggalkan untuk pemeriksaan; token dan log sementara dihapus trap CLEANUP."

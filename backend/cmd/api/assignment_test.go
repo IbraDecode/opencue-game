@@ -246,7 +246,9 @@ func TestAssignmentDanTandaTanganInternal(t *testing.T) {
 		t.Fatalf("match harus tetap pending setelah signature gagal: %+v", lm.Matches)
 	}
 
-	// Signature benar -> 200 finished, signature tersimpan dan terbaca.
+	// Signature benar -> 200 DIREKAM pending_verification (fase
+	// pertama dua fase; Elo belum diterapkan), signature tersimpan
+	// dan terbaca.
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathResult, map[string]any{
 		"winner_id": b.Player.ID, "replay_hash": replayHash,
 		"config_version": configVersion, "replay_signature": sigBenarB,
@@ -256,11 +258,12 @@ func TestAssignmentDanTandaTanganInternal(t *testing.T) {
 		t.Fatalf("internal signature benar: status %d body %s, ingin 200", code, raw)
 	}
 	hasil := decodeJSON[matchJSON](t, raw)
-	if hasil.Status != "finished" || hasil.WinnerID == nil || *hasil.WinnerID != b.Player.ID ||
+	if hasil.Status != "pending_verification" || hasil.VerificationStatus != "pending_verification" ||
+		hasil.WinnerID == nil || *hasil.WinnerID != b.Player.ID || hasil.EloChanges != nil ||
 		hasil.ResultSource != "dedicated_server" ||
 		hasil.ReplayHash == nil || *hasil.ReplayHash != replayHash ||
 		hasil.ReplaySignature == nil || *hasil.ReplaySignature != sigBenarB {
-		t.Fatalf("hasil internal bertanda tangan tidak sesuai: %+v body %s", hasil, raw)
+		t.Fatalf("rekaman internal bertanda tangan harus pending_verification: %+v body %s", hasil, raw)
 	}
 	code, raw = doReq(t, h, http.MethodGet, fmt.Sprintf("/api/v1/players/%d/matches", b.Player.ID), nil, b.Token)
 	if code != http.StatusOK {
@@ -271,7 +274,13 @@ func TestAssignmentDanTandaTanganInternal(t *testing.T) {
 		t.Fatalf("signature tidak terbaca dari daftar match: %+v", lm.Matches)
 	}
 
-	// POST assignment setelah match finished -> 409 (store ErrMatchFinished).
+	// Fase kedua verifikasi verified menyelesaikan match
+	// (finished/verified); sesudah itu POST assignment -> 409
+	// (store ErrMatchFinished).
+	terverifikasi := verifikasiVerified(t, h, match.ID, tokenServer)
+	if terverifikasi.Status != "finished" || terverifikasi.VerificationStatus != "verified" {
+		t.Fatalf("match sesudah verifikasi harus finished/verified: %+v", terverifikasi)
+	}
 	code, raw = doReq(t, h, http.MethodPost, pathPeserta, nil, a.Token)
 	if code != http.StatusConflict {
 		t.Fatalf("POST assignment setelah finished: status %d body %s, ingin 409", code, raw)
