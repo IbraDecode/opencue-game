@@ -338,7 +338,19 @@ endpoint selengkapnya ada pada butir verify di bawah.
   (`config_version -> sidik jari(physics_config)`), dan tanda
   tangan hasil, sedangkan `verdict = rejected` menyatakan
   pemeriksaan itu gagal; `verifier_instance_id` mengidentifikasi
-  instance yang memberi atestasi. Semantik dua fasenya di store:
+  instance yang memberi atestasi. Handler-nya memakai pola
+  pengamanan endpoint internal yang sama (`X-Server-Token`
+  terhadap `GODOT_SERVER_TOKEN`, tanpa Bearer pemain; env kosong
+  503, token salah 401): `verdict` selain
+  `verified`/`rejected` dan `verifier_instance_id` yang kosong
+  (sesudah trim) atau lebih dari 64 karakter ditolak 400, match
+  yang tidak ada membalas 404, dan match yang tidak sedang
+  `pending_verification` membalas 409; kedua verdict yang sah
+  membalas 200 dengan match hasil fase kedua. Handler hanya
+  memvalidasi bentuk atestasi itu lalu memanggil store —
+  `verifier_instance_id` divalidasi tetapi tidak disimpan store,
+  dan backend tetap tidak mensimulasikan/memutar ulang replay
+  di jalur ini. Semantik dua fasenya di store:
   laporan server pada `POST /internal/matches/{id}/result`
   hanya merekam hasil sebagai `pending_verification` pada
   `status` dan `verification_status` (pemenang versi server pada
@@ -354,8 +366,10 @@ endpoint selengkapnya ada pada butir verify di bawah.
   **Peserta biasa tidak dapat menyelesaikan match yang sudah
   dilaporkan server:** di store, laporan peserta atas match
   berstatus `pending_verification`/`rejected_verification`
-  ditolak (`ErrVerificationPending`) sehingga tidak dapat
-  menyelesaikan atau menimpa hasil server itu. Pada cakupan
+  ditolak (`ErrVerificationPending` di store, dipetakan handler
+  peserta menjadi 409 "Hasil server menunggu verifikasi
+  replay.") sehingga tidak dapat menyelesaikan atau menimpa
+  hasil server itu. Pada cakupan
   sprint ini atestasi dilakukan proses server yang sama yang
   memainkan pertandingan (**self-attestation prototype**): bila
   env `OPENCUE_VERIFY_AFTER_REPORT` disetel pada dedicated
@@ -371,15 +385,12 @@ endpoint selengkapnya ada pada butir verify di bawah.
   menandai instance proses server itu sendiri, bukan verifier
   independen; verifier proses terpisah adalah gerbang berikutnya
   (ADR 0003). **Status bacaan terakhir sesi dokumentasi ini:**
-  store dua fase, gerbang manifest recorder, producer atestasi
-  Godot, dan harness orkestrasi yang mensyaratkan
-  `finished` + `verification_status = verified` sudah teramati
-  di kode; handler/route backend untuk endpoint verify ini
-  sendiri belum teramati terpanggil/di-routing pada bacaan
-  tersebut, sehingga kode HTTP persis dan pemetaan error
-  endpoint ini tidak diklaim dokumen ini sampai handlernya
-  teramati. Jangan membaca butir ini sebagai bukti rantai
-  end-to-end yang sudah terhubung.
+  store dua fase, handler/route verify backend, gerbang
+  manifest recorder, producer atestasi Godot, dan harness
+  orkestrasi serta server-proof yang mensyaratkan `finished` +
+  `verification_status = verified` sudah teramati di kode.
+  Bagian ini tidak mengklaim hasil pengujian apa pun; hasil
+  verifikasi dinyatakan oleh pemimpin tim.
 
 Kelompok rancangan berikut **BELUM diimplementasikan**:
 

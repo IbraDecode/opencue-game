@@ -101,11 +101,10 @@ permainan lokal abadi.
   `tools/run-orchestrated-match-test.sh` (peluncur satu proses per
   match dengan selfplay) sudah teramati ada — lihat subseksi alur
   per-instance di bawah dan ADR 0003.
-- **Sprint gerbang verifikasi (tim-verify-gate — keputusan
-  ditambahkan sprint ini; implementasi teramati parsial per
-  komponen pada pembacaan terakhir):** alur dua fase sesudah
-  laporan server adalah persist replay server, hash, tanda
-  tangan, backend menyimpan hasil sebagai
+- **Sprint gerbang verifikasi (tim-verify-gate — ditambahkan
+  sprint ini; teramati di kode pada pembacaan terakhir):** alur
+  dua fase sesudah laporan server adalah persist replay server,
+  hash, tanda tangan, backend menyimpan hasil sebagai
   `pending_verification`, verifier memeriksa putar ulang replay
   sekaligus manifest config
   (`config_version -> sidik jari(physics_config)`) dan tanda
@@ -113,18 +112,17 @@ permainan lokal abadi.
   `finished`/Elo (lihat subseksi alur gerbang verifikasi di bawah
   dan ADR 0003). Sudah teramati di kode pada pembacaan terakhir:
   store dua fase (perekaman `pending_verification` tanpa Elo,
-  fase kedua `verified`/`rejected`), gerbang manifest di
-  verifier recorder, sisi producer Godot untuk atestasi
-  (mode verify-after-report pada server + reporter), dan harness
-  orkestrasi yang mensyaratkan `finished` +
-  `verification_status = verified`. Yang belum teramati pada
-  bacaan terakhir sesi dokumentasi ini adalah handler/route
-  backend untuk endpoint verify itu sendiri, sehingga rantai
-  dua fase belum dinyatakan terhubung end-to-end hanya dari
-  bacaan ini. Atestasi pada keputusan sprint ini juga dinyatakan
-  jujur sebagai self-attestation prototype oleh proses server
-  yang sama, bukan verifikasi independen; verifier proses
-  terpisah adalah gerbang berikutnya.
+  fase kedua `verified`/`rejected`), handler/route backend
+  endpoint verify, gerbang manifest di verifier recorder, sisi
+  producer Godot untuk atestasi (mode verify-after-report pada
+  server + reporter), dan harness orkestrasi serta server-proof
+  yang mensyaratkan `finished` +
+  `verification_status = verified` sesudah atestasi. Bagian ini
+  tidak mengklaim hasil pengujian apa pun; hasil verifikasi
+  dinyatakan oleh pemimpin tim. Atestasi pada keputusan sprint
+  ini juga dinyatakan jujur sebagai self-attestation prototype
+  oleh proses server yang sama, bukan verifikasi independen;
+  verifier proses terpisah adalah gerbang berikutnya.
 - **Belum ada:** lobby publik, matchmaking, dan ranking backend,
   spectator/late-join penuh, multiplayer internet-ready (prototype ini
   loopback/LAN saja), serta enkripsi dan autentikasi. Dengan kata
@@ -405,26 +403,23 @@ hasil diterima backend — backend memverifikasi HMAC dan ikatan
 hash isi replay (langkah 5), tetapi bukan putar ulang/verifikasi
 bukti penuh verifier, dan tidak mensimulasikan bola. Keputusan
 gerbang verifikasi sprint ini (subseksi di bawah) mengubah batas
-terakhir itu menjadi gerbang dua fase di store dan verifier
-(pemeriksaan manifest recorder sudah teramati; handler backend
-untuk endpoint atestasi verify belum teramati pada bacaan
-terakhir sesi dokumentasi ini).
+terakhir itu menjadi gerbang dua fase di store, verifier, dan
+handler backend endpoint verify (ketiganya sudah teramati pada
+pembacaan terakhir dokumentasi ini).
 
 ## Alur gerbang verifikasi sesudah laporan (keputusan sprint ini)
 
 **Status: sprint gerbang verifikasi (tim-verify-gate) —
-implementasi teramati parsial per komponen pada pembacaan
-terakhir.** Langkah persist, hash, dan tanda tangan adalah
-langkah yang sudah teramati pada alur per-instance di atas.
-Penyimpanan `pending_verification` tanpa Elo di store,
-pemeriksaan manifest oleh verifier recorder, mekanisme
-self-attestation di proses server, serta harness orkestrasi
-yang mensyaratkan `finished` + `verification_status = verified`
-sudah teramati di kode. Yang belum teramati pada bacaan
-terakhir sesi dokumentasi ini adalah handler/route backend
-untuk endpoint atestasi verify itu sendiri, jadi alur di bawah
-dibaca sebagai semantik gerbang dua fasenya dengan perbedaan
-handler itu dicatat pada langkah 6–7. Alur dua fase sesudah
+teramati di kode pada pembacaan terakhir.** Langkah persist,
+hash, dan tanda tangan adalah langkah yang sudah teramati pada
+alur per-instance di atas. Penyimpanan `pending_verification`
+tanpa Elo di store, pemeriksaan manifest oleh verifier
+recorder, handler backend endpoint atestasi verify, mekanisme
+self-attestation di proses server, serta harness orkestrasi dan
+server-proof yang mensyaratkan `finished` +
+`verification_status = verified` sudah teramati di kode.
+Bagian ini tidak mengklaim hasil pengujian apa pun; hasil
+verifikasi dinyatakan oleh pemimpin tim. Alur dua fase sesudah
 laporan adalah:
 
 1. **Persist replay server.** Dedicated server menulis salinan
@@ -485,9 +480,9 @@ laporan adalah:
    dijalankan sebagai syarat penyelesaian, bukan membuktikan
    asal-usul independen. Verifier proses terpisah adalah gerbang
    berikutnya dan dinyatakan eksplisit sebagai belum selesai.
-   Pada bacaan terakhir sesi dokumentasi ini producer atestasi
-   Godot itu sudah teramati, tetapi handler/route backend untuk
-   endpoint verify belum teramati — lihat `docs/07-BACKEND.md`.
+   Producer atestasi Godot dan handler/route backend endpoint
+   verify sudah teramati pada pembacaan terakhir dokumentasi ini
+   — rincian handlernya ada di `docs/07-BACKEND.md`.
 7. **Finished/Elo hanya sesudah atestasi menerima.** Atestasi
    `verified` membuka penyelesaian match menjadi `finished`
    (`verification_status = verified`) beserta penerapan

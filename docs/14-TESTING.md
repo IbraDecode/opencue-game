@@ -253,53 +253,51 @@
   server yang memainkan pertandingan. Dokumen ini tidak
   mencantumkan angka jumlah pemeriksaan untuk bullet ini.
 - **Gerbang verifikasi dua fase hasil dedicated server**:
-  keputusan gerbangnya ditambahkan sprint ini (lihat ADR 0003,
+  **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
+  Cakupannya adalah mekanisme gerbang dua fase (lihat ADR 0003,
   `docs/06-MULTIPLAYER.md`, `docs/07-BACKEND.md`, dan
-  `docs/12-DATABASE.md`), tetapi implementasi dua fasenya
-  **BELUM teramati di kode pada pembacaan terakhir dokumentasi
-  ini**. Karena itu status
-  “ditambahkan sprint ini, hasil diverifikasi pemimpin tim”
-  **tidak diklaim untuk gerbang ini** sampai implementasi dan
-  pengujian aktualnya terverifikasi pemimpin tim. Cakupan yang
-  wajib dibuktikan oleh pengujian gerbang ini sebelum klaim
-  tersebut boleh ditulis adalah: laporan server tersimpan sebagai
-  `pending_verification` tanpa penerapan Elo/statistik dan tanpa
-  status `finished`; peserta biasa tidak dapat menyelesaikan
-  match yang sudah dilaporkan server selama menunggu atestasi;
-  verifier menolak replay yang manifest config-nya tidak cocok
-  (`config_version -> sidik jari(physics_config)`) di samping
-  penolakan putar ulang dan tanda tangan yang sudah ada; dan
-  penyelesaian `finished` beserta Elo hanya terjadi sesudah
-  atestasi verifier menerima, sedangkan atestasi menolak tidak
-  menerapkan penyelesaian itu. Atestasi pada keputusan sprint ini
-  adalah self-attestation prototype oleh proses server yang sama,
-  sehingga cakupan uji ini juga tidak boleh menyatakan verifier
-  proses terpisah sudah terbukti. Dokumen ini tidak mencantumkan
-  angka jumlah pemeriksaan untuk bullet ini.
+  `docs/12-DATABASE.md`): tes Go pada
+  `backend/cmd/api/verification_test.go` membuktikan laporan
+  internal kini hanya merekam `pending_verification` tanpa
+  perubahan rating/statistik dan tanpa winner publik untuk seri,
+  peserta biasa dan laporan internal kedua ditolak konflik
+  selama menunggu verifikasi, replay tetap terbaca lewat jalur
+  internal selama menunggu, verify sebelum ada laporan server
+  ditolak konflik, verdict `verified` menerapkan penyelesaian
+  termasuk seri lewat `server_winner_id`, verdict `rejected`
+  menandai `rejected_verification` tanpa Elo, dan validasi
+  endpoint verify (token server, verdict, dan instance
+  verifier); suite verifier Godot pada
+  `tests/core/run_verifier_tests.gd` membuktikan gerbang
+  manifest config — sidik jari config default cocok dengan
+  entri manifest dan terbawa pada hasil sukses, config yang
+  dimanipulasi tetap ditolak di gerbang manifest walau putar
+  ulang dan tanda tangan yang dihitung ulang sama-sama cocok,
+  dan `config_version` tak dikenal gagal di gerbang versi.
+  Atestasi pada sprint ini adalah self-attestation prototype
+  oleh proses server yang sama, sehingga cakupan ini tidak
+  menyatakan verifier proses terpisah sudah terbukti. Dokumen
+  ini tidak mencantumkan angka jumlah pemeriksaan untuk bullet
+  ini.
 - **Harness orkestrasi — pembaruan gerbang verifikasi**:
-  pembaruan harness orkestrasi untuk gerbang verifikasi juga
-  **BELUM teramati terpasang pada pembacaan terakhir dokumentasi
-  ini**, sehingga status
-  “ditambahkan sprint ini, hasil diverifikasi pemimpin tim”
-  **tidak diklaim untuk pembaruan gerbang ini** sampai harness
-  aktualnya berubah dan terverifikasi pemimpin tim; status itu
-  pada bullet harness orkestrasi sprint sebelumnya di atas tetap
-  berlaku hanya untuk harness sprint sebelumnya sesuai catatan
-  di bullet tersebut. Harness aktual yang teramati pada
-  pembacaan terakhir masih membaca hasil backend dengan syarat
-  match sudah `finished` dari dedicated server sebelum verifier
-  CLI dijalankan sebagai tahap terpisah, tanpa tahap membaca
-  `pending_verification`, mengirim atestasi verifier, lalu
-  membaca penyelesaian sesudah atestasi. Pembaruan harness yang
-  ditargetkan keputusan gerbang verifikasi adalah: sesudah
-  laporan server, harness membaca status yang masih menunggu
-  verifikasi, menjalankan verifier atas replay persisten
-  termasuk pemeriksaan manifest config, mengirim atestasi
-  verifier (`verdict` + `verifier_instance_id`), dan sesudah itu
-  baru membaca hasil backend yang selesai beserta penerapan
-  Elo-nya; jalur atestasi menolak juga perlu cabang uji tanpa
-  penyelesaian Elo. Dokumen ini tidak mencantumkan angka jumlah
-  pemeriksaan untuk bullet ini.
+  **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
+  Harness orkestrasi (`tools/run-orchestrated-match-test.sh`)
+  kini mendeteksi kontrak verify-after-report secara statis
+  (env server dan gerbang backend dua fase) dan memblokir
+  peluncuran bila kontrak itu belum lengkap, meluncurkan server
+  dengan verifikasi pasca-laporan aktif, mensyaratkan penanda
+  atestasi pada log server, lalu membaca hasil backend hanya
+  sebagai lulus bila match sudah `finished` dengan
+  `verification_status = verified` dan sumber dedicated server
+  sesudah atestasi — bukan lagi `finished` langsung sesudah
+  laporan; tahap verifier CLI atas berkas persisten tetap
+  berjalan terpisah sesudahnya dengan winner backend. Harness
+  server-proof (`tools/run-server-proof-test.sh`) diperbarui
+  sejalan: deteksi statis gerbang atestasi backend dan probe,
+  probe mengatestasikan verdict-nya sendiri sebagai
+  self-attestation prototype, dan kriteria backend-nya kini
+  `finished` + `verification_status = verified`. Dokumen ini
+  tidak mencantumkan angka jumlah pemeriksaan untuk bullet ini.
 
 ## Target performa (target engineering — BUKAN hasil terukur)
 

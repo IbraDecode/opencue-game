@@ -62,9 +62,12 @@
 #        Log server ditulis ke berkas temp runner. Tunggu selesai
 #        memakai poll Python maks 900 detik (poller membaca
 #        /proc/<pid>/stat agar zombie tidak terbaca hidup). Lulus
-#        hanya bila proses keluar 0 DAN log memuat SERVER_REPORT_DONE;
-#        timeout poll (124), exit kode lain, atau exit 0 tanpa
-#        SERVER_REPORT_DONE = GAGAL dengan tail log server.
+#        hanya bila proses keluar 0 alami (jalur exit-after-report,
+#        sesudah atestasi bila OPENCUE_VERIFY_AFTER_REPORT aktif)
+#        DAN log memuat penanda selesai (SERVER_REPORT_DONE pada
+#        jalur lama, atau SERVER_ATTESTATION_OK pada jalur
+#        verify-after-report); timeout poll (124), exit kode lain,
+#        atau exit 0 tanpa penanda selesai = GAGAL dengan tail log.
 #   6. FIND_REPLAY     : berkas *.json terbaru (mtime) di
 #        OPENCUE_REPLAY_DIR. Pola nama aktual dari kode server saat
 #        ini (fungsi _persist_replay_server): base_name =
@@ -833,7 +836,7 @@ else
     echo "ORCHESTRATE_SERVER: menjalankan dedicated server mode selfplay dengan env OPENCUE_PORT=$GAME_PORT_ORCH OPENCUE_BACKEND_MATCH_ID=$MATCH_ID OPENCUE_BACKEND_URL=http://127.0.0.1:$API_PORT GODOT_SERVER_TOKEN=<token generate per run, tidak dicetak> OPENCUE_REPLAY_DIR=$REPLAY_DIR OPENCUE_EXIT_AFTER_REPORT=1 OPENCUE_VERIFY_AFTER_REPORT=1 OPENCUE_INSTANCE_ID=${OPENCUE_INSTANCE_ID:-<tidak disuntikkan>} OPENCUE_MATCH_DEADLINE_SEC=900 OPENCUE_SELFPLAY=1 ..."
     OPENCUE_PORT="$GAME_PORT_ORCH" OPENCUE_BACKEND_MATCH_ID="$MATCH_ID" OPENCUE_BACKEND_URL="http://127.0.0.1:$API_PORT" GODOT_SERVER_TOKEN="$GODOT_SERVER_TOKEN" OPENCUE_REPLAY_DIR="$REPLAY_DIR" OPENCUE_EXIT_AFTER_REPORT=1 OPENCUE_VERIFY_AFTER_REPORT=1 OPENCUE_MATCH_DEADLINE_SEC=900 OPENCUE_SELFPLAY=1 "$GODOT_BIN" --headless --path "$ROOT/game" res://server/server_main.tscn >"$SERVER_LOG" 2>&1 &
     SERVER_PID=$!
-    echo "ORCHESTRATE_SERVER: server PID=$SERVER_PID; polling Python maks 900 detik menunggu proses keluar (status dibaca dari /proc agar zombie tidak terbaca hidup); kriteria lulus: exit 0 DAN log memuat SERVER_REPORT_DONE."
+    echo "ORCHESTRATE_SERVER: server PID=$SERVER_PID; polling Python maks 900 detik menunggu proses keluar (status dibaca dari /proc agar zombie tidak terbaca hidup); kriteria lulus: exit 0 alami jalur exit-after-report DAN log memuat penanda selesai (SERVER_REPORT_DONE atau SERVER_ATTESTATION_OK/penanda verify-atestasi lain)."
     if [ "$PYTHON_OK" -eq 1 ]; then
       python3 - "$SERVER_PID" "$SERVER_LOG" 900 <<'PYEOF_POLL'
 import os
