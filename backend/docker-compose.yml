@@ -25,6 +25,11 @@ services:
       # secret manager; bila kosong backend memakai secret dev default
       # dengan peringatan keras di log.
       AUTH_SECRET: "${AUTH_SECRET:-opencue_local_dev_secret_change_me}"
+      # Token shared secret dedicated server Godot untuk endpoint
+      # internal hasil (/internal/matches/{id}/result). Kosong (default)
+      # berarti endpoint internal nonaktif 503. Jangan isi rahasia asli
+      # di berkas ini — setel lewat lingkungan/secret manager.
+      GODOT_SERVER_TOKEN: "${GODOT_SERVER_TOKEN:-}"
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
     depends_on:

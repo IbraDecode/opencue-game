@@ -22,6 +22,7 @@ extends Node
 ##     match_state(state_json)  # reclaim token: state sesi terkini
 ##     shot_result(snapshot_json, result_json, shooter),
 ##     # result_json = hasil rules + config_version + canonical_shot
+##     #   + shot_index + replay_json (JSON recorder terkini)
 ##     place_result(ok, error, snapshot_json), opponent_left(),
 ##     error_notice(message)  # tambahan: semua penolakan pra-sesi
 ## Snapshot JSON adalah JSON.stringify(session.snapshot_balls_data());
@@ -34,7 +35,10 @@ extends Node
 ## perilaku lama, slotnya dicadangkan (reserve_disconnect), dan
 ## token hanya dipakai untuk mengklaim ulang slot itu lalu menerima
 ## snapshot_state_data() sesi terkini lewat match_state — state
-## pertandingan sebelum putus TIDAK dipulihkan. Penolakan peer
+## pertandingan sebelum putus TIDAK dipulihkan. Recorder replay
+## hanya hidup di memori proses server sprint ini (server tidak
+## menulisnya ke berkas); replay_json pada shot_result adalah
+## snapshot rekaman terkini dari memori itu. Penolakan peer
 ## berlebih memakai disconnect_peer segera setelah
 ## slot_assigned(0, "") dikirim, sehingga pesan itu best-effort
 ## (bisa tidak sempat terkirim sebelum peer diputus). Backend Go
@@ -43,6 +47,7 @@ extends Node
 
 var lobby: Lobby
 var session: MatchSession
+var _recorder: MatchRecorder
 
 var _started: bool = false
 var _port: int = 7000
@@ -91,6 +96,17 @@ func _snapshot_json() -> String:
 	return JSON.stringify(session.snapshot_balls_data())
 
 
+## Buat recorder baru untuk pertandingan yang baru di-reset:
+## _begin_recorder() wajib dipanggil SETELAH session.reset_match()
+## (match baru) agar initial_state recorder adalah state awal
+## pertandingan itu. Recorder lama dibuang di sini dan di-reset
+## lewat _recorder = null saat opponent_left, sehingga rekaman
+## tidak pernah bocor antar-pertandingan.
+func _begin_recorder() -> void:
+	_recorder = MatchRecorder.new()
+	_recorder.begin(session)
+
+
 ## Peer terhubung: daftarkan ke slot bebas terendah, terbitkan
 ## token reconnect kandidat baru untuk slot itu, dan kirim bersama
 ## slot_assigned. Reservasi token slot yang diambil join()
@@ -117,6 +133,7 @@ func _on_peer_connected(peer_id: int) -> void:
 	rpc_id(peer_id, "slot_assigned", slot, token)
 	if lobby.both_connected() and not _started:
 		session.reset_match()
+		_begin_recorder()
 		_started = true
 		rpc("match_started", _snapshot_json())
 
@@ -138,6 +155,10 @@ func _on_peer_disconnected(peer_id: int) -> void:
 	_started = false
 	rpc("opponent_left")
 	session.reset_match()
+	# Recorder pertandingan lama dibuang di sini; recorder baru
+	# dibuat lewat _begin_recorder() pada match_started berikutnya
+	# (setelah reset_match di sana), bukan dipakai ulang.
+	_recorder = null
 	# Slot pemain yang tersisa (dan slot yang dicadangkan)
 	# dipertahankan; pertandingan baru dimulai lagi (reset +
 	# match_started) begitu lawan/pemilik token lama join dan
@@ -179,11 +200,19 @@ func submit_shot_rpc(dir_x: float, dir_y: float, speed: float,
 		rpc_id(sender_id, "error_notice", str(check["error"]))
 		return
 	var shooter_slot := int(check["slot"])
-	var result := session.submit_shot({
+	var shot_params := {
 		"direction": Vector2(dir_x, dir_y),
 		"speed": speed,
 		"strike_offset": Vector2(off_x, off_y),
-	})
+	}
+	# Fail-closed (audit arsitek): tembakan tidak boleh berjalan tanpa
+	# recorder, karena aksi yang tak terekam membuat replay_json
+	# berikutnya tidak akan pernah terreproduksi.
+	if _recorder == null:
+		rpc_id(sender_id, "error_notice",
+			"Recorder server tidak aktif; tembakan ditolak (fail-closed).")
+		return
+	var result: Dictionary = _recorder.submit_and_record(shot_params)
 	if bool(result.get("ok", false)):
 		# Kontrak klien: result_json adalah hasil rules (bukan amplop
 		# sesi) ditambah config_version sesi untuk record replay dan
@@ -196,6 +225,10 @@ func submit_shot_rpc(dir_x: float, dir_y: float, speed: float,
 		payload["config_version"] = MatchSession.CONFIG_VERSION
 		payload["canonical_shot"] = result.get("canonical_shot")
 		payload["shot_index"] = int(session.snapshot_state_data().get("shot_index", 0))
+		# Replay penuh dikirim tiap tembakan pada prototype loopback
+		# (ukuran kecil); broadcast untuk penonton-latency adalah
+		# pekerjaan lanjutan.
+		payload["replay_json"] = _recorder.to_json()
 		rpc("shot_result", _snapshot_json(), JSON.stringify(payload),
 			shooter_slot)
 	else:
@@ -214,7 +247,13 @@ func place_cue_rpc(x: float, y: float) -> void:
 		rpc_id(sender_id, "error_notice",
 			"Bola di tangan tidak tersedia saat ini.")
 		return
-	var result := session.place_cue_ball(Vector2(x, y))
+	# Fail-closed: penempatan tanpa recorder membuat replay tidak
+	# lengkap; tolak secara eksplisit (audit arsitek).
+	if _recorder == null or not _recorder.has_method("place_and_record"):
+		rpc_id(sender_id, "error_notice",
+			"Recorder server tidak aktif; penempatan ditolak (fail-closed).")
+		return
+	var result: Dictionary = _recorder.place_and_record(Vector2(x, y))
 	var ok := bool(result.get("ok", false))
 	var error_message := ""
 	if not ok:

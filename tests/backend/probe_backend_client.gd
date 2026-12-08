@@ -286,6 +286,48 @@ func _run() -> void:
 	print("PROBE_BACKEND_RANKINGS_OK id=%d rating=%d"
 		% [player_a_id, rating_a])
 
+	_stage = "send_friend_request_a_ke_b"
+	var res_fr: Dictionary = await _client_a.send_friend_request(player_b_id)
+	if _finished:
+		return
+	if not _require_ok(res_fr, "send_friend_request A ke B"):
+		return
+	print("PROBE_BACKEND_FRIEND_REQUEST_A_OK a_id=%d b_id=%d status=%s" % [player_a_id, player_b_id, str(res_fr.get("status", "?"))])
+
+	_stage = "list_friend_requests_b"
+	var res_reqs_b: Dictionary = await _client_b.list_friend_requests()
+	if _finished:
+		return
+	if not _require_ok(res_reqs_b, "list_friend_requests B"):
+		return
+	var friend_request := _find_friend_request_from(res_reqs_b, player_a_id, player_b_id)
+	if friend_request.is_empty():
+		_fail("list_friend_requests B tidak berisi permintaan dari A id=%d (kunci=%s data=%s)" % [player_a_id, str(_data_dict(res_reqs_b).keys()), str(_data_dict(res_reqs_b))])
+		return
+	var friend_request_id := _friend_request_id_from(friend_request)
+	if friend_request_id <= 0:
+		_fail("permintaan teman dari A di daftar B tidak mempunyai id terbaca (kunci entri=%s)" % str(friend_request.keys()))
+		return
+	print("PROBE_BACKEND_FRIEND_REQUESTS_B_OK request_id=%d" % friend_request_id)
+
+	_stage = "accept_friend_request_b"
+	var res_accept: Dictionary = await _client_b.accept_friend_request(friend_request_id)
+	if _finished:
+		return
+	if not _require_ok(res_accept, "accept_friend_request B"):
+		return
+	print("PROBE_BACKEND_FRIEND_ACCEPT_B_OK request_id=%d" % friend_request_id)
+
+	_stage = "list_friends_a"
+	var res_friends: Dictionary = await _client_a.list_friends()
+	if _finished:
+		return
+	if not _require_ok(res_friends, "list_friends A"):
+		return
+	if not _friends_contains(res_friends, player_b_id):
+		_fail("list_friends A tidak berisi B id=%d (kunci=%s data=%s)" % [player_b_id, str(_data_dict(res_friends).keys()), str(_data_dict(res_friends))])
+		return
+	print("PROBE_BACKEND_FRIENDS_OK a_id=%d b_id=%d request_id=%d" % [player_a_id, player_b_id, friend_request_id])
 	_stage = "selesai"
 	_succeed("PROBE_BACKEND_OK a_id=%d b_id=%d match_id=%d rating_a=%d"
 		% [player_a_id, player_b_id, match_id, rating_a])
@@ -339,6 +381,118 @@ func _rating_from_rankings(res: Dictionary, p_player_id: int) -> int:
 			if _int_value(entry_dict.get("id", 0)) == p_player_id:
 				return _int_value(entry_dict.get("rating", 0))
 	return -1
+
+
+## Array dari respons daftar server: kunci terlaris dulu, lalu
+## kunci "data" berisi array, lalu array pertama apa pun di body.
+func _array_from_response_data(res: Dictionary, preferred_keys: Array) -> Array:
+	var data := _data_dict(res)
+	for key in preferred_keys:
+		var value: Variant = data.get(key, null)
+		if value is Array:
+			return value
+	var nested: Variant = data.get("data", null)
+	if nested is Array:
+		return nested
+	for value in data.values():
+		if value is Array:
+			return value
+	return []
+
+## Nilai int pertama yang non-nol dari daftar kunci sebuah dict.
+func _first_int_from_dict(entry: Dictionary, keys: Array) -> int:
+	for key in keys:
+		if entry.has(key):
+			var v := _int_value(entry.get(key))
+			if v != 0:
+				return v
+	return 0
+
+## Id pemain dari dict bersarang (requester/addressee/player/...).
+func _nested_player_id(entry: Dictionary, keys: Array) -> int:
+	for key in keys:
+		var value: Variant = entry.get(key, null)
+		if value is Dictionary:
+			var pid := _first_int_from_dict(value, ["id", "player_id"])
+			if pid != 0:
+				return pid
+	return 0
+
+## True bila wanted muncul sebagai nilai id di dict/array bersarang.
+func _dict_contains_id_value(entry: Dictionary, wanted: int) -> bool:
+	if wanted == 0:
+		return false
+	for value in entry.values():
+		if _int_value(value) == wanted:
+			return true
+		if value is Dictionary:
+			if _dict_contains_id_value(value, wanted):
+				return true
+		if value is Array:
+			for element in value:
+				if _int_value(element) == wanted:
+					return true
+				if element is Dictionary:
+					if _dict_contains_id_value(element, wanted):
+						return true
+	return false
+
+## Id permintaan teman dari satu entri daftar (id/request_id/...).
+func _friend_request_id_from(entry: Dictionary) -> int:
+	return _first_int_from_dict(entry, ["id", "request_id", "friend_request_id"])
+
+## Id peminta dari satu entri permintaan teman; 0 bila tak terbaca.
+func _friend_request_from_id(entry: Dictionary) -> int:
+	var direct := _first_int_from_dict(entry, ["requester_id", "requester_player_id", "sender_id", "sender_player_id", "from_player_id", "from_id", "initiator_id", "originator_id"])
+	if direct != 0:
+		return direct
+	return _nested_player_id(entry, ["requester", "sender", "from_player", "from", "initiator"])
+
+## Id tujuan dari satu entri permintaan teman; 0 bila tak terbaca.
+func _friend_request_to_id(entry: Dictionary) -> int:
+	var direct := _first_int_from_dict(entry, ["addressee_id", "addressee_player_id", "recipient_id", "recipient_player_id", "to_player_id", "to_id"])
+	if direct != 0:
+		return direct
+	return _nested_player_id(entry, ["addressee", "recipient", "to_player", "to"])
+
+## Entri permintaan teman dari from_id untuk to_id di respons
+## list_friend_requests; {} bila tidak ada. Kunci nama peminta/
+## tujuan yang tak dikenal ditoleransi lewat pencarian nilai.
+func _find_friend_request_from(res: Dictionary, from_id: int, to_id: int) -> Dictionary:
+	var entries := _array_from_response_data(res, ["requests", "friend_requests", "pending_requests", "incoming_requests", "items", "results"])
+	for entry_value in entries:
+		if not (entry_value is Dictionary):
+			continue
+		var entry: Dictionary = entry_value
+		var req_to := _friend_request_to_id(entry)
+		if req_to != 0 and req_to != to_id:
+			continue
+		if _friend_request_from_id(entry) == from_id:
+			return entry
+		if _friend_request_from_id(entry) == 0 and _dict_contains_id_value(entry, from_id):
+			return entry
+	return {}
+
+## Id pemain dari satu entri daftar teman (PublicPlayer: id
+## adalah player id; email tidak diasumsikan ada).
+func _friend_entry_player_id(entry: Dictionary) -> int:
+	var direct := _first_int_from_dict(entry, ["player_id", "friend_player_id", "id", "friend_id", "user_id"])
+	if direct != 0:
+		return direct
+	return _nested_player_id(entry, ["player", "friend", "user", "profile"])
+
+## True bila respons list_friends berisi pemain dengan id itu.
+func _friends_contains(res: Dictionary, p_player_id: int) -> bool:
+	var entries := _array_from_response_data(res, ["friends", "players", "items", "results"])
+	for entry_value in entries:
+		if not (entry_value is Dictionary):
+			continue
+		var entry: Dictionary = entry_value
+		if _friend_entry_player_id(entry) == p_player_id:
+			return true
+		if _friend_entry_player_id(entry) == 0 and _dict_contains_id_value(entry, p_player_id):
+			return true
+	return false
 
 
 func _int_value(value: Variant) -> int:

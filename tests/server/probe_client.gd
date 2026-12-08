@@ -54,6 +54,16 @@ extends Node
 ## infrastruktur token dinyatakan ada tetap exit 1 lewat timeout.
 ## Lihat tools/run-loopback-test.sh.
 ##
+## Replay (sprint recorder): bila `result` shot_resolved membawa kunci
+## "replay_json" berupa String, probe mem-parsing JSON-nya dan mewajibkan
+## format=="opencue-replay", actions/shots terisi >=1, dan final_state
+## ada (Dictionary tidak kosong); pelanggaran mana pun menggagalkan
+## probe dengan alasan eksplisit. Bila kunci "replay_json" ABSEN sama
+## sekali, probe tetap dapat sukses tetapi mencetak peringatan
+## PROBE_REPLAY_ABSEN (kompatibilitas mundur terhadap server sebelum
+## sprint recorder). Isi replay tidak pernah dicetak (hanya panjang
+## string dan ringkasan kunci).
+##
 ## Keterbatasan yang disengaja: jalur place tidak dicakup probe ini.
 
 var _client: MultiplayerClient
@@ -84,6 +94,10 @@ var _reconnect_in_progress: bool = false
 var _reconnect_disconnect_wait: int = 0
 var _reconnect_at_msec: int = 0
 var _reconnect_blocked_reason: String = ""
+# Status replay_json dari shot_resolved: "belum_diterima" sampai handler
+# tembakan pertama tiba, lalu "valid" atau "absen" (absen = kompatibilitas
+# mundur, mencetak PROBE_REPLAY_ABSEN, bukan kegagalan).
+var _replay_status: String = "belum_diterima"
 
 
 func _ready() -> void:
@@ -484,6 +498,73 @@ func _send_break() -> void:
 	print("PROBE_BREAK_TERKIRIM menunggu_shot_resolved")
 
 
+## Validasi kunci opsional "replay_json" pada result shot_resolved.
+## Mengembalikan "" bila replay valid ATAU kunci absen sama sekali
+## (kompatibilitas mundur); mengembalikan alasan eksplisit bila kunci
+## ada tetapi tidak memenuhi kontrak sprint recorder: harus String
+## JSON object dengan format=="opencue-replay", actions/shots Array
+## terisi >=1, dan final_state Dictionary tidak kosong. Bila absen,
+## mencetak PROBE_REPLAY_ABSEN dan _replay_status="absen"; bila valid,
+## mencetak PROBE_REPLAY_OK (tanpa mencetak isi replay) dan
+## _replay_status="valid". Pemanggil wajib menggagalkan probe bila
+## nilai kembaliannya tidak kosong.
+func _check_replay_json(res: Dictionary) -> String:
+	if not res.has("replay_json"):
+		_replay_status = "absen"
+		print("PROBE_REPLAY_ABSEN kunci replay_json tidak ada pada result shot_resolved (kompatibilitas mundur; probe tetap dapat sukses)")
+		return ""
+	var raw: Variant = res["replay_json"]
+	if not (raw is String):
+		_replay_status = "invalid"
+		return "result shot_resolved membawa kunci 'replay_json' tetapi bukan String: %s" % typeof(raw)
+	var replay_text := str(raw)
+	if replay_text.strip_edges() == "":
+		_replay_status = "invalid"
+		return "kunci 'replay_json' pada result shot_resolved adalah String kosong, bukan JSON replay"
+	var parsed: Variant = JSON.parse_string(replay_text)
+	if parsed == null:
+		_replay_status = "invalid"
+		return "kunci 'replay_json' pada result shot_resolved gagal di-parse sebagai JSON (panjang=%d karakter)" % replay_text.length()
+	if not (parsed is Dictionary):
+		_replay_status = "invalid"
+		return "JSON 'replay_json' bukan object/Dictionary di tingkat atas: %s" % typeof(parsed)
+	var replay: Dictionary = parsed
+	if str(replay.get("format", "")) != "opencue-replay":
+		_replay_status = "invalid"
+		return "replay_json format harus 'opencue-replay', diterima '%s' (kunci replay: %s)" % [str(replay.get("format", "<kosong>")), str(replay.keys())]
+	var found_action_key := ""
+	var found_action_count := 0
+	var action_detail := ""
+	for key in ["shots", "actions"]:
+		if not replay.has(key):
+			action_detail += "%s=<tidak ada> " % key
+			continue
+		var value: Variant = replay[key]
+		if value is Array:
+			action_detail += "%s=%d_entri " % [key, (value as Array).size()]
+			if (value as Array).size() >= 1 and found_action_key == "":
+				found_action_key = key
+				found_action_count = (value as Array).size()
+		else:
+			action_detail += "%s=bukan_Array(%s) " % [key, typeof(value)]
+	if found_action_key == "":
+		_replay_status = "invalid"
+		return "replay_json actions/shots harus terisi >=1 entri (detil: %s; kunci replay: %s)" % [action_detail.strip_edges(), str(replay.keys())]
+	if not replay.has("final_state"):
+		_replay_status = "invalid"
+		return "replay_json tidak punya kunci 'final_state' (kunci replay: %s)" % str(replay.keys())
+	var final_state: Variant = replay["final_state"]
+	if not (final_state is Dictionary):
+		_replay_status = "invalid"
+		return "replay_json 'final_state' harus Dictionary, bukan %s" % typeof(final_state)
+	if (final_state as Dictionary).is_empty():
+		_replay_status = "invalid"
+		return "replay_json 'final_state' ada tetapi Dictionary kosong setelah satu tembakan"
+	_replay_status = "valid"
+	print("PROBE_REPLAY_OK format=opencue-replay %s=%d_entri final_state_ada=true panjang_replay_json=%d" % [found_action_key, found_action_count, replay_text.length()])
+	return ""
+
+
 func _on_shot_resolved(snapshot, result, shooter) -> void:
 	if _finished:
 		return
@@ -514,6 +595,14 @@ func _on_shot_resolved(snapshot, result, shooter) -> void:
 		_fail("result shot_resolved tidak punya kunci 'next_player' (kunci: %s)"
 				% str(res.keys()))
 		return
+	# Replay sprint recorder: bila result membawa replay_json String,
+	# isinya wajib memenuhi kontrak opencue-replay (gagal -> probe
+	# gagal eksplisit); bila kunci absen sama sekali, _check_replay_json
+	# hanya mencetak PROBE_REPLAY_ABSEN dan probe tetap dapat sukses.
+	var replay_error := _check_replay_json(res)
+	if replay_error != "":
+		_fail("replay_json pada shot_resolved tidak valid: %s" % replay_error)
+		return
 
 	var cue := _cue_position(balls)
 	if not bool(cue[0]):
@@ -538,7 +627,7 @@ func _on_shot_resolved(snapshot, result, shooter) -> void:
 			return
 		_stage = "selesai"
 		_write_release_file()
-		_succeed("PROBE_OK slot=%d jumlah_bola_awal=16 jumlah_bola_akhir=%d shooter=%s foul=%s next_player=%s cue_awal=%s cue_akhir=%s cue_bergeser=%f illegal_p2_ditolak=true got_error=true reconnect=BLOCKED alasan_blocked=%s" % [_player, balls.size(), str(shooter), str(res.get("foul")), str(res.get("next_player")), str(_initial_cue_pos), str(cue_final), moved, _reconnect_blocked_reason])
+		_succeed("PROBE_OK slot=%d jumlah_bola_awal=16 jumlah_bola_akhir=%d shooter=%s foul=%s next_player=%s cue_awal=%s cue_akhir=%s cue_bergeser=%f illegal_p2_ditolak=true got_error=true reconnect=BLOCKED alasan_blocked=%s replay_status=%s" % [_player, balls.size(), str(shooter), str(res.get("foul")), str(res.get("next_player")), str(_initial_cue_pos), str(cue_final), moved, _reconnect_blocked_reason, _replay_status])
 		return
 
 	if _role == "p1" and _release_file != "":
@@ -546,13 +635,13 @@ func _on_shot_resolved(snapshot, result, shooter) -> void:
 		# selesai (ditulis P2 ke berkas rilis), supaya join ulang P2
 		# mengklaim slot 2 cadangannya lewat token, bukan slot 1.
 		_holding_after_shot = true
-		_pending_success_message = "PROBE_OK slot=%d jumlah_bola_awal=16 jumlah_bola_akhir=%d shooter=%s foul=%s next_player=%s cue_awal=%s cue_akhir=%s cue_bergeser=%f ditahan_untuk_reconnect_p2=true" % [_player, balls.size(), str(shooter), str(res.get("foul")), str(res.get("next_player")), str(_initial_cue_pos), str(cue_final), moved]
+		_pending_success_message = "PROBE_OK slot=%d jumlah_bola_awal=16 jumlah_bola_akhir=%d shooter=%s foul=%s next_player=%s cue_awal=%s cue_akhir=%s cue_bergeser=%f ditahan_untuk_reconnect_p2=true replay_status=%s" % [_player, balls.size(), str(shooter), str(res.get("foul")), str(res.get("next_player")), str(_initial_cue_pos), str(cue_final), moved, _replay_status]
 		_stage = "tahan_p1_sampai_reconnect_p2_selesai"
 		print("PROBE_P1_OK_TAHAN menunggu_reconnect_p2 berkas_rilis=%s" % _release_file)
 		return
 
 	_stage = "selesai"
-	_succeed("PROBE_OK slot=%d jumlah_bola_awal=16 jumlah_bola_akhir=%d shooter=%s foul=%s next_player=%s cue_awal=%s cue_akhir=%s cue_bergeser=%f" % [_player, balls.size(), str(shooter), str(res.get("foul")), str(res.get("next_player")), str(_initial_cue_pos), str(cue_final), moved])
+	_succeed("PROBE_OK slot=%d jumlah_bola_awal=16 jumlah_bola_akhir=%d shooter=%s foul=%s next_player=%s cue_awal=%s cue_akhir=%s cue_bergeser=%f replay_status=%s" % [_player, balls.size(), str(shooter), str(res.get("foul")), str(res.get("next_player")), str(_initial_cue_pos), str(cue_final), moved, _replay_status])
 
 
 ## Mulai reconnect p2 bila infrastrukturnya memadai; bila tidak,
@@ -634,7 +723,7 @@ func _on_match_state(state = null) -> void:
 	print("PROBE_RECONNECT_MATCH_STATE jumlah_bola=%d cue=%s version=%s shot_index=%s" % [balls.size(), cue_state_text, version_text, shot_index_text])
 	_stage = "selesai"
 	_write_release_file()
-	_succeed("PROBE_OK slot=%d illegal_p2_ditolak=true got_error=true reconnect=match_state jumlah_bola_match_state=%d cue_match_state=%s version_match_state=%s shot_index_match_state=%s" % [_player, balls.size(), cue_state_text, version_text, shot_index_text])
+	_succeed("PROBE_OK slot=%d illegal_p2_ditolak=true got_error=true reconnect=match_state jumlah_bola_match_state=%d cue_match_state=%s version_match_state=%s shot_index_match_state=%s replay_status=%s" % [_player, balls.size(), cue_state_text, version_text, shot_index_text, _replay_status])
 
 
 func _on_place_resolved(ok, error, _snapshot) -> void:

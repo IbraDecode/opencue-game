@@ -1,8 +1,10 @@
 // Command api adalah titik masuk backend OpenCue Phase 6: modular
-// monolith Go dengan domain auth, profil, pertandingan, matchmaking, dan
-// ranking (lihat docs/07-BACKEND.md). Multiplayer kompetitif
-// server-authoritative untuk simulasi bola tetap domain dedicated server
-// Godot; backend ini mencatat hasil pertandingan yang dilaporkan peserta.
+// monolith Go dengan domain auth, profil, pertandingan, matchmaking,
+// ranking, dan pertemanan (lihat docs/07-BACKEND.md). Multiplayer
+// kompetitif server-authoritative untuk simulasi bola tetap domain
+// dedicated server Godot; backend ini mencatat hasil pertandingan
+// yang dilaporkan peserta, atau hasil resmi dedicated server lewat
+// endpoint internal bertoken (lihat GODOT_SERVER_TOKEN).
 //
 // Pemilihan penyimpanan: DATABASE_URL terisi -> PostgresStore (dengan
 // migrasi idempoten saat startup); kosong -> MemoryStore per proses
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"opencue/backend/internal/auth"
+	"opencue/backend/internal/friends"
 	"opencue/backend/internal/httputil"
 	"opencue/backend/internal/matches"
 	"opencue/backend/internal/matchmaking"
@@ -59,17 +62,27 @@ func readyz(st store.Store) http.HandlerFunc {
 	}
 }
 
-// buildHandler merakit mux stdlib (pola Go 1.22) beserta handler semua
-// domain. Semua endpoint /api/v1/* selain register/login dilindungi
-// middleware RequireAuth. Routing memakai pola {id} Go 1.22; pemeriksaan
-// metode dilakukan per handler agar metode yang salah membalas 404 JSON
-// sesuai perilaku fondasi.
+// buildHandler merakit handler dengan token server internal dibaca
+// dari lingkungan (GODOT_SERVER_TOKEN) pada saat buildHandler dipanggil.
 func buildHandler(st store.Store, secret string) http.Handler {
+	return buildHandlerWithServerToken(st, secret, strings.TrimSpace(os.Getenv("GODOT_SERVER_TOKEN")))
+}
+
+// buildHandlerWithServerToken merakit mux stdlib (pola Go 1.22) beserta
+// handler semua domain. Semua endpoint /api/v1/* selain register/login
+// dilindungi middleware RequireAuth. Routing memakai pola {id} Go 1.22;
+// pemeriksaan metode dilakukan per handler agar metode yang salah
+// membalas 404 JSON sesuai perilaku fondasi. Endpoint
+// /internal/matches/{id}/result sengaja di luar /api/v1 dan tanpa
+// Bearer pemain: ia memakai header X-Server-Token (serverToken);
+// token kosong berarti endpoint itu nonaktif (503).
+func buildHandlerWithServerToken(st store.Store, secret string, serverToken string) http.Handler {
 	authHandler := &auth.Handler{Store: st, Secret: secret}
 	playersHandler := &players.Handler{Store: st}
-	matchesHandler := &matches.Handler{Store: st}
+	matchesHandler := &matches.Handler{Store: st, ServerToken: serverToken}
 	mmHandler := &matchmaking.Handler{Service: matchmaking.NewMatchmaker(st)}
 	rankingsHandler := &rankings.Handler{Store: st}
+	friendsHandler := &friends.Handler{Store: st}
 
 	protected := func(next http.HandlerFunc) http.Handler {
 		return authHandler.RequireAuth(next)
@@ -88,6 +101,12 @@ func buildHandler(st store.Store, secret string) http.Handler {
 	mux.Handle("/api/v1/matchmaking/queue", protected(mmHandler.Queue))
 	mux.Handle("/api/v1/matchmaking/status", protected(mmHandler.StatusHandler))
 	mux.Handle("/api/v1/rankings", protected(rankingsHandler.List))
+	mux.Handle("/api/v1/friends/requests", protected(friendsHandler.Requests))
+	mux.Handle("/api/v1/friends/requests/{id}/accept", protected(friendsHandler.AcceptRequest))
+	mux.Handle("/api/v1/friends/requests/{id}/decline", protected(friendsHandler.DeclineRequest))
+	mux.Handle("/api/v1/friends", protected(friendsHandler.ListFriends))
+	mux.Handle("/api/v1/friends/{player_id}", protected(friendsHandler.DeleteFriend))
+	mux.HandleFunc("/internal/matches/{id}/result", matchesHandler.InternalResult)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteNotFound(w)
 	})

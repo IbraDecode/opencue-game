@@ -66,10 +66,13 @@ func scanMatch(row rowScanner) (*Match, error) {
 	var winner sql.NullInt64
 	var reportedWinner sql.NullInt64
 	var reportedBy sql.NullInt64
+	var resultSource sql.NullString
+	var replayHash sql.NullString
 	var finished sql.NullTime
 	err := row.Scan(
 		&m.ID, &m.Mode, &m.Player1ID, &m.Player2ID, &m.Status,
-		&winner, &reportedWinner, &reportedBy, &m.CreatedAt, &finished,
+		&winner, &reportedWinner, &reportedBy, &resultSource, &replayHash,
+		&m.CreatedAt, &finished,
 	)
 	if err != nil {
 		return nil, err
@@ -90,7 +93,28 @@ func scanMatch(row rowScanner) (*Match, error) {
 		f := finished.Time
 		m.FinishedAt = &f
 	}
+	if resultSource.Valid && resultSource.String != "" {
+		m.ResultSource = resultSource.String
+	} else {
+		m.ResultSource = ResultSourceParticipants
+	}
+	if replayHash.Valid && replayHash.String != "" {
+		h := replayHash.String
+		m.ReplayHash = &h
+	}
 	return &m, nil
+}
+
+func scanFriendship(row rowScanner) (*Friendship, error) {
+	var f Friendship
+	err := row.Scan(
+		&f.ID, &f.RequesterID, &f.AddresseeID, &f.Status, &f.PairKey,
+		&f.CreatedAt, &f.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &f, nil
 }
 
 func scanHistory(row rowScanner) (*RankingHistory, error) {
@@ -214,11 +238,19 @@ func (s *PostgresStore) CreateMatch(ctx context.Context, match *Match) (*Match, 
 	if status == "" {
 		status = StatusPending
 	}
+	resultSource := match.ResultSource
+	if resultSource == "" {
+		resultSource = ResultSourceParticipants
+	}
+	var replayHashArg sql.NullString
+	if match.ReplayHash != nil && *match.ReplayHash != "" {
+		replayHashArg = sql.NullString{String: *match.ReplayHash, Valid: true}
+	}
 	row := s.db.QueryRowContext(ctx,
-		`INSERT INTO matches (mode, player1_id, player2_id, status)
-		 VALUES ($1, $2, $3, $4)
-		 RETURNING id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, created_at, finished_at`,
-		match.Mode, match.Player1ID, match.Player2ID, status)
+		`INSERT INTO matches (mode, player1_id, player2_id, status, result_source, replay_hash)
+		 VALUES ($1, $2, $3, $4, $5, $6)
+		 RETURNING id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, created_at, finished_at`,
+		match.Mode, match.Player1ID, match.Player2ID, status, resultSource, replayHashArg)
 	m, err := scanMatch(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -231,7 +263,7 @@ func (s *PostgresStore) CreateMatch(ctx context.Context, match *Match) (*Match, 
 
 func (s *PostgresStore) GetMatch(ctx context.Context, id int64) (*Match, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, created_at, finished_at
+		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, created_at, finished_at
 		   FROM matches WHERE id = $1`, id)
 	m, err := scanMatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -245,7 +277,7 @@ func (s *PostgresStore) GetMatch(ctx context.Context, id int64) (*Match, error) 
 
 func (s *PostgresStore) ListMatchesByPlayer(ctx context.Context, playerID int64) ([]*Match, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, created_at, finished_at
+		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, created_at, finished_at
 		   FROM matches
 		  WHERE player1_id = $1 OR player2_id = $1
 		  ORDER BY created_at DESC, id DESC
@@ -274,7 +306,19 @@ func (s *PostgresStore) ListMatchesByPlayer(ctx context.Context, playerID int64)
 // kedua pemain berurutan ID naik (menghindari deadlock) -> hitung Elo dari
 // rating yang terkunci -> perbarui pemain -> (ranked) sisipkan dua baris
 // ranking_history -> tandai match finished -> commit.
+// Jalur peserta biasa: result_source "participants", replay_hash NULL.
 func (s *PostgresStore) FinishMatch(ctx context.Context, matchID, winnerID int64) (*Match, error) {
+	return s.finishMatchInternal(ctx, matchID, winnerID, ResultSourceParticipants, "")
+}
+
+// FinishMatchFromServer menyelesaikan match dalam transaksi yang sama
+// persis seperti FinishMatch, ditambah result_source "dedicated_server"
+// dan replay_hash disimpan dalam UPDATE yang sama sebelum commit.
+func (s *PostgresStore) FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash string) (*Match, error) {
+	return s.finishMatchInternal(ctx, matchID, winnerID, ResultSourceDedicatedServer, replayHash)
+}
+
+func (s *PostgresStore) finishMatchInternal(ctx context.Context, matchID, winnerID int64, resultSource, replayHash string) (*Match, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("memulai transaksi finish match: %w", err)
@@ -282,7 +326,7 @@ func (s *PostgresStore) FinishMatch(ctx context.Context, matchID, winnerID int64
 	defer tx.Rollback() // nol-op setelah Commit berhasil
 
 	row := tx.QueryRowContext(ctx,
-		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, created_at, finished_at
+		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, created_at, finished_at
 		   FROM matches WHERE id = $1 FOR UPDATE`, matchID)
 	m, err := scanMatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -348,9 +392,16 @@ func (s *PostgresStore) FinishMatch(ctx context.Context, matchID, winnerID int64
 	if winnerID != 0 {
 		winnerArg = sql.NullInt64{Int64: winnerID, Valid: true}
 	}
+	if resultSource == "" {
+		resultSource = ResultSourceParticipants
+	}
+	var replayHashArg sql.NullString
+	if replayHash != "" {
+		replayHashArg = sql.NullString{String: replayHash, Valid: true}
+	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE matches SET status = $1, winner_id = $2, finished_at = now() WHERE id = $3`,
-		StatusFinished, winnerArg, m.ID); err != nil {
+		`UPDATE matches SET status = $1, winner_id = $2, result_source = $3, replay_hash = $4, finished_at = now() WHERE id = $5`,
+		StatusFinished, winnerArg, resultSource, replayHashArg, m.ID); err != nil {
 		return nil, fmt.Errorf("menandai match selesai di dalam transaksi: %w", err)
 	}
 
@@ -366,6 +417,13 @@ func (s *PostgresStore) FinishMatch(ctx context.Context, matchID, winnerID int64
 	} else {
 		w := winnerID
 		m.WinnerID = &w
+	}
+	m.ResultSource = resultSource
+	if replayHash != "" {
+		h := replayHash
+		m.ReplayHash = &h
+	} else {
+		m.ReplayHash = nil
 	}
 	m.EloChanges = eloChanges
 	return m, nil
@@ -383,7 +441,7 @@ func (s *PostgresStore) ReportResult(ctx context.Context, matchID, reporterID, w
 	defer tx.Rollback()
 
 	row := tx.QueryRowContext(ctx,
-		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, created_at, finished_at
+		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, created_at, finished_at
 		   FROM matches WHERE id = $1 FOR UPDATE`, matchID)
 	m, err := scanMatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -473,7 +531,7 @@ func (s *PostgresStore) ReportResult(ctx context.Context, matchID, reporterID, w
 		winnerArg = sql.NullInt64{Int64: winnerID, Valid: true}
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE matches SET status = $1, winner_id = $2, finished_at = now() WHERE id = $3`,
+		`UPDATE matches SET status = $1, winner_id = $2, result_source = 'participants', replay_hash = NULL, finished_at = now() WHERE id = $3`,
 		StatusFinished, winnerArg, m.ID); err != nil {
 		return nil, false, fmt.Errorf("menandai match selesai di dalam transaksi laporan: %w", err)
 	}
@@ -489,8 +547,154 @@ func (s *PostgresStore) ReportResult(ctx context.Context, matchID, reporterID, w
 		w := winnerID
 		m.WinnerID = &w
 	}
+	m.ResultSource = ResultSourceParticipants
+	m.ReplayHash = nil
 	m.EloChanges = eloChanges
 	return m, true, nil
+}
+
+func (s *PostgresStore) CreateFriendRequest(ctx context.Context, requesterID, addresseeID int64) (*Friendship, error) {
+	if requesterID == addresseeID {
+		return nil, ErrInvalidFriendship
+	}
+	row := s.db.QueryRowContext(ctx,
+		`INSERT INTO friendships (requester_id, addressee_id, status, pair_key)
+		 VALUES ($1, $2, $3, $4)
+		 RETURNING id, requester_id, addressee_id, status, pair_key, created_at, updated_at`,
+		requesterID, addresseeID, FriendshipPending, pairKey(requesterID, addresseeID))
+	f, err := scanFriendship(row)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) {
+			switch pgErr.Code {
+			case "23505": // unique_violation pada pair_key
+				return nil, ErrDuplicateFriendRequest
+			case "23503": // foreign_key_violation: pemain tidak ada
+				return nil, ErrNotFound
+			}
+		}
+		return nil, fmt.Errorf("menyimpan permintaan pertemanan: %w", err)
+	}
+	return f, nil
+}
+
+func (s *PostgresStore) GetFriendship(ctx context.Context, id int64) (*Friendship, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, requester_id, addressee_id, status, pair_key, created_at, updated_at
+		   FROM friendships WHERE id = $1`, id)
+	f, err := scanFriendship(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("membaca pertemanan: %w", err)
+	}
+	return f, nil
+}
+
+func (s *PostgresStore) GetFriendshipByPair(ctx context.Context, playerA, playerB int64) (*Friendship, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, requester_id, addressee_id, status, pair_key, created_at, updated_at
+		   FROM friendships WHERE pair_key = $1`, pairKey(playerA, playerB))
+	f, err := scanFriendship(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("membaca pertemanan berdasarkan pasangan: %w", err)
+	}
+	return f, nil
+}
+
+func (s *PostgresStore) SetFriendshipStatus(ctx context.Context, id int64, status string) (*Friendship, error) {
+	if status != FriendshipAccepted && status != FriendshipDeclined {
+		return nil, ErrInvalidFriendshipTransition
+	}
+	row := s.db.QueryRowContext(ctx,
+		`UPDATE friendships SET status = $1, updated_at = now()
+		  WHERE id = $2 AND status = $3
+		  RETURNING id, requester_id, addressee_id, status, pair_key, created_at, updated_at`,
+		status, id, FriendshipPending)
+	f, err := scanFriendship(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Bedakan tidak ada sama sekali vs sudah tidak pending.
+		if _, cariErr := s.GetFriendship(ctx, id); errors.Is(cariErr, ErrNotFound) {
+			return nil, ErrNotFound
+		} else if cariErr != nil {
+			return nil, fmt.Errorf("membaca pertemanan saat transisi status: %w", cariErr)
+		}
+		return nil, ErrInvalidFriendshipTransition
+	}
+	if err != nil {
+		return nil, fmt.Errorf("memperbarui status pertemanan: %w", err)
+	}
+	return f, nil
+}
+
+func (s *PostgresStore) ListFriendRequests(ctx context.Context, playerID int64) ([]*Friendship, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, requester_id, addressee_id, status, pair_key, created_at, updated_at
+		   FROM friendships
+		  WHERE addressee_id = $1 AND status = $2
+		  ORDER BY id ASC`, playerID, FriendshipPending)
+	if err != nil {
+		return nil, fmt.Errorf("membaca permintaan pertemanan: %w", err)
+	}
+	defer rows.Close()
+
+	daftar := make([]*Friendship, 0)
+	for rows.Next() {
+		f, err := scanFriendship(rows)
+		if err != nil {
+			return nil, fmt.Errorf("membaca baris permintaan pertemanan: %w", err)
+		}
+		daftar = append(daftar, f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("membaca permintaan pertemanan: %w", err)
+	}
+	return daftar, nil
+}
+
+func (s *PostgresStore) ListFriends(ctx context.Context, playerID int64) ([]*Player, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT p.id, p.username, p.email, p.display_name, p.password_hash, p.rating, p.wins, p.losses, p.draws, p.created_at
+		   FROM friendships f
+		   JOIN players p ON p.id = CASE WHEN f.requester_id = $1 THEN f.addressee_id ELSE f.requester_id END
+		  WHERE f.status = $2 AND (f.requester_id = $1 OR f.addressee_id = $1)
+		  ORDER BY f.id ASC`, playerID, FriendshipAccepted)
+	if err != nil {
+		return nil, fmt.Errorf("membaca daftar teman: %w", err)
+	}
+	defer rows.Close()
+
+	daftar := make([]*Player, 0)
+	for rows.Next() {
+		p, err := scanPlayer(rows)
+		if err != nil {
+			return nil, fmt.Errorf("membaca baris teman: %w", err)
+		}
+		daftar = append(daftar, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("membaca daftar teman: %w", err)
+	}
+	return daftar, nil
+}
+
+func (s *PostgresStore) DeleteFriendship(ctx context.Context, id int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM friendships WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("menghapus pertemanan: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("menghapus pertemanan: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *PostgresStore) InsertRankingHistory(ctx context.Context, h *RankingHistory) (*RankingHistory, error) {

@@ -18,6 +18,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"opencue/backend/internal/ranking"
@@ -36,6 +37,22 @@ const (
 const (
 	StatusPending  = "pending"
 	StatusFinished = "finished"
+)
+
+// Sumber hasil match yang valid. Jalur peserta biasa memakai
+// "participants" (default kolom); hasil yang dikirim dedicated server
+// Godot lewat endpoint internal memakai "dedicated_server".
+const (
+	ResultSourceParticipants    = "participants"
+	ResultSourceDedicatedServer = "dedicated_server"
+)
+
+// Status pertemanan yang valid. Transisi yang sah hanya
+// pending -> accepted atau pending -> declined (divalidasi store/handler).
+const (
+	FriendshipPending  = "pending"
+	FriendshipAccepted = "accepted"
+	FriendshipDeclined = "declined"
 )
 
 // Kesalahan semantik store. Handler memetakan kesalahan ini menjadi
@@ -59,6 +76,17 @@ var (
 	ErrNotParticipant = errors.New("pelapor hasil bukan peserta pertandingan")
 	// ErrReportConflict berarti laporan hasil kedua peserta berbeda.
 	ErrReportConflict = errors.New("laporan hasil kedua peserta berbeda")
+	// ErrInvalidFriendship berarti permintaan pertemanan tidak sah,
+	// misalnya requester dan addressee adalah pemain yang sama.
+	ErrInvalidFriendship = errors.New("permintaan pertemanan tidak valid")
+	// ErrDuplicateFriendRequest berarti sudah ada baris friendships untuk
+	// pasangan pemain yang sama (pair_key unik), termasuk baris yang
+	// sudah declined — baris declined dipertahankan agar pair_key-nya
+	// memblokir permintaan baru pasangan yang sama (anti-spam).
+	ErrDuplicateFriendRequest = errors.New("permintaan pertemanan sudah ada")
+	// ErrInvalidFriendshipTransition berarti transisi status pertemanan
+	// tidak sah: hanya pending -> accepted|declined yang diperbolehkan.
+	ErrInvalidFriendshipTransition = errors.New("transisi status pertemanan tidak valid")
 )
 
 // Player adalah satu akun pemain. PasswordHash tidak pernah diserialisasi
@@ -82,6 +110,10 @@ type Player struct {
 // diterapkan — lihat ReportResult). EloChanges diisi hanya pada respons
 // FinishMatch untuk mode ranked (peta ID pemain -> delta); pada tempat
 // lain nil sehingga terserialisasi sebagai null sesuai kontrak.
+// ResultSource mencatat asal hasil: "participants" untuk jalur peserta
+// biasa, "dedicated_server" untuk hasil dari server pertandingan.
+// ReplayHash hanya terisi pada jalur dedicated server; nil pada tempat
+// lain sehingga terserialisasi sebagai null.
 type Match struct {
 	ID               int64         `json:"id"`
 	Mode             string        `json:"mode"`
@@ -91,9 +123,27 @@ type Match struct {
 	WinnerID         *int64        `json:"winner_id"`
 	ReportedWinnerID *int64        `json:"reported_winner_id"`
 	ReportedByID     *int64        `json:"reported_by_id"`
+	ResultSource     string        `json:"result_source"`
+	ReplayHash       *string       `json:"replay_hash"`
 	EloChanges       map[int64]int `json:"elo_changes"`
 	CreatedAt        time.Time     `json:"-"`
 	FinishedAt       *time.Time    `json:"-"`
+}
+
+// Friendship adalah satu baris relasi pertemanan antar dua pemain.
+// PairKey adalah "<minID>:<maxID>" kedua peserta dan unik di basis data,
+// sehingga pasangan yang sama tidak dapat memiliki dua baris (termasuk
+// dua arah). Baris declined dipertahankan: pair_key-nya tetap memblokir
+// permintaan baru pasangan yang sama. PairKey/CreatedAt/UpdatedAt tidak
+// diekspos ke JSON; handler memakai DTO sendiri.
+type Friendship struct {
+	ID          int64     `json:"id"`
+	RequesterID int64     `json:"requester_id"`
+	AddresseeID int64     `json:"addressee_id"`
+	Status      string    `json:"status"`
+	PairKey     string    `json:"-"`
+	CreatedAt   time.Time `json:"-"`
+	UpdatedAt   time.Time `json:"-"`
 }
 
 // PublicPlayer adalah tampilan publik pemain tanpa email/kredensial,
@@ -171,6 +221,43 @@ type Store interface {
 	// ErrReportConflict. Reporter bukan peserta menghasilkan
 	// ErrNotParticipant.
 	ReportResult(ctx context.Context, matchID, reporterID, winnerID int64) (*Match, bool, error)
+	// FinishMatchFromServer menyelesaikan match langsung (melewati
+	// konfirmasi dua pihak) karena sumbernya server pertandingan
+	// (dedicated server Godot), dengan semantik penyelesaian yang sama
+	// persis seperti FinishMatch (Elo ranked, statistik, riwayat).
+	// Dalam transaksi yang sama, result_source disimpan
+	// "dedicated_server" dan replayHash disimpan apa adanya (string
+	// kosong disimpan sebagai NULL/null). Match yang sudah finished
+	// menghasilkan ErrMatchFinished; winner bukan peserta menghasilkan
+	// ErrInvalidWinner.
+	FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash string) (*Match, error)
+
+	// CreateFriendRequest membuat permintaan pertemanan pending dari
+	// requesterID ke addresseeID. Requester sama dengan addressee
+	// menghasilkan ErrInvalidFriendship; pemain yang tidak ada
+	// menghasilkan ErrNotFound; pasangan yang sudah memiliki baris
+	// friendships (apa pun arah/statusnya, termasuk declined)
+	// menghasilkan ErrDuplicateFriendRequest.
+	CreateFriendRequest(ctx context.Context, requesterID, addresseeID int64) (*Friendship, error)
+	// GetFriendship mengambil satu baris friendships berdasarkan ID.
+	GetFriendship(ctx context.Context, id int64) (*Friendship, error)
+	// GetFriendshipByPair mengambil baris friendships untuk pasangan dua
+	// pemain (urutan argumen tidak penting). Dipakai handler unfriend
+	// untuk menemukan baris accepted antara pemanggil dan pemain lain.
+	GetFriendshipByPair(ctx context.Context, playerA, playerB int64) (*Friendship, error)
+	// SetFriendshipStatus mengubah status friendships. Hanya transisi
+	// pending -> accepted atau pending -> declined yang sah; selain itu
+	// menghasilkan ErrInvalidFriendshipTransition.
+	SetFriendshipStatus(ctx context.Context, id int64, status string) (*Friendship, error)
+	// ListFriendRequests mengembalikan permintaan masuk yang masih
+	// pending untuk satu pemain (addressee_id = playerID).
+	ListFriendRequests(ctx context.Context, playerID int64) ([]*Friendship, error)
+	// ListFriends mengembalikan pemain lawan dari semua relasi accepted
+	// milik satu pemain (sebagai requester maupun addressee).
+	ListFriends(ctx context.Context, playerID int64) ([]*Player, error)
+	// DeleteFriendship menghapus satu baris friendships berdasarkan ID.
+	// Otorisasi peserta dan batasan status accepted ditegakkan handler.
+	DeleteFriendship(ctx context.Context, id int64) error
 
 	// InsertRankingHistory menambahkan satu baris riwayat rating.
 	InsertRankingHistory(ctx context.Context, h *RankingHistory) (*RankingHistory, error)
@@ -216,6 +303,10 @@ func copyMatch(m *Match) *Match {
 		r := *m.ReportedByID
 		c.ReportedByID = &r
 	}
+	if m.ReplayHash != nil {
+		h := *m.ReplayHash
+		c.ReplayHash = &h
+	}
 	if m.EloChanges != nil {
 		c.EloChanges = make(map[int64]int, len(m.EloChanges))
 		for k, v := range m.EloChanges {
@@ -223,6 +314,37 @@ func copyMatch(m *Match) *Match {
 		}
 	}
 	return &c
+}
+
+// pairKey membuat kunci pasangan dua pemain "<minID>:<maxID>" agar
+// pasangan yang sama selalu menghasilkan kunci yang sama tanpa memandang
+// arah requester/addressee.
+func pairKey(playerA, playerB int64) string {
+	if playerA < playerB {
+		return fmt.Sprintf("%d:%d", playerA, playerB)
+	}
+	return fmt.Sprintf("%d:%d", playerB, playerA)
+}
+
+// copyFriendship membuat salinan baris pertemanan.
+func copyFriendship(f *Friendship) *Friendship {
+	if f == nil {
+		return nil
+	}
+	c := *f
+	return &c
+}
+
+// validasiTransisiFriendship memastikan hanya transisi
+// pending -> accepted|declined yang dilakukan.
+func validasiTransisiFriendship(statusSekarang, statusBaru string) error {
+	if statusSekarang != FriendshipPending {
+		return ErrInvalidFriendshipTransition
+	}
+	if statusBaru != FriendshipAccepted && statusBaru != FriendshipDeclined {
+		return ErrInvalidFriendshipTransition
+	}
+	return nil
 }
 
 // copyHistory membuat salinan baris riwayat.
