@@ -15,12 +15,34 @@ var _peer_to_slot: Dictionary = {}
 ## Pemetaan slot pemain (1 atau 2) -> peer_id.
 var _slot_to_peer: Dictionary = {}
 
+## Token reconnect terkini per slot (1 atau 2) -> token. Diisi
+## issue_token() untuk peer yang sedang menempati slot.
+var token_by_slot: Dictionary = {}
+
+## Token reconnect terkini per peer_id -> token.
+var token_by_peer: Dictionary = {}
+
+## Token lama yang DICADANGKAN per slot setelah reserve_disconnect():
+## slotnya kosong tetapi pemilik lamanya dapat mengklaim ulang slot
+## dengan token ini (matches_reserved_token()) selama reservasi
+## belum dibersihkan (clear_reserved()) atau diambil pendatang baru
+## lewat join() yang menghapus reservasi slot tersebut.
+var reserved_token_by_slot: Dictionary = {}
+
+## Penghitung token per instance lobby (deterministik dalam satu
+## proses); naik pada setiap issue_token() yang berhasil.
+var _token_counter: int = 0
+
 
 ## Daftarkan peer_id ke slot bebas terendah (1 lalu 2).
 ## Mengembalikan 1 atau 2 bila mendapat slot, 0 bila peer_id tidak
 ## sah (<= 0), atau 0 bila lobby sudah penuh. Join ulang dengan
 ## peer_id yang sudah terdaftar bersifat idempotent: slot yang sama
-## dikembalikan dan tidak ada slot baru yang terpakai.
+## dikembalikan dan tidak ada slot baru yang terpakai. Bila slot
+## bebas yang diambil masih memiliki token cadangan dari
+## reserve_disconnect(), reservasi itu dihapus: pendatang baru
+## menggantikan pemilik lama (token barunya diterbitkan server
+## lewat issue_token(), bukan token cadangan lama).
 func join(peer_id: int) -> int:
 	if peer_id <= 0:
 		return 0
@@ -33,19 +55,88 @@ func join(peer_id: int) -> int:
 		slot = 2
 	else:
 		return 0
+	reserved_token_by_slot.erase(slot)
+	token_by_slot.erase(slot)
 	_peer_to_slot[peer_id] = slot
 	_slot_to_peer[slot] = peer_id
 	return slot
 
 
-## Lepaskan slot milik peer_id. Peer yang tidak terdaftar diabaikan
-## tanpa mengubah apa pun, sehingga disconnect ganda aman.
+## Lepaskan slot milik peer_id sepenuhnya (tanpa reservasi token:
+## token peer dan cadangan slotnya ikut dibersihkan). Peer yang
+## tidak terdaftar diabaikan tanpa mengubah apa pun, sehingga
+## disconnect ganda aman. Reservasi token hanya dibuat lewat
+## reserve_disconnect(), bukan lewat leave().
 func leave(peer_id: int) -> void:
 	if not _peer_to_slot.has(peer_id):
 		return
 	var slot := int(_peer_to_slot[peer_id])
 	_peer_to_slot.erase(peer_id)
 	_slot_to_peer.erase(slot)
+	token_by_peer.erase(peer_id)
+	token_by_slot.erase(slot)
+	reserved_token_by_slot.erase(slot)
+
+
+## Terbitkan token reconnect baru untuk peer yang sudah terdaftar
+## di lobby: token berbentuk "slot<slot>-<counter>" dengan counter
+## naik per instance lobby (deterministik dalam satu proses),
+## disimpan di token_by_slot[slot] dan token_by_peer[peer_id].
+## Peer yang tidak terdaftar mendapat "" dan tidak ada state yang
+## berubah. Pemakaian: server menerbitkan token ini saat peer
+## mendapat slot dan mengirimkannya ke klien untuk disimpan dan
+## diserahkan kembali saat reconnect.
+func issue_token(peer_id: int) -> String:
+	var slot := player_of(peer_id)
+	if slot == 0:
+		return ""
+	_token_counter += 1
+	var token := "slot%d-%d" % [slot, _token_counter]
+	token_by_slot[slot] = token
+	token_by_peer[peer_id] = token
+	return token
+
+
+## Cadangkan slot peer yang pergi di tengah pertandingan: peer
+## dilepas dari pemetaan (player_of(peer) menjadi 0, peer_of(slot)
+## menjadi 0) tetapi token terakhirnya disimpan di
+## reserved_token_by_slot[slot] agar pemilik lama dapat mengklaim
+## ulang slot itu dengan token yang sama. Peer yang tidak
+## terdaftar diabaikan tanpa mengubah apa pun. Bila peer belum
+## pernah diterbitkan token, tidak ada reservasi yang dibuat.
+func reserve_disconnect(peer_id: int) -> void:
+	if not _peer_to_slot.has(peer_id):
+		return
+	var slot := int(_peer_to_slot[peer_id])
+	var token := str(token_by_peer.get(peer_id, token_by_slot.get(slot, "")))
+	_peer_to_slot.erase(peer_id)
+	_slot_to_peer.erase(slot)
+	token_by_peer.erase(peer_id)
+	token_by_slot.erase(slot)
+	if token != "":
+		reserved_token_by_slot[slot] = token
+	else:
+		reserved_token_by_slot.erase(slot)
+
+
+## True bila token cocok persis dengan token cadangan pada slot
+## (1 atau 2). Token kosong, slot di luar 1/2, dan slot tanpa
+## reservasi selalu false.
+func matches_reserved_token(slot: int, token: String) -> bool:
+	if slot != 1 and slot != 2:
+		return false
+	if token == "":
+		return false
+	return str(reserved_token_by_slot.get(slot, "")) == token
+
+
+## Hapus reservasi token pada slot (dipakai sesudah reclaim yang
+## cocok maupun saat slot diisi pendatang baru). Token terkini
+## penghuni slot (token_by_slot/token_by_peer) tidak disentuh,
+## sehingga token kandidat baru penghuni slot tetap berlaku dan
+## dapat dicadangkan lewat reserve_disconnect() berikutnya.
+func clear_reserved(slot: int) -> void:
+	reserved_token_by_slot.erase(slot)
 
 
 ## Slot pemain milik peer_id, atau 0 bila tidak terdaftar.
@@ -70,7 +161,12 @@ func both_connected() -> bool:
 	return is_full()
 
 
-## Kosongkan semua pemetaan peer/slot.
+## Kosongkan semua pemetaan peer/slot beserta token dan reservasi
+## tokennya. Penghitung token TIDAK di-reset (tetap naik per
+## instance lobby) agar token lama tidak diterbitkan ulang.
 func reset() -> void:
 	_peer_to_slot.clear()
 	_slot_to_peer.clear()
+	token_by_slot.clear()
+	token_by_peer.clear()
+	reserved_token_by_slot.clear()

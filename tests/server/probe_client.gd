@@ -13,12 +13,48 @@ extends Node
 ## Alur peran p1: slot harus 1 -> match_started berisi 16 bola -> kirim
 ## satu break -> shot_resolved berisi 16 bola, `result` punya kunci
 ## foul/next_player, dan posisi bola cue berubah (break di server).
-## Peran p2 (OPENCUE_ROLE=p2): slot harus 2, match_started dicatat lalu
-## menunggu shot_resolved broadcast yang sama tanpa menembak.
+## Peran p2 (OPENCUE_ROLE=p2): slot harus 2, lalu segera setelah
+## match_started mengirim satu tembakan ilegal (bukan gilirannya).
+## Server harus menolaknya lewat error_notice -> sinyal server_error;
+## probe mencatat _got_error=true (BUKAN gagal) dan hanya berhasil pada
+## shot_resolved broadcast dari break P1 bila _got_error sudah true
+## sebelum shot_resolved itu tiba. Tanpa koordinasi, urutan RPC balapan:
+## break P1 bisa diproses server lebih dulu dan mengubah giliran ke
+## P2 (next_player=2 sesudah break), sehingga tembakan P2 yang tadinya
+## ilegal-bukan-giliran menjadi legal. Karena itu runner dapat memasang
+## OPENCUE_PROBE_SIGNAL_FILE: P1 menunggu berkas tanda itu ditulis P2
+## sesudah server_error diterima, barulah P1 mengirim break. Tanpa env
+## itu P1 tetap mengirim break langsung seperti perilaku semula.
+## Peran bad (OPENCUE_ROLE=bad): klien ketiga sesudah lobby penuh;
+## berhasil bila slot_assigned==0 ATAU server_error penolakan lobby
+## penuh diterima, gagal bila mendapat slot >0 atau match_started.
+## Temuan wire: di server, slot_assigned(0) dikirim lalu peer segera
+## diputus, sehingga RPC itu best-effort dan pada praktiknya bisa
+## hilang; bad lalu hanya menerima disconnected_from_server sesudah
+## connected_to_server tanpa pernah mendapat slot/match_started.
+## Bentuk terakhir ini diterima sebagai penolakan dengan alasan
+## tersendiri yang eksplisit di log (disconnected_tanpa_slot), bukan
+## disamarkan sebagai slot_assigned(0).
+##
+## Reconnect (best effort, hanya peran p2): bila dukungan token di
+## klien sudah ada (var reconnect_token + sinyal match_state), sesudah
+## shot_resolved sukses probe TIDAK langsung quit: ia memutuskan
+## koneksi, menyambung ulang dengan token yang sama, dan mengharapkan
+## match_state berisi snapshot state dengan 16 bola sebagai syarat
+## sukses; match_started restart yang mungkin ikut disiarkan server
+## saat reclaim join hanya dicatat, tidak dihitung sukses. Nilai
+## token tidak pernah dicetak ke log. Agar join ulang
+## P2 mengklaim slot 2 cadangannya (bukan slot bebas terendah sesudah
+## P1 quit), P1 ditahan tetap terhubung sesudah shot_resolved sukses
+## bila runner memasang OPENCUE_PROBE_RELEASE_FILE; P2 menulis berkas
+## itu sesudah match_state/fail-akhirnya. Bila token/sinyal
+## itu belum ada, probe mencetak PROBE_RECONNECT_BLOCKED dengan
+## alasannya dan tetap berhasil untuk jalur break/inti (exit 0),
+## supaya runner lama tetap hijau; kegagalan reconnect sesudah
+## infrastruktur token dinyatakan ada tetap exit 1 lewat timeout.
 ## Lihat tools/run-loopback-test.sh.
 ##
-## Keterbatasan yang disengaja: jalur place/disconnect tidak dicakup
-## probe ini. Peran p2 bersifat pasif (tidak menembak).
+## Keterbatasan yang disengaja: jalur place tidak dicakup probe ini.
 
 var _client: MultiplayerClient
 var _stage: String = "mulai"
@@ -29,22 +65,49 @@ var _has_initial_cue_pos: bool = false
 var _initial_cue_pos: Vector2 = Vector2.ZERO
 var _shot_sent: bool = false
 var _role: String = "p1"
-var _expected_slot: int = 1
+var _expected_slot: int = 0
+# Bukti negatif peran p2: server_error atas tembakan ilegalnya.
+var _got_error: bool = false
+var _last_server_error: String = ""
+var _illegal_sent: bool = false
+# Koordinasi deterministik P1<->P2 lewat berkas tanda (diatur runner).
+var _signal_file: String = ""
+var _release_file: String = ""
+var _holding_after_shot: bool = false
+var _pending_success_message: String = ""
+var _waiting_for_p2_illegal: bool = false
+# Token reconnect (nilai tidak pernah dicetak) dan kapabilitas klien.
+var _slot_token: Variant = null
+var _has_token_var: bool = false
+var _has_match_state_signal: bool = false
+var _reconnect_in_progress: bool = false
+var _reconnect_disconnect_wait: int = 0
+var _reconnect_at_msec: int = 0
+var _reconnect_blocked_reason: String = ""
 
 
 func _ready() -> void:
 	_role = OS.get_environment("OPENCUE_ROLE").strip_edges()
 	if _role == "p2":
 		_expected_slot = 2
+	elif _role == "bad":
+		_expected_slot = 0
 	elif _role == "" or _role == "p1":
 		_role = "p1"
+		_expected_slot = 1
 	else:
-		_fail("OPENCUE_ROLE tidak sah: '%s' (harap p1 atau p2)" % _role)
+		_fail("OPENCUE_ROLE tidak sah: '%s' (harap p1, p2, atau bad)" % _role)
 		return
-	print("PROBE_MULAI tahap=%s peran=%s slot_diharapkan=%d" % [_stage, _role, _expected_slot])
+	_signal_file = OS.get_environment("OPENCUE_PROBE_SIGNAL_FILE").strip_edges()
+	_release_file = OS.get_environment("OPENCUE_PROBE_RELEASE_FILE").strip_edges()
+	print("PROBE_MULAI tahap=%s peran=%s slot_diharapkan=%d berkas_tanda_terpasang=%s berkas_rilis_terpasang=%s" % [_stage, _role, _expected_slot, str(_signal_file != ""), str(_release_file != "")])
 
 	_client = MultiplayerClient.new()
 	add_child(_client)
+	_has_token_var = _object_has_property(_client, "reconnect_token")
+	_has_match_state_signal = _object_has_signal(_client, "match_state")
+	print("PROBE_KAPABILITAS_KLIEN reconnect_token_var=%s sinyal_match_state=%s"
+			% [str(_has_token_var), str(_has_match_state_signal)])
 
 	if not _connect_all_signals():
 		return
@@ -71,11 +134,40 @@ func _process(_delta: float) -> void:
 	if _finished:
 		return
 	_frames += 1
+	# P1 menunggu konfirmasi server bahwa tembakan ilegal P2 sudah
+	# ditolak (berkas tanda dari runner), agar urutan RPC di server
+	# deterministik: ilegal P2 diproses sebelum break P1.
+	if _waiting_for_p2_illegal and _signal_file != "" \
+			and FileAccess.file_exists(_signal_file):
+		_waiting_for_p2_illegal = false
+		print("PROBE_P1_ILLEGAL_P2_TERKONFIRMASI berkas_tanda=%s" % _signal_file)
+		_send_break()
+		if _finished:
+			return
+	# P1 yang ditahan sesudah shot_resolved sukses: tetap terhubung
+	# (menempati slot 1) sampai reconnect P2 selesai, agar join ulang
+	# P2 mengklaim slot 2 cadangannya, bukan slot bebas terendah.
+	if _holding_after_shot and _release_file != "" \
+			and FileAccess.file_exists(_release_file):
+		_holding_after_shot = false
+		_stage = "selesai"
+		print("PROBE_P1_RILIS reconnect_p2_selesai")
+		_succeed(_pending_success_message)
+		return
+	# Reconnect p2: jeda berbasis waktu sesudah disconnect_client()
+	# sebelum connect_to_server ulang, agar peer lama sempat
+	# tertutup dan diproses server (reserve_disconnect) lebih dulu.
+	if _reconnect_in_progress and _reconnect_disconnect_wait > 0 \
+			and Time.get_ticks_msec() >= _reconnect_at_msec:
+		_reconnect_disconnect_wait = 0
+		_do_reconnect_connect()
+		if _finished:
+			return
 	# Timeout mandiri: >3600 frame proses (~60 detik pada 60 fps) tanpa
 	# penyelesaian berarti tahap yang sedang ditunggu tidak pernah tiba.
 	if _frames > 3600:
 		print("PROBE_TIMEOUT tahap=%s frame=%d slot=%d" % [_stage, _frames, _player])
-		_fail("timeout mandiri: 3600 frame terlampaui pada tahap '%s' (slot=%d, tembakan_terkirim=%s)" % [_stage, _player, str(_shot_sent)])
+		_fail("timeout mandiri: 3600 frame terlampaui pada tahap '%s' (slot=%d, tembakan_terkirim=%s, ilegal_p2=%s, got_error=%s, reconnect=%s)" % [_stage, _player, str(_shot_sent), str(_illegal_sent), str(_got_error), str(_reconnect_in_progress)])
 
 
 func _probe_port() -> int:
@@ -87,6 +179,107 @@ func _probe_port() -> int:
 		_fail("nilai OPENCUE_PORT tidak sah: '%s'" % raw)
 		return -1
 	return port
+
+
+## True bila objek punya properti bernama itu (mis. reconnect_token
+## yang mungkin baru ditambahkan klien pada sprint ini).
+func _object_has_property(obj: Object, prop_name: String) -> bool:
+	for prop in obj.get_property_list():
+		if str(prop.get("name", "")) == prop_name:
+			return true
+	return false
+
+
+## True bila objek punya sinyal bernama itu (mis. match_state).
+func _object_has_signal(obj: Object, name: String) -> bool:
+	for sig in obj.get_signal_list():
+		if str(sig.get("name", "")) == name:
+			return true
+	return false
+
+
+## Simpan token dari slot_assigned(player, token) bila ada, dan
+## cerminkan ke var reconnect_token klien bila var itu ada. Nilai
+## token sendiri TIDAK pernah dicetak (hanya ada/panjangnya).
+func _capture_token(token: Variant) -> void:
+	if token == null or str(token) == "":
+		return
+	_slot_token = token
+	if _has_token_var:
+		_client.set("reconnect_token", token)
+	print("PROBE_TOKEN_DITERIMA token_ada=true panjang=%d reconnect_token_var=%s"
+			% [str(token).length(), str(_has_token_var)])
+
+
+## Token yang bisa dipakai reconnect, dari argumen slot_assigned
+## atau dari var reconnect_token klien, sebagai teks ("" bila tak ada).
+func _token_text() -> String:
+	if _slot_token != null and str(_slot_token) != "":
+		return str(_slot_token)
+	if _has_token_var:
+		var value: Variant = _client.get("reconnect_token")
+		if value != null:
+			return str(value)
+	return ""
+
+
+## Ambil daftar bola dari muatan match_state yang bentuk akhirnya
+## mengikuti implementasi klien/server sprint ini: Array langsung,
+## Dictionary dengan kunci balls/snapshot/balls_data, atau String
+## JSON dari keduanya. Mengembalikan [] bila tidak terbaca.
+func _extract_balls(state: Variant) -> Array:
+	if state is Array:
+		return state
+	if state is Dictionary:
+		var d: Dictionary = state
+		for key in ["balls", "snapshot", "balls_data", "snapshot_balls_data"]:
+			if d.has(key) and d[key] is Array:
+				return d[key]
+		return []
+	if state is String and str(state) != "":
+		var parsed: Variant = JSON.parse_string(str(state))
+		if parsed != null:
+			return _extract_balls(parsed)
+	return []
+
+
+## True bila pesan server_error berbunyi penolakan lobby penuh
+## (untuk peran bad), bukan error lokal lain seperti gagal hubung.
+func _is_lobby_rejection_message(message: String) -> bool:
+	var lower := message.to_lower()
+	for kata in ["lobby", "penuh", "slot 0", "ditolak", "tidak tersedia", "kapasitas"]:
+		if lower.contains(kata):
+			return true
+	return false
+
+
+## Tulis berkas tanda koordinasi untuk P1 (hanya bila runner
+## memasang OPENCUE_PROBE_SIGNAL_FILE).
+func _write_signal_file() -> void:
+	if _signal_file == "":
+		return
+	var file := FileAccess.open(_signal_file, FileAccess.WRITE)
+	if file == null:
+		print("PROBE_TANDA_GAGAL berkas=%s error=%d" % [_signal_file, FileAccess.get_open_error()])
+		return
+	file.store_string("illegal_p2_ditolak\n")
+	file.close()
+	print("PROBE_P2_TANDA_DITULIS berkas=%s" % _signal_file)
+
+
+## Tulis berkas rilis untuk P1 yang ditahan (hanya bila runner
+## memasang OPENCUE_PROBE_RELEASE_FILE); dipanggil P2 sesudah
+## shot_resolved/match_state/fail apa pun pada tahap akhirnya.
+func _write_release_file() -> void:
+	if _release_file == "":
+		return
+	var file := FileAccess.open(_release_file, FileAccess.WRITE)
+	if file == null:
+		print("PROBE_RILIS_GAGAL berkas=%s error=%d" % [_release_file, FileAccess.get_open_error()])
+		return
+	file.store_string("reconnect_p2_selesai\n")
+	file.close()
+	print("PROBE_P2_RILIS_DITULIS berkas=%s" % _release_file)
 
 
 func _connect_one(signal_name: String, callable: Callable) -> bool:
@@ -112,6 +305,14 @@ func _connect_all_signals() -> bool:
 	ok = _connect_one("place_resolved", _on_place_resolved) and ok
 	ok = _connect_one("opponent_gone", _on_opponent_gone) and ok
 	ok = _connect_one("server_error", _on_server_error) and ok
+	# Opsional: sinyal match_state hanya untuk reconnect p2. Kegagalan
+	# menghubungkannya berarti infrastruktur reconnect belum memadai
+	# (dicatat BLOCKED), bukan kegagalan jalur break.
+	if _has_match_state_signal:
+		var err: int = _client.connect("match_state", _on_match_state)
+		if err != OK:
+			print("PROBE_MATCH_STATE_CONNECT_GAGAL Error=%d (reconnect dianggap belum memadai)" % err)
+			_has_match_state_signal = false
 	return ok
 
 
@@ -120,6 +321,9 @@ func _fail(reason: String) -> void:
 		return
 	_finished = true
 	print("PROBE_GAGAL tahap=%s alasan=%s" % [_stage, reason])
+	if _role == "p2":
+		# Lepaskan P1 yang ditahan agar tidak ikut hang sesudah P2 gagal.
+		_write_release_file()
 	get_tree().quit(1)
 
 
@@ -134,6 +338,10 @@ func _succeed(message: String) -> void:
 func _on_connected_to_server() -> void:
 	if _finished:
 		return
+	if _reconnect_in_progress:
+		_stage = "reconnect_menunggu_match_state"
+		print("PROBE_RECONNECT_CONNECTED menunggu_match_state")
+		return
 	_stage = "slot_assigned"
 	print("PROBE_CONNECTED tahap=terhubung menunggu_slot")
 
@@ -141,26 +349,69 @@ func _on_connected_to_server() -> void:
 func _on_disconnected_from_server() -> void:
 	if _finished:
 		return
+	if _reconnect_in_progress:
+		# Putus yang disengaja oleh probe sendiri untuk reconnect.
+		print("PROBE_RECONNECT_DISCONNECTED (disconnect disengaja probe)")
+		return
+	if _role == "bad":
+		# Server mengirim slot_assigned(0) lalu segera disconnect_peer;
+		# RPC itu best-effort dan terbukti bisa hilang di wire. Bad yang
+		# sempat connected lalu diputus tanpa slot/match_started telah
+		# ditolak server; catat dengan alasan yang berbeda dari
+		# slot_assigned(0)/server_error agar kehilangan pesan terlihat.
+		_stage = "selesai_bad"
+		print("PROBE_BAD_DISCONNECTED_TANPA_SLOT tahap=disconnected_from_server")
+		_succeed("PROBE_BAD_OK alasan=disconnected_tanpa_slot_sesudah_connected")
+		return
 	_fail("disconnected_from_server diterima sebelum probe selesai")
 
 
-func _on_slot_assigned(player) -> void:
+func _on_slot_assigned(player, token = null) -> void:
 	if _finished:
 		return
 	var slot := int(player)
-	print("PROBE_SLOT player=%s my_player=%s"
-			% [str(player), str(_client.get("my_player"))])
+	var token_ada := token != null and str(token) != ""
+	if _role == "bad":
+		print("PROBE_BAD_SLOT player=%s token_arg_sinyal=%s" % [str(player), str(token_ada)])
+		if slot == 0:
+			_stage = "selesai_bad"
+			_succeed("PROBE_BAD_OK alasan=slot_assigned_0")
+			return
+		_fail("klien ketiga (bad) mendapat slot %d; harus ditolak (slot 0)" % slot)
+		return
+	print("PROBE_SLOT player=%s my_player=%s token_arg_sinyal=%s token_di_var=%s"
+			% [str(player), str(_client.get("my_player")), str(token_ada), str(_token_text() != "")])
 	if slot != _expected_slot:
 		_fail("slot_assigned harus %d untuk peran %s, diterima %s"
 				% [_expected_slot, _role, str(player)])
 		return
 	_player = slot
+	_capture_token(token)
+	if _reconnect_in_progress:
+		_stage = "reconnect_menunggu_match_state"
+		print("PROBE_RECONNECT_SLOT_OK player=%d menunggu_match_state" % slot)
+		return
 	_stage = "match_started"
 	print("PROBE_SLOT_OK player=%d menunggu_match_started" % slot)
 
 
 func _on_match_started(snapshot) -> void:
 	if _finished:
+		return
+	if _holding_after_shot:
+		# P1 ditahan sesudah break; match_started ini adalah restart
+		# pertandingan dari join ulang P2, bukan match baru untuk P1.
+		print("PROBE_P1_MATCH_STARTED_SAAT_TAHAN (dicatat, diabaikan)")
+		return
+	if _reconnect_in_progress:
+		# Server terkini juga me-broadcast match_started restart
+		# saat peer reclaim join (lobby penuh kembali). Itu dicatat
+		# apa adanya, tetapi TIDAK dihitung sukses: syarat sukses
+		# reconnect tetap match_state yang berisi state v2.
+		print("PROBE_RECONNECT_MATCH_STARTED_BARU (dicatat, tetap menunggu match_state)")
+		return
+	if _role == "bad":
+		_fail("bad menerima match_started; klien ketiga harus ditolak sebelum pertandingan dimulai untuknya")
 		return
 	if _player != _expected_slot:
 		_fail("match_started diterima sebelum slot_assigned=%d (slot saat ini=%d)"
@@ -185,8 +436,39 @@ func _on_match_started(snapshot) -> void:
 			% [balls.size(), str(_initial_cue_pos)])
 
 	if _role == "p2":
-		_stage = "shot_resolved"
-		print("PROBE_P2_MENUNGGU_SHOT_RESOLVED")
+		if _illegal_sent:
+			_fail("match_started diterima dua kali pada peran p2; tembakan ilegal sudah pernah dikirim")
+			return
+		# Tembakan ilegal yang disengaja: sekarang giliran P1 (break),
+		# jadi server harus menolaknya. Parameternya sendiri sah
+		# (arah kanan, speed 6.0) sehingga penolakan yang diuji murni
+		# gerbang giliran server, bukan validasi parameter sesi.
+		_illegal_sent = true
+		_stage = "illegal_p2_menunggu_error_dan_shot_resolved"
+		print("PROBE_P2_ILLEGAL_KIRIM alasan=bukan_giliran direction=%s speed=6.0 offset=%s"
+				% [str(Vector2.RIGHT), str(Vector2.ZERO)])
+		if not _client.has_method("send_shot"):
+			_fail("MultiplayerClient tidak punya fungsi send_shot()")
+			return
+		_client.send_shot(Vector2.RIGHT, 6.0, Vector2.ZERO)
+		print("PROBE_P2_ILLEGAL_TERKIRIM menunggu_server_error_lalu_shot_resolved_break_p1")
+		return
+	# Peran p1: bila runner memasang berkas tanda, tunggu sampai
+	# penolakan ilegal P2 terkonfirmasi server_error di sisi P2,
+	# supaya break ini tidak membalik giliran sebelum ilegal P2
+	# sempat diproses server (lihat catatan header).
+	if _signal_file != "" and not FileAccess.file_exists(_signal_file):
+		_waiting_for_p2_illegal = true
+		_stage = "menunggu_illegal_p2_terkonfirmasi_server"
+		print("PROBE_P1_MENUNGGU_ILLEGAL_P2 berkas_tanda=%s" % _signal_file)
+		return
+	_send_break()
+
+
+## Kirim break P1. Dipakai langsung dari match_started, atau dari
+## _process sesudah penolakan ilegal P2 terkonfirmasi (berkas tanda).
+func _send_break() -> void:
+	if _finished:
 		return
 	if _shot_sent:
 		_fail("match_started diterima dua kali; tembakan break sudah pernah dikirim")
@@ -244,8 +526,115 @@ func _on_shot_resolved(snapshot, result, shooter) -> void:
 		_fail("posisi bola cue tidak berubah setelah break (awal=%s akhir=%s jarak=%f); break tampaknya tidak terjadi di server" % [str(_initial_cue_pos), str(cue_final), moved])
 		return
 
+	if _role == "p2":
+		if not _got_error:
+			_fail("shot_resolved break P1 diterima sebelum server_error atas tembakan ilegal P2 (_got_error=false); penolakan tembakan ilegal belum terbukti")
+			return
+		print("PROBE_P2_ERROR_SEBELUM_SHOT_RESOLVED pesan_error=%s" % _last_server_error)
+		# Sesudah shot_resolved sukses: coba reconnect bila token
+		# memadai; bila tidak, nyatakan BLOCKED tetapi jalur inti
+		# (illegal ditolak + break diterima) tetap exit 0.
+		if _try_start_reconnect():
+			return
+		_stage = "selesai"
+		_write_release_file()
+		_succeed("PROBE_OK slot=%d jumlah_bola_awal=16 jumlah_bola_akhir=%d shooter=%s foul=%s next_player=%s cue_awal=%s cue_akhir=%s cue_bergeser=%f illegal_p2_ditolak=true got_error=true reconnect=BLOCKED alasan_blocked=%s" % [_player, balls.size(), str(shooter), str(res.get("foul")), str(res.get("next_player")), str(_initial_cue_pos), str(cue_final), moved, _reconnect_blocked_reason])
+		return
+
+	if _role == "p1" and _release_file != "":
+		# Tahan quit: tetap menempati slot 1 sampai reconnect P2
+		# selesai (ditulis P2 ke berkas rilis), supaya join ulang P2
+		# mengklaim slot 2 cadangannya lewat token, bukan slot 1.
+		_holding_after_shot = true
+		_pending_success_message = "PROBE_OK slot=%d jumlah_bola_awal=16 jumlah_bola_akhir=%d shooter=%s foul=%s next_player=%s cue_awal=%s cue_akhir=%s cue_bergeser=%f ditahan_untuk_reconnect_p2=true" % [_player, balls.size(), str(shooter), str(res.get("foul")), str(res.get("next_player")), str(_initial_cue_pos), str(cue_final), moved]
+		_stage = "tahan_p1_sampai_reconnect_p2_selesai"
+		print("PROBE_P1_OK_TAHAN menunggu_reconnect_p2 berkas_rilis=%s" % _release_file)
+		return
+
 	_stage = "selesai"
 	_succeed("PROBE_OK slot=%d jumlah_bola_awal=16 jumlah_bola_akhir=%d shooter=%s foul=%s next_player=%s cue_awal=%s cue_akhir=%s cue_bergeser=%f" % [_player, balls.size(), str(shooter), str(res.get("foul")), str(res.get("next_player")), str(_initial_cue_pos), str(cue_final), moved])
+
+
+## Mulai reconnect p2 bila infrastrukturnya memadai; bila tidak,
+## catat alasannya di _reconnect_blocked_reason dan kembalikan false
+## (probe lalu berhasil untuk jalur inti). Infrastruktur memadai
+## berarti: sinyal match_state ada di klien, var reconnect_token
+## ada, dan token dari slot_assigned (atau var itu) tidak kosong.
+func _try_start_reconnect() -> bool:
+	var blockers: Array[String] = []
+	if not _has_match_state_signal:
+		blockers.append("sinyal match_state tidak ada di MultiplayerClient")
+	if not _has_token_var:
+		blockers.append("var reconnect_token tidak ada di MultiplayerClient")
+	if _token_text() == "":
+		blockers.append("token slot tidak tersedia (slot_assigned tanpa token dan reconnect_token kosong)")
+	if not blockers.is_empty():
+		_reconnect_blocked_reason = "; ".join(blockers)
+		print("PROBE_RECONNECT_BLOCKED alasan=%s" % _reconnect_blocked_reason)
+		return false
+	_reconnect_in_progress = true
+	_reconnect_disconnect_wait = 1
+	_reconnect_at_msec = Time.get_ticks_msec() + 500
+	_stage = "reconnect_disconnect"
+	print("PROBE_RECONNECT_MULAI token_ada=true reconnect_token_var=true sinyal_match_state=true")
+	if _has_token_var:
+		_client.set("reconnect_token", _slot_token if _slot_token != null else _token_text())
+	_client.disconnect_client()
+	print("PROBE_RECONNECT_DISCONNECT_TERKIRIM menunggu_jeda_lalu_connect_ulang")
+	return true
+
+
+## Sambung ulang setelah jeda disconnect (dipanggil dari _process).
+func _do_reconnect_connect() -> void:
+	if _finished:
+		return
+	var port := _probe_port()
+	if port < 0:
+		return
+	_stage = "reconnect_connect"
+	if _has_token_var:
+		_client.set("reconnect_token", _slot_token if _slot_token != null else _token_text())
+	print("PROBE_RECONNECT_CONNECT address=127.0.0.1 port=%d" % port)
+	if not _client.has_method("connect_to_server"):
+		_fail("MultiplayerClient tidak punya fungsi connect_to_server() untuk reconnect")
+		return
+	var err: int = int(_client.connect_to_server("127.0.0.1", port))
+	if err != OK:
+		_fail("reconnect connect_to_server(127.0.0.1, %d) gagal dengan Error=%d" % [port, err])
+		return
+	_stage = "reconnect_menunggu_match_state"
+	print("PROBE_RECONNECT_CONNECT_OK menunggu_match_state")
+
+
+## Penerima sinyal match_state klien. Hanya bermakna pada reconnect
+## p2: muatannya harus snapshot state berisi tepat 16 bola.
+func _on_match_state(state = null) -> void:
+	if _finished:
+		return
+	if not _reconnect_in_progress:
+		print("PROBE_MATCH_STATE_TAK_TERDUGA di luar tahap reconnect (diabaikan)")
+		return
+	var balls := _extract_balls(state)
+	if balls.size() != 16:
+		var detail := "tipe=%s" % typeof(state)
+		if state is Dictionary:
+			detail += " kunci=%s" % str((state as Dictionary).keys())
+		_fail("match_state reconnect harus berisi 16 bola, terbaca %d (%s)" % [balls.size(), detail])
+		return
+	var cue_state := _cue_position(balls)
+	var cue_state_text := str(cue_state[1]) if bool(cue_state[0]) else "tak_terbaca"
+	var version_text := "?"
+	var shot_index_text := "?"
+	if state is Dictionary:
+		var state_dict: Dictionary = state
+		version_text = str(state_dict.get("version", "?"))
+		shot_index_text = str(state_dict.get("shot_index", "?"))
+	# cue/version/shot_index dicatat sebagai diagnostik isi state
+	# (bukan syarat lulus tambahan selain 16 bola di atas).
+	print("PROBE_RECONNECT_MATCH_STATE jumlah_bola=%d cue=%s version=%s shot_index=%s" % [balls.size(), cue_state_text, version_text, shot_index_text])
+	_stage = "selesai"
+	_write_release_file()
+	_succeed("PROBE_OK slot=%d illegal_p2_ditolak=true got_error=true reconnect=match_state jumlah_bola_match_state=%d cue_match_state=%s version_match_state=%s shot_index_match_state=%s" % [_player, balls.size(), cue_state_text, version_text, shot_index_text])
 
 
 func _on_place_resolved(ok, error, _snapshot) -> void:
@@ -262,11 +651,52 @@ func _on_place_resolved(ok, error, _snapshot) -> void:
 func _on_opponent_gone() -> void:
 	if _finished:
 		return
+	if _reconnect_in_progress:
+		# Lawan (P1) boleh keluar sesudah shot_resolved sukses; itu
+		# bukan kegagalan reconnect yang sedang berjalan.
+		print("PROBE_RECONNECT_OPPONENT_GONE (dicatat, reconnect tetap menunggu match_state)")
+		return
+	if _holding_after_shot:
+		# P2 putus disengaja untuk reconnect; server memberitahu P1
+		# lewat opponent_left. P1 tetap ditahan menempati slot 1.
+		print("PROBE_P1_OPPONENT_GONE_SAAT_TAHAN (dicatat, tetap menunggu rilis reconnect p2)")
+		return
 	_fail("opponent_gone diterima sebelum probe selesai")
 
 
 func _on_server_error(message) -> void:
-	_fail("server_error: %s" % str(message))
+	if _finished:
+		return
+	var msg := str(message)
+	_last_server_error = msg
+	if _role == "bad":
+		print("PROBE_BAD_SERVER_ERROR pesan=%s" % msg)
+		if _is_lobby_rejection_message(msg):
+			_stage = "selesai_bad"
+			_succeed("PROBE_BAD_OK alasan=server_error_lobby_penuh pesan=%s" % msg)
+			return
+		_fail("bad menerima server_error yang bukan penolakan lobby penuh: %s" % msg)
+		return
+	if _reconnect_in_progress:
+		print("PROBE_RECONNECT_SERVER_ERROR pesan=%s (tetap menunggu match_state sampai timeout)" % msg)
+		return
+	if _role == "p2" and _illegal_sent and not _got_error:
+		# Error lokal "tidak dikirim" berarti tembakan ilegal tidak
+		# pernah sampai ke server; itu bukan bukti penolakan server.
+		if msg.contains("tidak dikirim") or msg.contains("belum terhubung"):
+			_fail("tembakan ilegal p2 tidak terkirim ke server (error lokal): %s" % msg)
+			return
+		_got_error = true
+		_stage = "menunggu_shot_resolved_setelah_illegal_ditolak"
+		print("PROBE_P2_ERROR_DITERIMA pesan=%s" % msg)
+		_write_signal_file()
+		return
+	if _role == "p2" and _illegal_sent and _got_error:
+		# Error tambahan sesudah penolakan ilegal pertama dan sebelum
+		# shot_resolved: catat, jangan gagalkan.
+		print("PROBE_P2_ERROR_TAMBAHAN pesan=%s (diabaikan, menunggu shot_resolved)" % msg)
+		return
+	_fail("server_error: %s" % msg)
 
 
 ## Mengambil posisi bola cue (id 0) dari satu entri snapshot.

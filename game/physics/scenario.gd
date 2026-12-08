@@ -20,6 +20,10 @@ extends RefCounted
 ##     ]
 ##   }
 ## - "balls": id (int) dan position (Vector2) wajib; velocity/spin default nol.
+##   Urutan entri "balls" pada input TIDAK berpengaruh: bola selalu
+##   dipasang ke simulasi terurut naik menurut id (kanonik, ADR 0002),
+##   karena resolusi tabrakan di BilliardsSimulation bersifat sekuensial
+##   per urutan array bola.
 ## - "shots": id bola yang dipukul, direction arah tembakan, speed kecepatan
 ##   awal sesudah pukulan (m/s), offset titik pukul dalam satuan jari-jari
 ##   bola (sesuai BilliardsSimulation.cue_strike). Tembakan diterapkan
@@ -84,12 +88,26 @@ func run() -> Dictionary:
 	var cfg := PhysicsConfig.new()
 	_apply_config_overrides(cfg)
 	var sim := BilliardsSimulation.new(cfg)
+	# Kanonisasi urutan pemasangan bola menurut id naik (ADR 0002:
+	# "Urutan bola kanonik menurut id"), terlepas dari urutan entri
+	# pada data input. Ini perlu karena BilliardsSimulation
+	# menyelesaikan tabrakan bola secara sekuensial per urutan array
+	# `balls`-nya, sehingga urutan sisipan yang berbeda dapat mengubah
+	# hasil untuk input yang secara fisik sama. Kanonisasi dilakukan
+	# di lapis skenario ini (bukan di dalam simulasi); pemakai langsung
+	# BilliardsSimulation tetap bertanggung jawab memasang bola dalam
+	# urutan kanonik. Entri tak valid dilewati persis seperti sebelumnya.
+	var ball_entries: Array = []
 	for entry_variant in _balls_data:
 		if not (entry_variant is Dictionary):
 			continue
 		var entry: Dictionary = entry_variant
 		if not entry.has("id") or not entry.has("position"):
 			continue
+		ball_entries.append(entry)
+	ball_entries.sort_custom(func(a, b): return int(a.get("id", 0)) < int(b.get("id", 0)))
+	for entry_variant in ball_entries:
+		var entry: Dictionary = entry_variant
 		sim.add_ball(
 			int(entry["id"]),
 			_to_vector2(entry["position"], Vector2.ZERO),

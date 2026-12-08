@@ -68,6 +68,8 @@ var _shot_active: bool = false
 var _shot_event_start: int = 0
 var _shot_is_break: bool = false
 var _frame_accumulator: float = 0.0
+var _shot_index: int = 0
+var _canonical_shot: Dictionary = {}
 
 
 func _init(p_config: PhysicsConfig = null) -> void:
@@ -114,6 +116,8 @@ func _frozen_config_copy(source: PhysicsConfig) -> PhysicsConfig:
 ## Restart otoritatif pertandingan: selalu berhasil dan membatalkan
 ## tembakan aktif apa pun (jalur pemulihan kegagalan tembakan).
 ## Pemanggil tidak boleh memakainya sebagai reset biasa di tengah laga.
+## Reset juga mengembalikan _shot_index ke 0 dan mengosongkan
+## _canonical_shot tembakan terakhir.
 func reset_match() -> void:
 	if config == null:
 		config = PhysicsConfig.new()
@@ -138,6 +142,8 @@ func reset_match() -> void:
 	_shot_event_start = 0
 	_shot_is_break = false
 	_frame_accumulator = 0.0
+	_shot_index = 0
+	_canonical_shot = {}
 
 
 ## True bila tembakan berikutnya yang diterima adalah break.
@@ -246,14 +252,35 @@ func begin_shot(params: Dictionary) -> Dictionary:
 	if not sim.all_settled():
 		return _reject("Bola masih bergerak; tembakan ditolak.")
 
-	# Semua validasi lulus. Catat awal irisan event, pukul, lalu
-	# aktifkan tembakan untuk dipajukan pemanggil per langkah.
+	# Semua validasi lulus. Kuantisasi kanonik ke grid tetap (ADR 0002)
+	# sebelum pukulan: direction ternormalisasi dibulatkan per komponen
+	# ke grid 0,0001, speed dan tiap komponen strike_offset ke grid
+	# 0,01. Nilai terkuantisasi inilah yang benar-benar dipukul cue
+	# (sim menormalisasi ulang direction — deterministik dalam satu
+	# build) dan disimpan sebagai _canonical_shot untuk replay/server.
 	var shot_is_break := _next_shot_is_break
 	var event_start := sim.events.size()
-	if not sim.cue_strike(0, direction.normalized(), speed, strike_offset):
-		# Tidak tercapai bila validasi di atas benar; cue_strike tidak
-		# mengubah state pada jalur false ini.
+	var normalized_direction := direction.normalized()
+	# Skalar grid disimpan sebagai float biasa (bukan lewat komponen
+	# Vector2/float32) agar nilai kanonik persis sama dengan nilai
+	# gridnya (mis. 0,73, bukan 0,73000001907349); Vector2 untuk
+	# cue_strike dibangun dari skalar yang sama persis.
+	var canonical_dir_x := _quantize_grid(normalized_direction.x, 10000.0)
+	var canonical_dir_y := _quantize_grid(normalized_direction.y, 10000.0)
+	var canonical_speed := _quantize_grid(speed, 100.0)
+	var canonical_off_x := _quantize_grid(strike_offset.x, 100.0)
+	var canonical_off_y := _quantize_grid(strike_offset.y, 100.0)
+	if not sim.cue_strike(0, Vector2(canonical_dir_x, canonical_dir_y),
+			canonical_speed, Vector2(canonical_off_x, canonical_off_y)):
+		# Hampir tidak tercapai bila validasi di atas benar (mis.
+		# speed positif sangat kecil yang terkuantisasi menjadi 0);
+		# cue_strike tidak mengubah state pada jalur false ini.
 		return _reject("Bola cue tidak dapat dipukul.")
+	_canonical_shot = {
+		"direction": [canonical_dir_x, canonical_dir_y],
+		"speed": canonical_speed,
+		"strike_offset": [canonical_off_x, canonical_off_y],
+	}
 	_shot_event_start = event_start
 	_shot_is_break = shot_is_break
 	_shot_active = true
@@ -262,6 +289,7 @@ func begin_shot(params: Dictionary) -> Dictionary:
 		"ok": true,
 		"is_break": shot_is_break,
 		"config_version": CONFIG_VERSION,
+		"canonical_shot": _canonical_shot.duplicate(true),
 	}
 
 
@@ -357,12 +385,14 @@ func complete_shot() -> Dictionary:
 		_respot_eight()
 	_shot_active = false
 	_frame_accumulator = 0.0
+	_shot_index += 1
 	return {
 		"ok": true,
 		"result": result,
 		"shot_events": shot_events,
 		"is_break": shot_is_break,
 		"config_version": CONFIG_VERSION,
+		"canonical_shot": _canonical_shot.duplicate(true),
 	}
 
 
@@ -541,6 +571,198 @@ func load_snapshot_data(data: Array) -> bool:
 	return true
 
 
+## Snapshot state pertandingan lengkap versi 2 sebagai data polos
+## siap-JSON: bola (snapshot_balls_data()) ditambah seluruh state
+## rules dan flag sesi yang menentukan kelanjutan pertandingan,
+## persis dengan kunci {"version", "config_version", "shot_index",
+## "current_player", "groups_assigned", "group_of",
+## "rules_pocketed", "game_over", "winner",
+## "ball_in_hand_pending", "next_is_break", "balls"}.
+## "group_of" berkunci string "1"/"2" dan "rules_pocketed"
+## berkunci string "1".."15" agar bentuknya stabil melewati JSON.
+## Fungsi ini tidak mengubah sesi.
+func snapshot_state_data() -> Dictionary:
+	var group_data: Dictionary = {"1": "", "2": ""}
+	var pocketed_data: Dictionary = {}
+	for ball_id in range(1, 16):
+		pocketed_data[str(ball_id)] = false
+	if rules != null:
+		group_data["1"] = str(rules.group_of_player.get(1, ""))
+		group_data["2"] = str(rules.group_of_player.get(2, ""))
+		for ball_id in range(1, 16):
+			pocketed_data[str(ball_id)] = bool(
+				rules.pocketed.get(ball_id, false))
+	return {
+		"version": 2,
+		"config_version": CONFIG_VERSION,
+		"shot_index": _shot_index,
+		"current_player": rules.current_player if rules != null else 1,
+		"groups_assigned": rules.groups_assigned if rules != null else false,
+		"group_of": group_data,
+		"rules_pocketed": pocketed_data,
+		"game_over": rules.game_over if rules != null else false,
+		"winner": rules.winner_player if rules != null else 0,
+		"ball_in_hand_pending": _ball_in_hand_pending,
+		"next_is_break": _next_shot_is_break,
+		"balls": snapshot_balls_data(),
+	}
+
+
+## Muat snapshot_state_data() (langsung atau hasil JSON.parse_string
+## atas JSON.stringify-nya) secara ATOMIK dua fase. Fase validasi
+## memeriksa SEMUA syarat tanpa mutasi apa pun: tidak ada tembakan
+## aktif; data Dictionary; version == 2 dan config_version ==
+## CONFIG_VERSION; "balls" tepat 16 entri yang lolos
+## BallState.from_data dengan id unik 0..15 dan semua angka finite
+## (divalidasi ke daftar sementara dulu — load_snapshot_data TIDAK
+## dipanggil sebelum validasi lain lulus); current_player 1/2;
+## groups_assigned bool; "group_of" tepat kunci "1"/"2" bernilai
+## ""/"solid"/"stripe" (kedua grup berbeda {solid, stripe} bila
+## groups_assigned, keduanya "" bila tidak); "rules_pocketed"
+## tepat 15 kunci "1".."15" bernilai bool; game_over bool dan
+## winner bilangan bulat 0..2 yang konsisten (game_over berarti
+## winner 1/2, sebaliknya winner 0); ball_in_hand_pending dan
+## next_is_break bool; shot_index bilangan bulat >= 0. Bidang
+## bilangan bulat menerima float integral hasil JSON (mis. 2.0).
+## Bila satu syarat pun gagal, kembalikan false TANPA mengubah
+## bola, rules, flag, maupun _shot_index sesi. Bila semua valid,
+## terapkan bola ke sim lewat load_snapshot_data(), tulis rules
+## (pocketed int->bool, group_of_player, groups_assigned,
+## current_player, game_over, winner_player), flag pending/break
+## berikutnya, dan _shot_index; _shot_active tetap false.
+func load_state_data(data: Variant) -> bool:
+	if _shot_active:
+		return false
+	if sim == null or rules == null:
+		return false
+	if not (data is Dictionary):
+		return false
+	var state: Dictionary = data
+
+	var version_conv := _state_int_value(state.get("version", null))
+	if not bool(version_conv[0]) or int(version_conv[1]) != 2:
+		return false
+	var config_conv := _state_int_value(
+		state.get("config_version", null))
+	if not bool(config_conv[0]) or int(config_conv[1]) != CONFIG_VERSION:
+		return false
+	var shot_index_conv := _state_int_value(state.get("shot_index", null))
+	if not bool(shot_index_conv[0]) or int(shot_index_conv[1]) < 0:
+		return false
+	var current_conv := _state_int_value(
+		state.get("current_player", null))
+	if not bool(current_conv[0]) \
+			or (int(current_conv[1]) != 1 and int(current_conv[1]) != 2):
+		return false
+	if typeof(state.get("groups_assigned", null)) != TYPE_BOOL:
+		return false
+	var groups_assigned := bool(state["groups_assigned"])
+
+	if typeof(state.get("group_of", null)) != TYPE_DICTIONARY:
+		return false
+	var group_data: Dictionary = state["group_of"]
+	if group_data.size() != 2 or not group_data.has("1") \
+			or not group_data.has("2"):
+		return false
+	if typeof(group_data["1"]) != TYPE_STRING \
+			or typeof(group_data["2"]) != TYPE_STRING:
+		return false
+	var group_1 := str(group_data["1"])
+	var group_2 := str(group_data["2"])
+	for group_value in [group_1, group_2]:
+		if group_value != "" and group_value != "solid" \
+				and group_value != "stripe":
+			return false
+	if groups_assigned:
+		var pair_ok := (group_1 == "solid" and group_2 == "stripe") \
+			or (group_1 == "stripe" and group_2 == "solid")
+		if not pair_ok:
+			return false
+	elif group_1 != "" or group_2 != "":
+		return false
+
+	if typeof(state.get("rules_pocketed", null)) != TYPE_DICTIONARY:
+		return false
+	var pocketed_data: Dictionary = state["rules_pocketed"]
+	if pocketed_data.size() != 15:
+		return false
+	for ball_id in range(1, 16):
+		var pocketed_key := str(ball_id)
+		if not pocketed_data.has(pocketed_key):
+			return false
+		if typeof(pocketed_data[pocketed_key]) != TYPE_BOOL:
+			return false
+
+	if typeof(state.get("game_over", null)) != TYPE_BOOL:
+		return false
+	var game_over := bool(state["game_over"])
+	var winner_conv := _state_int_value(state.get("winner", null))
+	if not bool(winner_conv[0]):
+		return false
+	var winner := int(winner_conv[1])
+	if winner < 0 or winner > 2:
+		return false
+	if game_over:
+		if winner != 1 and winner != 2:
+			return false
+	elif winner != 0:
+		return false
+
+	if typeof(state.get("ball_in_hand_pending", null)) != TYPE_BOOL:
+		return false
+	if typeof(state.get("next_is_break", null)) != TYPE_BOOL:
+		return false
+	# Konsistensi-silang antarfield (audit arsitek): pertandingan yang
+	# sudah selesai tidak mungkin menyisakan ball-in-hand pending, dan
+	# flag break berikutnya hanya benar sebelum tembakan pertama.
+	if game_over and bool(state["ball_in_hand_pending"]):
+		return false
+	var shot_index_again := _state_int_value(state.get("shot_index", null))
+	if bool(state["next_is_break"]) and bool(shot_index_again[0]) \
+			and int(shot_index_again[1]) > 0:
+		return false
+
+	if typeof(state.get("balls", null)) != TYPE_ARRAY:
+		return false
+	var balls_data: Array = state["balls"]
+	if balls_data.size() != 16:
+		return false
+	var parsed_balls: Dictionary = {}
+	for entry_value in balls_data:
+		var ball := BallState.from_data(entry_value)
+		if ball == null:
+			return false
+		if ball.id < 0 or ball.id > 15:
+			return false
+		if parsed_balls.has(ball.id):
+			return false
+		parsed_balls[ball.id] = ball
+	if parsed_balls.size() != 16:
+		return false
+	for ball_id in range(0, 16):
+		if not parsed_balls.has(ball_id) or sim.get_ball(ball_id) == null:
+			return false
+
+	# Semua validasi lulus; baru sekarang muat bola dan rules.
+	if not load_snapshot_data(balls_data):
+		return false
+	var new_pocketed: Dictionary = {}
+	for ball_id in range(1, 16):
+		new_pocketed[ball_id] = bool(pocketed_data[str(ball_id)])
+	rules.pocketed = new_pocketed
+	rules.group_of_player = {1: group_1, 2: group_2}
+	rules.groups_assigned = groups_assigned
+	rules.current_player = int(current_conv[1])
+	rules.game_over = game_over
+	rules.winner_player = winner
+	_ball_in_hand_pending = bool(state["ball_in_hand_pending"])
+	_next_shot_is_break = bool(state["next_is_break"])
+	_shot_index = int(shot_index_conv[1])
+	_frame_accumulator = 0.0
+	_canonical_shot = {}
+	return true
+
+
 ## Ubah Variant menjadi array float tepat expected_size bila semua
 ## elemennya angka finite. Mengembalikan [berhasil, Array[float]].
 func _snapshot_number_array(raw: Variant, expected_size: int) -> Array:
@@ -593,6 +815,30 @@ func _is_finite_number(raw: Variant) -> bool:
 		var v := float(raw)
 		return v == v and absf(v) != INF
 	return false
+
+
+## Nilai bilangan bulat dari Variant untuk field snapshot v2:
+## int langsung, atau float integral finite hasil JSON.parse_string
+## (mis. 2.0) yang dikonversi eksplisit ke int. Bool, string,
+## float non-integral, dan magnitudo di luar rentang aman float
+## (> 2^53) ditolak. Mengembalikan [berhasil, int].
+func _state_int_value(raw: Variant) -> Array:
+	if not _is_finite_number(raw):
+		return [false, 0]
+	var value := float(raw)
+	if value != floorf(value) or absf(value) > 9007199254740991.0:
+		return [false, 0]
+	return [true, int(value)]
+
+
+## Bulatkan value ke grid 1/scale (round(value * scale) / scale)
+## untuk kuantisasi kanonik tembakan ADR 0002; -0,0 dinormalisasi
+## menjadi 0,0 agar representasi kanonik stabil.
+func _quantize_grid(value: float, scale: float) -> float:
+	var quantized := roundf(value * scale) / scale
+	if quantized == 0.0:
+		return 0.0
+	return quantized
 
 
 ## Tempatkan ulang bola 8 (masuk saat break tanpa foul, lihat rules)

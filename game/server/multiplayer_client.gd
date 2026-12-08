@@ -11,24 +11,33 @@ extends Node
 ## QA terpisah memakai kelas ini di prosesnya sendiri.
 ##
 ## Protokol RPC (dikunci bersama server_main.gd):
-##   C->S reliable: client_hello(), submit_shot_rpc(dir_x, dir_y,
+##   C->S reliable: client_hello(token), submit_shot_rpc(dir_x, dir_y,
 ##     speed, off_x, off_y), place_cue_rpc(x, y)
-##   S->C reliable: slot_assigned(player), match_started(snapshot_json),
+##   S->C reliable: slot_assigned(player, token),
+##     match_started(snapshot_json),
 ##     shot_result(snapshot_json, result_json, shooter),
 ##     place_result(ok, error, snapshot_json), opponent_left(),
-##     error_notice(message)
+##     match_state(state_json), error_notice(message)
 ## Snapshot JSON adalah array 16 dict
 ## {"id", "p": [x, y], "v": [x, y], "s": [sx, sy, sz], "a", "pocketed"}.
+## match_state adalah snapshot state v2 JSON dari server (kunci
+## antara lain version/config_version/shot_index/current_player/
+## groups_assigned/group_of/rules_pocketed/game_over/winner/
+## ball_in_hand_pending/next_is_break/balls) untuk sinkronisasi
+## ulang saat reconnect; token dari slot_assigned disimpan di
+## reconnect_token dan dikirim lagi lewat client_hello(token).
 ##
-## CATATAN NAMA SINYAL/RPC: slot_assigned dan match_started adalah
-## nama fungsi penerima RPC persis seperti protokol, sekaligus
-## diminta sebagai nama sinyal. GDScript menolak fungsi dan sinyal
-## deklaratif dengan nama sama dalam satu kelas, jadi kedua sinyal
-## itu didaftarkan sebagai user signal lewat add_user_signal() di
-## _init() dan di-emit lewat emit_signal(). Pemanggil menghubungkan
-## keduanya dengan bentuk string:
+## CATATAN NAMA SINYAL/RPC: slot_assigned, match_started, dan
+## match_state adalah nama fungsi penerima RPC persis seperti
+## protokol, sekaligus diminta sebagai nama sinyal. GDScript
+## menolak fungsi dan sinyal deklaratif dengan nama sama dalam
+## satu kelas, jadi ketiga sinyal itu didaftarkan sebagai user
+## signal lewat add_user_signal() di _init() dan di-emit lewat
+## emit_signal(). Pemanggil menghubungkan ketiganya dengan
+## bentuk string:
 ##   client.connect("slot_assigned", _on_slot_assigned)
 ##   client.connect("match_started", _on_match_started)
+##   client.connect("match_state", _on_match_state)
 ## Bentuk properti client.slot_assigned.connect(...) TIDAK bekerja
 ## karena nama itu ter-resolve ke fungsi RPC-nya. Sinyal lain
 ## (connected_to_server, disconnected_from_server, shot_resolved,
@@ -48,7 +57,8 @@ extends Node
 ## instance kelas ini di dalam tree.
 
 ## Sinyal deklaratif biasa (lihat catatan nama di atas soal
-## slot_assigned dan match_started yang menjadi user signal).
+## slot_assigned, match_started, dan match_state yang menjadi
+## user signal).
 signal connected_to_server
 signal disconnected_from_server
 signal shot_resolved(snapshot: Array, result: Dictionary, shooter: int)
@@ -66,16 +76,28 @@ const SERVER_NODE_NAME := "ServerMain"
 ## slot_assigned untuk mengetahuinya.
 var my_player: int = 0
 
+## Token reconnect dari RPC slot_assigned(player, token) terbaru.
+## Kosong sampai server memberi slot; dikirim ulang ke server
+## lewat client_hello(token) saat terhubung (termasuk percobaan
+## reconnect). Sengaja TIDAK dibersihkan disconnect_client() agar
+## reconnect dalam proses yang sama tetap dapat memakainya;
+## persistensi antar-proses adalah tanggung jawab pemanggil
+## (playable_game.gd menyimpan token ini ke ConfigFile user://).
+var reconnect_token: String = ""
+
 
 func _init() -> void:
-	# User signal bernama persis slot_assigned/match_started karena
-	# nama itu tidak bisa menjadi sinyal deklaratif (bentrok dengan
-	# fungsi penerima RPC di bawah).
+	# User signal bernama persis slot_assigned/match_started/
+	# match_state karena nama itu tidak bisa menjadi sinyal
+	# deklaratif (bentrok dengan fungsi penerima RPC di bawah).
 	add_user_signal("slot_assigned", [
 		{"name": "player", "type": TYPE_INT},
 	])
 	add_user_signal("match_started", [
 		{"name": "snapshot", "type": TYPE_ARRAY},
+	])
+	add_user_signal("match_state", [
+		{"name": "state", "type": TYPE_DICTIONARY},
 	])
 
 
@@ -170,7 +192,7 @@ func _is_connected() -> bool:
 
 func _on_connected_to_server() -> void:
 	connected_to_server.emit()
-	rpc_id(1, "client_hello")
+	rpc_id(1, "client_hello", reconnect_token)
 
 
 func _on_disconnected_from_server() -> void:
@@ -201,7 +223,7 @@ func _parse_json(text: String, konteks: String) -> Variant:
 ## mode call_remote bawaan anotasi, server yang mengeksekusi) ---
 
 @rpc("any_peer", "reliable")
-func client_hello() -> void:
+func client_hello(token: String) -> void:
 	pass
 
 
@@ -220,7 +242,7 @@ func place_cue_rpc(x: float, y: float) -> void:
 ## yang boleh memanggilnya) ---
 
 @rpc("authority", "reliable")
-func slot_assigned(player: int) -> void:
+func slot_assigned(player: int, token: String) -> void:
 	if player == 0:
 		# Lobby penuh/ditolak: beritahu pemanggil lalu putus.
 		server_error.emit(
@@ -228,6 +250,10 @@ func slot_assigned(player: int) -> void:
 		disconnect_client()
 		return
 	my_player = player
+	# Simpan token reconnect untuk client_hello berikutnya.
+	# Sinyal slot_assigned tetap satu argumen (player) seperti
+	# semula; pemanggil membaca token lewat reconnect_token.
+	reconnect_token = token
 	emit_signal("slot_assigned", player)
 
 
@@ -240,6 +266,21 @@ func match_started(snapshot_json: String) -> void:
 				"Snapshot match_started dari server bukan array.")
 		return
 	emit_signal("match_started", parsed)
+
+
+@rpc("authority", "reliable")
+func match_state(state_json: String) -> void:
+	var parsed: Variant = _parse_json(state_json, "match_state")
+	if parsed == null:
+		# Gagal parse: _parse_json sudah mengeluarkan server_error.
+		return
+	if not (parsed is Dictionary):
+		server_error.emit(
+			"State match_state dari server bukan dictionary.")
+		return
+	# Sinyal match_state adalah user signal (namanya sama dengan
+	# fungsi RPC ini, lihat _init), jadi di-emit lewat emit_signal.
+	emit_signal("match_state", parsed)
 
 
 @rpc("authority", "reliable")
