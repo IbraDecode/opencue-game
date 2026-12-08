@@ -267,6 +267,31 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
   (bukan slot sesi), dengan fallback nol ke slot sebagai
   kompatibilitas lokal. Hasil verifikasi dinyatakan oleh pemimpin
   tim.
+- Gerbang verifikasi dua fase dan manifest config (keputusan
+  sprint ini, tim-verify-gate): keputusan ini menetapkan hasil
+  `dedicated_server` disimpan sebagai `pending_verification`
+  dan status `finished` beserta Elo/statistik hanya diterapkan
+  sesudah atestasi verifier, dengan verifier memeriksa manifest
+  config (`config_version -> sidik jari(physics_config)`) di
+  samping putar ulang replay dan tanda tangan hasil; kolom
+  targetnya adalah `verification_status` dan `server_winner_id`
+  pada `matches`, endpoint targetnya
+  `POST /internal/matches/{id}/verify` (body `verdict` +
+  `verifier_instance_id`), dan peserta biasa tidak dapat
+  menyelesaikan match yang sudah dilaporkan server selama
+  menunggu atestasi (lihat ADR 0003, `docs/06-MULTIPLAYER.md`,
+  `docs/07-BACKEND.md`, dan `docs/12-DATABASE.md`). Atestasi pada
+  keputusan sprint ini adalah self-attestation prototype oleh
+  proses server yang sama; verifier proses terpisah adalah
+  gerbang berikutnya. **Pada pembacaan terakhir dokumentasi ini
+  implementasi dua fase tersebut BELUM teramati di kode** —
+  handler hasil internal masih menyelesaikan match secara
+  langsung lewat `FinishMatchFromServer`, dan belum teramati
+  endpoint verify, kolom `verification_status`/`server_winner_id`,
+  maupun pemeriksaan manifest di verifier — sehingga bullet ini
+  mencatat keputusan dokumentasi sprint ini, bukan fitur yang
+  sudah terimplementasi, dan tidak mengklaim hasil verifikasi
+  pemimpin tim untuk gerbang ini.
 
 Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
 lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
@@ -303,4 +328,11 @@ sebelum hasil diterima (backend memverifikasi HMAC atas tuple hasil
 dan kini ikatan hash isi replay, bukan putar ulang bukti penuh),
 sehingga replay tetap belum menjadi bukti anti-cheat yang selesai.
 Pada sprint orkestrasi, tanda tangan per-instance/subkunci belum
-ada dan orkestrasi multi-match belum ada.
+ada dan orkestrasi multi-match belum ada. Keputusan gerbang
+verifikasi sprint ini menargetkan penyelesaian dua fase
+(`pending_verification` lalu atestasi verifier, termasuk
+pemeriksaan manifest config), tetapi pada pembacaan terakhir
+implementasi dua fase itu belum teramati di kode, sehingga
+pernyataan catatan ini tentang alur satu fase yang berlaku saat
+ini tetap dibaca sebagai status aktual sampai implementasinya
+teramati dan terverifikasi pemimpin tim.

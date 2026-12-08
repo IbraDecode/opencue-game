@@ -326,6 +326,114 @@ verifikasi hash isi replay di backend, dan harness orkestrasi
   sprint ini tetap keputusan/binding per-instance lewat env di
   atas, bukan orkestrasi multi-match.
 
+## Keputusan gerbang verifikasi sprint ini (tim-verify-gate)
+
+Subseksi ini menambah keputusan gerbang verifikasi dua fase untuk
+hasil `dedicated_server`. Status implementasi pada pembacaan
+terakhir dicatat eksplisit pada butir 4 di bawah; keputusan ini
+tidak mengklaim hasil pengujian apa pun — hasil verifikasi
+dinyatakan oleh pemimpin tim.
+
+1. **Hasil server berstatus `pending_verification` sebelum Elo.**
+   Hasil yang dilaporkan dedicated server melalui endpoint internal
+   tidak langsung berstatus `finished`: pada fase perekaman store
+   menyetel `status` dan `verification_status` menjadi
+   `pending_verification`, mencatat pemenang versi server pada
+   `server_winner_id` (0 untuk seri; `winner_id` publik ikut
+   diisi pada fase ini, `NULL` untuk seri), dan tidak menerapkan
+   Elo/statistik/`ranking_history`. Status `finished` beserta
+   penerapan Elo/statistik hanya diterapkan pada fase kedua
+   sesudah atestasi verifier diterima backend
+   (`verification_status` menjadi `verified`); atestasi yang
+   menolak mengubah status menjadi `rejected_verification`
+   (`verification_status` menjadi `rejected`) tanpa penerapan
+   Elo. Selama `pending_verification`/`rejected_verification`,
+   jalur peserta tidak dapat menimpa hasil server itu di store.
+   Rincian endpoint atestasinya ada di `docs/07-BACKEND.md`,
+   kolom penyimpannya di `docs/12-DATABASE.md`, dan alurnya di
+   `docs/06-MULTIPLAYER.md`.
+2. **Verifier memeriksa manifest config di samping replay dan
+   tanda tangan.** Selain putar ulang replay terhadap
+   `final_state`, format v2 sebagai bukti, hash atas `replay_json`
+   persis, dan verifikasi `replay_signature`, verifier wajib
+   memeriksa manifest config: pemetaan
+   `config_version -> sidik jari(physics_config)`. Artinya, untuk
+   `config_version` yang dibawa replay/hasil, sidik jari yang
+   dihitung atas `physics_config` replay harus cocok dengan entri
+   manifest untuk versi itu; ketidakcocokan ditolak. Keputusan ini
+   melengkapi butir 1 di keputusan awal ADR ini (bahwa
+   `config_version` sendiri **bukan** sidik jari): versi hanya
+   menjadi kunci manifest, dan nilai `physics_config` replaylah
+   yang harus menghasilkan sidik jari yang terdaftar untuk versi
+   tersebut. Implementasi manifest yang teramati pada pembacaan
+   terakhir adalah `CONFIG_MANIFEST` manual di recorder dengan
+   kunci versi sesi kini, dan sidik jari `config_fingerprint`
+   adalah SHA-256 atas representasi kanonik `field=value;` untuk
+   seluruh field `PhysicsConfig` terurut nama field dengan nilai
+   `str(value)` GDScript apa adanya. Gerbangnya fail-closed:
+   versi tanpa entri manifest atau sidik jari yang berbeda
+   menolak verifikasi sebagai penolakan tersendiri, terpisah dari
+   keberhasilan putar ulang. Batasnya dicatat kode sumbernya
+   sendiri: representasi `str(value)` hanya stabil dalam satu
+   build yang sama, jadi manifest dan sidik jari ini hanya
+   berlaku untuk build yang menghitungnya; kesamaan lintas
+   build/platform **BELUM TERVERIFIKASI**.
+3. **Atestasi sprint ini adalah self-attestation prototype oleh
+   proses server yang sama.** Pada cakupan keputusan sprint ini,
+   atestasi dilakukan proses dedicated server yang sama yang
+   memainkan pertandingan dan melaporkan hasilnya — bukan proses
+   verifier terpisah yang independen. Batas ini dinyatakan eksplisit:
+   self-attestation hanya membuktikan proses yang sama menjalankan
+   pemeriksaan replay+manifest+tanda tangan sebelum meminta
+   penyelesaian; ia tidak menutup risiko proses itu sendiri,
+   karena produsen dan pengatestasi adalah proses yang sama.
+   **Verifier proses terpisah adalah gerbang berikutnya** dan
+   bukan bagian yang sudah selesai pada keputusan sprint ini.
+   Mekanisme self-attestation yang teramati pada pembacaan
+   terakhir adalah opt-in lewat env `OPENCUE_VERIFY_AFTER_REPORT`
+   (persis "1") pada dedicated server mode binding: sesudah
+   laporan hasil sukses, proses server yang sama menjalankan
+   `MatchRecorder.verify_replay_text` atas `replay_json` persis
+   yang dilaporkan (dengan winner backend), lalu reporter-nya
+   mengirim `POST /internal/matches/{id}/verify` dengan header
+   `X-Server-Token` dan body `verdict` + `verifier_instance_id`
+   (`verified` hanya bila pemeriksaan lokal lolos, selain itu
+   `rejected` — atestasi penolakan tetap dikirim agar backend
+   mencatatnya; instance id dari env `OPENCUE_INSTANCE_ID`,
+   kosong menjadi default `server-self-verify-1`). Tanpa env
+   verify itu server tidak mengatestasi dan hasil yang sudah
+   direkam backend tetap menunggu di `pending_verification`.
+4. **Status implementasi pada pembacaan terakhir: teramati di
+   kode per komponen berikut.** (a) Store dua fase —
+   `FinishMatchFromServer` kini hanya merekam fase pertama
+   menjadi `pending_verification` tanpa Elo,
+   `ApplyServerVerification` menerapkan fase kedua (`verified`
+   -> `finished` + Elo dari `server_winner_id`, `rejected` ->
+   `rejected_verification` tanpa Elo), jalur peserta di store
+   ditolak menimpa match
+   `pending_verification`/`rejected_verification`, dan kolom
+   `verification_status`/`server_winner_id` ada di DDL dan
+   struktur `Match`; (b) gerbang manifest di
+   `MatchRecorder.verify_replay_text` beserta
+   `config_fingerprint`/`CONFIG_MANIFEST`; (c) handler dan
+   routing backend untuk `POST /internal/matches/{id}/verify`
+   (`InternalVerify`, pola token server yang sama: env kosong
+   503, token salah 401; verdict selain
+   `verified`/`rejected` atau `verifier_instance_id` kosong/
+   lebih dari 64 karakter ditolak 400; match yang tidak sedang
+   `pending_verification` membalas 409; match tidak ada 404) —
+   handler ini tetap tidak mensimulasikan/memutar ulang replay,
+   `verifier_instance_id` divalidasi tetapi tidak disimpan
+   store; (d) sisi producer Godot — `server_main` mode
+   `OPENCUE_VERIFY_AFTER_REPORT` dan
+   `BackendReporter.attest_verification_async` yang mengirim
+   atestasi ke endpoint verify; dan (e) harness orkestrasi dan
+   harness server-proof yang teramati mensyaratkan gerbang itu
+   serta membaca `finished` +
+   `verification_status = verified` sesudahnya. Dokumen ini
+   tidak mengklaim hasil pengujian apa pun untuk gerbang ini;
+   hasil verifikasi dinyatakan oleh pemimpin tim.
+
 ## Konsekuensi
 
 - Recorder menangani aksi `place` (penempatan bola saat

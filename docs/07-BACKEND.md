@@ -34,6 +34,7 @@ players (id, email, username, display_name, password_hash, rating,
          wins, losses, draws, created_at)
 matches (id, mode, player1_id, player2_id, status, winner_id,
          reported_winner_id, reported_by_id, result_source,
+         verification_status, server_winner_id,
          replay_hash, replay_signature, config_version, replay_json,
          created_at, finished_at)
 match_assignments (match_id, player1_id, player2_id, mode,
@@ -60,6 +61,15 @@ internal replay yang membacanya (handler hasil internal meneruskan
 field body itu ke store, dan route
 `GET /internal/matches/{id}/replay` menyediakannya).
 Rincian kolom ada di `docs/12-DATABASE.md`.
+
+**Kolom gerbang verifikasi sprint ini (teramati pada pembacaan
+terakhir dokumentasi ini):** `matches.verification_status`
+(`TEXT DEFAULT 'unverified'`; diserialisasi pada respons match)
+dan `matches.server_winner_id` (`BIGINT` boleh `NULL`, nilai `0`
+untuk seri; tidak diserialisasi pada respons match) — keputusan
+dua fase di ADR 0003, rincian semantiknya di
+`docs/12-DATABASE.md`. Keduanya teramati di blok entitas aktual
+di atas, struktur `Match` store, dan DDL startup.
 
 Entitas rancangan berikut **belum ada skema maupun implementasinya**
 (Phase 6 lanjutan / phase berikutnya):
@@ -135,6 +145,7 @@ dedicated server Godot:
 GET  /internal/matches/{id}/assignment
 GET  /internal/matches/{id}/replay
 POST /internal/matches/{id}/result
+POST /internal/matches/{id}/verify   # atestasi gerbang verifikasi dua fase (lihat butir verify di bawah)
 ```
 
 Endpoint internal yang sudah terimplementasi memakai pengamanan
@@ -142,8 +153,25 @@ yang sama: tanpa token Bearer pemain, wajib membawa header
 `X-Server-Token` yang harus sama dengan nilai lingkungan
 `GODOT_SERVER_TOKEN` pada backend, dan **dinonaktifkan** (membalas
 `503`) bila `GODOT_SERVER_TOKEN` kosong. Hal yang sama berlaku
-untuk `GET .../replay` pada daftar di atas (pola pengamanan yang
-sama persis dengan handler hasil internal).
+untuk `GET .../replay` dan `POST .../verify` pada daftar di
+atas (pola pengamanan yang sama persis dengan handler hasil
+internal, tanpa token Bearer pemain).
+
+**Status pembacaan terakhir gerbang verifikasi:** store dua
+fase, handler/route backend untuk
+`POST /internal/matches/{id}/verify`, gerbang manifest di
+recorder, sisi producer Godot (mode
+`OPENCUE_VERIFY_AFTER_REPORT` pada server dan
+`BackendReporter.attest_verification_async`), serta harness
+orkestrasi dan harness server-proof yang mensyaratkan
+`finished` + `verification_status = verified` sudah teramati
+di kode pada pembacaan terakhir dokumentasi ini. Handler hasil
+internal sesudah HMAC dan ikatan hash lolos memanggil
+`store.FinishMatchFromServer`, yang kini **merekam** hasil
+server sebagai `pending_verification` tanpa Elo (fase
+pertama); handler verify memanggil
+`store.ApplyServerVerification` untuk fase kedua. Semantik
+endpoint selengkapnya ada pada butir verify di bawah.
 
 - **`GET /internal/matches/{id}/assignment`** (sprint binding
   assignment) adalah jalur dedicated server mengambil assignment
@@ -211,7 +239,11 @@ sama persis dengan handler hasil internal).
   hex lowercase 64 karakter; `winner` pada tuple adalah nilai
   `winner_id` yang dikirim pada body yang sama. Backend
   menghitung ulang HMAC atas tuple yang diterima dan hanya
-  menyelesaikan match bila tanda tangan itu cocok; field yang
+  merekam hasil server bila tanda tangan itu cocok (sejak
+  gerbang dua fase, pemeriksaan ini adalah gerbang fase
+  perekaman `pending_verification` di store; penyelesaian akhir
+  `finished`/Elo adalah fase kedua sesudah atestasi — lihat
+  butir verify di bawah); field yang
   hilang atau berformat salah ditolak sebagai kesalahan validasi,
   tanda tangan yang tidak cocok ditolak sebagai tidak valid, dan
   dalam kedua kasus match tidak diselesaikan lewat jalur internal. Hash yang tidak
@@ -226,16 +258,22 @@ sama persis dengan handler hasil internal).
   kosong ditolak 400 dan match tidak diselesaikan), dan sesudah
   HMAC lolos backend memverifikasi isi replay pada taraf hash —
   `SHA-256(replay_json persis) == replay_hash` — sebelum
-  menyelesaikan match (hash tidak cocok juga ditolak 400).
+  merekam hasil server pada fase pertama (hash tidak cocok juga
+  ditolak 400 dan match tidak direkam lewat jalur internal).
   `replay_json` tetap tidak ikut dalam pesan HMAC, dan backend
   tetap tidak memutar ulang replay; pemeriksaan itu hanya mengikat
   hash yang ditandatangani ke isi string yang diterima.
 - Berbeda dari `POST /api/v1/matches/{id}/result` yang mencatat
   laporan peserta dan menunggu konfirmasi dua pihak, jalur
-  internal menyelesaikan match secara langsung dengan semantik
-  penyelesaian yang sama (Elo `K=32` dan `ranking_history` untuk
-  ranked, statistik W/L/D, status `finished`). Dalam penyelesaian
-  yang sama backend menyimpan `result_source = 'dedicated_server'`,
+  internal pada alur satu fase sebelumnya menyelesaikan match
+  secara langsung; sejak gerbang verifikasi dua fase, jalur
+  internal **merekam** hasil server pada fase pertama melewati
+  konfirmasi dua pihak (tanpa Elo), dan penyelesaian akhirnya
+  memakai semantik penyelesaian yang sama (Elo `K=32` dan
+  `ranking_history` untuk ranked, statistik W/L/D, status
+  `finished`) hanya pada fase kedua sesudah atestasi verifier
+  (lihat butir verify di bawah). Dalam perekaman fase pertama
+  backend menyimpan `result_source = 'dedicated_server'`,
   `replay_hash` terformat yang dikirim pemanggil, dan
   `replay_signature` yang lolos verifikasi HMAC di atas pada
   kolom `matches.replay_signature`. Diskusi
@@ -281,6 +319,67 @@ sama persis dengan handler hasil internal).
   tanda tangan bila `backend_winner_id` diteruskan), dan batas
   tanda tangan per-instance/subkunci tetap terbuka — tanda tangan
   masih memakai shared secret yang sama dengan token server.
+  Keputusan gerbang verifikasi sprint ini mengubah kedudukan
+  verifier itu dari pemeriksaan terpisah sesudah hasil diterima
+  menjadi gerbang fase kedua sebelum penyelesaian akhir, dengan
+  pemeriksaan manifest config tambahan di verifier; batas-batas
+  di butir ini tetap berlaku untuk penilaian asal-usulnya karena
+  atestasi sprint ini adalah self-attestation prototype (butir
+  berikutnya).
+- **Endpoint verifikasi gerbang dua fase:**
+  `POST /internal/matches/{id}/verify` adalah endpoint internal
+  untuk atestasi verifier atas hasil `dedicated_server` yang
+  sudah direkam pada fase pertama. Body-nya membawa `verdict` dan
+  `verifier_instance_id` (persis kontrak yang dikirim
+  `BackendReporter.attest_verification_async` di sisi Godot,
+  dengan header `X-Server-Token` yang sama): `verdict = verified`
+  menyatakan verifier sudah memeriksa putar ulang replay,
+  manifest config
+  (`config_version -> sidik jari(physics_config)`), dan tanda
+  tangan hasil, sedangkan `verdict = rejected` menyatakan
+  pemeriksaan itu gagal; `verifier_instance_id` mengidentifikasi
+  instance yang memberi atestasi. Semantik dua fasenya di store:
+  laporan server pada `POST /internal/matches/{id}/result`
+  hanya merekam hasil sebagai `pending_verification` pada
+  `status` dan `verification_status` (pemenang versi server pada
+  `server_winner_id`, `0` untuk seri; `winner_id` publik terisi
+  untuk pemenang non-seri) tanpa menerapkan Elo/statistik dan
+  tanpa mengubah status menjadi `finished`; sesudah itu atestasi
+  `verified` menyelesaikan match menjadi `finished` dengan
+  semantik penyelesaian yang sama (Elo `K=32` dan
+  `ranking_history` untuk ranked, statistik W/L/D) dari pemenang
+  versi server tersebut, sedangkan atestasi `rejected` mengubah
+  status menjadi `rejected_verification` tanpa menyelesaikan
+  match dan tanpa menerapkan Elo/statistik itu.
+  **Peserta biasa tidak dapat menyelesaikan match yang sudah
+  dilaporkan server:** di store, laporan peserta atas match
+  berstatus `pending_verification`/`rejected_verification`
+  ditolak (`ErrVerificationPending`) sehingga tidak dapat
+  menyelesaikan atau menimpa hasil server itu. Pada cakupan
+  sprint ini atestasi dilakukan proses server yang sama yang
+  memainkan pertandingan (**self-attestation prototype**): bila
+  env `OPENCUE_VERIFY_AFTER_REPORT` disetel pada dedicated
+  server mode binding, proses itu menjalankan pemeriksaan lokal
+  `MatchRecorder.verify_replay_text` atas replay yang dilaporkan
+  lalu mengirim verdict-nya (`verified` hanya bila lolos, selain
+  itu `rejected` — penolakan pun diatestasikan agar backend
+  mencatatnya) dengan `verifier_instance_id` dari env
+  `OPENCUE_INSTANCE_ID` (kosong menjadi `server-self-verify-1`);
+  tanpa env verify itu server tidak mengatestasi dan match tetap
+  menunggu di `pending_verification`. Karena produsen dan
+  pengatestasi adalah proses yang sama, atestasi prototype ini
+  menandai instance proses server itu sendiri, bukan verifier
+  independen; verifier proses terpisah adalah gerbang berikutnya
+  (ADR 0003). **Status bacaan terakhir sesi dokumentasi ini:**
+  store dua fase, gerbang manifest recorder, producer atestasi
+  Godot, dan harness orkestrasi yang mensyaratkan
+  `finished` + `verification_status = verified` sudah teramati
+  di kode; handler/route backend untuk endpoint verify ini
+  sendiri belum teramati terpanggil/di-routing pada bacaan
+  tersebut, sehingga kode HTTP persis dan pemetaan error
+  endpoint ini tidak diklaim dokumen ini sampai handlernya
+  teramati. Jangan membaca butir ini sebagai bukti rantai
+  end-to-end yang sudah terhubung.
 
 Kelompok rancangan berikut **BELUM diimplementasikan**:
 

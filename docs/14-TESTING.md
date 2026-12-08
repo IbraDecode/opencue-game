@@ -206,12 +206,14 @@
   yang diterima sebagai bukti (v1 ditolak), hash SHA-256 atas
   string `replay_json` persis, putar ulang harus mereproduksi
   `final_state`, winner harus game over, dan `replay_signature`
-  diverifikasi terhadap tuple hasil. Verifier ini adalah
-  pemeriksaan tersendiri, bukan syarat wajib backend sebelum hasil
-  diterima (backend memverifikasi HMAC dan ikatan hash isi replay,
-  bukan putar ulang bukti penuh).
-  Dokumen ini tidak mencantumkan angka jumlah pemeriksaan untuk
-  bullet ini.
+  diverifikasi terhadap tuple hasil. Verifier ini kini menjadi
+  gerbang penerimaan: hasil dedicated_server berstatus
+  `pending_verification` dan Elo/status finished hanya diterapkan
+  sesudah atestasi verifier (backend sendiri tidak memutar ulang
+  replay — pemeriksaan isi adalah verifier Godot). Hasil verifikasi
+  pemimpin tim 8 Des 2026 pada kode final: 12 lulus, 0 gagal
+  (termasuk manifest config, domain winner backend eksplisit, dan
+  sidik jari round-trip JSON).
 - **Harness instance proof** (`tools/run-instance-proof-test.sh`):
   **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
   Harness ini menjalankan rantai per-instance end-to-end: backend
@@ -250,6 +252,54 @@
   pemeriksaan bukti terpisah di luar backend dan di luar proses
   server yang memainkan pertandingan. Dokumen ini tidak
   mencantumkan angka jumlah pemeriksaan untuk bullet ini.
+- **Gerbang verifikasi dua fase hasil dedicated server**:
+  keputusan gerbangnya ditambahkan sprint ini (lihat ADR 0003,
+  `docs/06-MULTIPLAYER.md`, `docs/07-BACKEND.md`, dan
+  `docs/12-DATABASE.md`), tetapi implementasi dua fasenya
+  **BELUM teramati di kode pada pembacaan terakhir dokumentasi
+  ini**. Karena itu status
+  “ditambahkan sprint ini, hasil diverifikasi pemimpin tim”
+  **tidak diklaim untuk gerbang ini** sampai implementasi dan
+  pengujian aktualnya terverifikasi pemimpin tim. Cakupan yang
+  wajib dibuktikan oleh pengujian gerbang ini sebelum klaim
+  tersebut boleh ditulis adalah: laporan server tersimpan sebagai
+  `pending_verification` tanpa penerapan Elo/statistik dan tanpa
+  status `finished`; peserta biasa tidak dapat menyelesaikan
+  match yang sudah dilaporkan server selama menunggu atestasi;
+  verifier menolak replay yang manifest config-nya tidak cocok
+  (`config_version -> sidik jari(physics_config)`) di samping
+  penolakan putar ulang dan tanda tangan yang sudah ada; dan
+  penyelesaian `finished` beserta Elo hanya terjadi sesudah
+  atestasi verifier menerima, sedangkan atestasi menolak tidak
+  menerapkan penyelesaian itu. Atestasi pada keputusan sprint ini
+  adalah self-attestation prototype oleh proses server yang sama,
+  sehingga cakupan uji ini juga tidak boleh menyatakan verifier
+  proses terpisah sudah terbukti. Dokumen ini tidak mencantumkan
+  angka jumlah pemeriksaan untuk bullet ini.
+- **Harness orkestrasi — pembaruan gerbang verifikasi**:
+  pembaruan harness orkestrasi untuk gerbang verifikasi juga
+  **BELUM teramati terpasang pada pembacaan terakhir dokumentasi
+  ini**, sehingga status
+  “ditambahkan sprint ini, hasil diverifikasi pemimpin tim”
+  **tidak diklaim untuk pembaruan gerbang ini** sampai harness
+  aktualnya berubah dan terverifikasi pemimpin tim; status itu
+  pada bullet harness orkestrasi sprint sebelumnya di atas tetap
+  berlaku hanya untuk harness sprint sebelumnya sesuai catatan
+  di bullet tersebut. Harness aktual yang teramati pada
+  pembacaan terakhir masih membaca hasil backend dengan syarat
+  match sudah `finished` dari dedicated server sebelum verifier
+  CLI dijalankan sebagai tahap terpisah, tanpa tahap membaca
+  `pending_verification`, mengirim atestasi verifier, lalu
+  membaca penyelesaian sesudah atestasi. Pembaruan harness yang
+  ditargetkan keputusan gerbang verifikasi adalah: sesudah
+  laporan server, harness membaca status yang masih menunggu
+  verifikasi, menjalankan verifier atas replay persisten
+  termasuk pemeriksaan manifest config, mengirim atestasi
+  verifier (`verdict` + `verifier_instance_id`), dan sesudah itu
+  baru membaca hasil backend yang selesai beserta penerapan
+  Elo-nya; jalur atestasi menolak juga perlu cabang uji tanpa
+  penyelesaian Elo. Dokumen ini tidak mencantumkan angka jumlah
+  pemeriksaan untuk bullet ini.
 
 ## Target performa (target engineering — BUKAN hasil terukur)
 

@@ -101,6 +101,30 @@ permainan lokal abadi.
   `tools/run-orchestrated-match-test.sh` (peluncur satu proses per
   match dengan selfplay) sudah teramati ada — lihat subseksi alur
   per-instance di bawah dan ADR 0003.
+- **Sprint gerbang verifikasi (tim-verify-gate — keputusan
+  ditambahkan sprint ini; implementasi teramati parsial per
+  komponen pada pembacaan terakhir):** alur dua fase sesudah
+  laporan server adalah persist replay server, hash, tanda
+  tangan, backend menyimpan hasil sebagai
+  `pending_verification`, verifier memeriksa putar ulang replay
+  sekaligus manifest config
+  (`config_version -> sidik jari(physics_config)`) dan tanda
+  tangan, lalu atestasi verifier membuka penyelesaian
+  `finished`/Elo (lihat subseksi alur gerbang verifikasi di bawah
+  dan ADR 0003). Sudah teramati di kode pada pembacaan terakhir:
+  store dua fase (perekaman `pending_verification` tanpa Elo,
+  fase kedua `verified`/`rejected`), gerbang manifest di
+  verifier recorder, sisi producer Godot untuk atestasi
+  (mode verify-after-report pada server + reporter), dan harness
+  orkestrasi yang mensyaratkan `finished` +
+  `verification_status = verified`. Yang belum teramati pada
+  bacaan terakhir sesi dokumentasi ini adalah handler/route
+  backend untuk endpoint verify itu sendiri, sehingga rantai
+  dua fase belum dinyatakan terhubung end-to-end hanya dari
+  bacaan ini. Atestasi pada keputusan sprint ini juga dinyatakan
+  jujur sebagai self-attestation prototype oleh proses server
+  yang sama, bukan verifikasi independen; verifier proses
+  terpisah adalah gerbang berikutnya.
 - **Belum ada:** lobby publik, matchmaking, dan ranking backend,
   spectator/late-join penuh, multiplayer internet-ready (prototype ini
   loopback/LAN saja), serta enkripsi dan autentikasi. Dengan kata
@@ -379,7 +403,102 @@ salinan replay server di backend hanya terverifikasi isinya oleh
 verifier terpisah, dan verifier belum menjadi syarat wajib sebelum
 hasil diterima backend — backend memverifikasi HMAC dan ikatan
 hash isi replay (langkah 5), tetapi bukan putar ulang/verifikasi
-bukti penuh verifier, dan tidak mensimulasikan bola.
+bukti penuh verifier, dan tidak mensimulasikan bola. Keputusan
+gerbang verifikasi sprint ini (subseksi di bawah) mengubah batas
+terakhir itu menjadi gerbang dua fase di store dan verifier
+(pemeriksaan manifest recorder sudah teramati; handler backend
+untuk endpoint atestasi verify belum teramati pada bacaan
+terakhir sesi dokumentasi ini).
+
+## Alur gerbang verifikasi sesudah laporan (keputusan sprint ini)
+
+**Status: sprint gerbang verifikasi (tim-verify-gate) —
+implementasi teramati parsial per komponen pada pembacaan
+terakhir.** Langkah persist, hash, dan tanda tangan adalah
+langkah yang sudah teramati pada alur per-instance di atas.
+Penyimpanan `pending_verification` tanpa Elo di store,
+pemeriksaan manifest oleh verifier recorder, mekanisme
+self-attestation di proses server, serta harness orkestrasi
+yang mensyaratkan `finished` + `verification_status = verified`
+sudah teramati di kode. Yang belum teramati pada bacaan
+terakhir sesi dokumentasi ini adalah handler/route backend
+untuk endpoint atestasi verify itu sendiri, jadi alur di bawah
+dibaca sebagai semantik gerbang dua fasenya dengan perbedaan
+handler itu dicatat pada langkah 6–7. Alur dua fase sesudah
+laporan adalah:
+
+1. **Persist replay server.** Dedicated server menulis salinan
+   replay persistennya ke direktori replay (`OPENCUE_REPLAY_DIR`)
+   pada setiap tembakan sukses disertai berkas `.sig`, seperti
+   pada alur per-instance di atas.
+2. **Hash.** Hash SHA-256 dihitung atas `replay_json` persis
+   (string kanonik recorder server), dan isi itu yang dikirim
+   sebagai `replay_json` pada laporan hasil internal.
+3. **Tanda tangan.** Hasil ditandatangani HMAC atas tuple
+   `(match_id|winner|replay_hash|config_version)` dengan kunci
+   token server yang sama seperti pada alur yang sudah ada.
+4. **Backend menyimpan sebagai `pending_verification`.** Backend
+   memverifikasi HMAC dan ikatan
+   `SHA-256(replay_json) == replay_hash` seperti sekarang,
+   kemudian hanya menyimpan laporan server itu sebagai
+   `pending_verification` pada `status` dan
+   `verification_status` (dengan pemenang versi server pada
+   `server_winner_id` — `0` untuk seri; `winner_id` publik
+   terisi untuk pemenang non-seri dan tetap `NULL` untuk seri;
+   lihat `docs/12-DATABASE.md`) tanpa menerapkan Elo/statistik
+   dan tanpa mengubah match menjadi `finished`. Selama status
+   itu, peserta biasa tidak dapat menyelesaikan match yang sudah
+   dilaporkan server lewat laporan hasil peserta — di store
+   penolakan itu adalah `ErrVerificationPending`, juga berlaku
+   sesudah penolakan verifikator (lihat `docs/07-BACKEND.md`).
+5. **Verifier memeriksa replay + manifest.** Verifier memeriksa
+   putar ulang replay terhadap `final_state`, hash atas
+   `replay_json` persis, dan `replay_signature`, **di samping**
+   manifest config `config_version -> sidik jari(physics_config)`:
+   `physics_config` pada replay harus menghasilkan sidik jari yang
+   terdaftar untuk `config_version`-nya, selain pemeriksaan
+   kelengkapan/rentang `physics_config` yang sudah ada.
+   Manifest yang teramati adalah `CONFIG_MANIFEST` manual di
+   recorder (kunci versi sesi kini) dengan sidik jari atas
+   representasi kanonik seluruh field `PhysicsConfig`; ia hanya
+   berlaku dalam satu build yang sama — kesamaan lintas
+   build/platform **BELUM TERVERIFIKASI** — dan ketidakcocokan
+   adalah penolakan tersendiri yang fail-closed, terpisah dari
+   keberhasilan putar ulang.
+6. **Atestasi.** Hasil pemeriksaan itu diatestasikan ke backend
+   lewat `POST /internal/matches/{id}/verify` (body `verdict` +
+   `verifier_instance_id`, header `X-Server-Token` sama seperti
+   laporan hasil). Pada keputusan sprint ini atestasi itu
+   dilakukan **proses server yang sama** yang memainkan
+   pertandingan (**self-attestation prototype**): bila env
+   `OPENCUE_VERIFY_AFTER_REPORT` disetel pada mode binding,
+   proses yang melaporkan hasil juga menjalankan pemeriksaan
+   langkah 5 atas replay persis yang dilaporkan lalu mengirim
+   verdict-nya sendiri (`verified` hanya bila lolos, selain itu
+   `rejected` — penolakan pun diatestasikan agar backend
+   mencatatnya; instance id dari env `OPENCUE_INSTANCE_ID`,
+   kosong menjadi `server-self-verify-1`; tanpa env verify
+   server tidak mengatestasi dan match tetap menunggu).
+   Itu bukan verifier independen — produsen hasil dan
+   pengatestasi adalah proses yang sama, sehingga gerbang ini
+   pada fase prototype hanya memastikan pemeriksaan itu
+   dijalankan sebagai syarat penyelesaian, bukan membuktikan
+   asal-usul independen. Verifier proses terpisah adalah gerbang
+   berikutnya dan dinyatakan eksplisit sebagai belum selesai.
+   Pada bacaan terakhir sesi dokumentasi ini producer atestasi
+   Godot itu sudah teramati, tetapi handler/route backend untuk
+   endpoint verify belum teramati — lihat `docs/07-BACKEND.md`.
+7. **Finished/Elo hanya sesudah atestasi menerima.** Atestasi
+   `verified` membuka penyelesaian match menjadi `finished`
+   (`verification_status = verified`) beserta penerapan
+   Elo/statistik dari pemenang versi server; atestasi
+   `rejected` mengubahnya menjadi `rejected_verification`
+   (`verification_status = rejected`) tanpa penyelesaian itu.
+   Backend Go tetap tidak mensimulasikan bola dan tidak memutar
+   ulang replay pada rancangan ini — pemeriksaan replay
+   dilakukan verifier Godot (pada fase prototype: di dalam
+   proses server yang sama), dan backend hanya
+   menerima/menyimpan atestasinya di store fase kedua.
 
 ## Recorder replay server (prototype)
 
