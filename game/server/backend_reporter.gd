@@ -6,6 +6,8 @@ extends Node
 ## POST {base_url}/internal/matches/{match_id}/result dengan header
 ## X-Server-Token (bila token non-kosong) dan body {"winner_id": ...,
 ## "replay_hash": ..., "replay_signature": ..., "config_version": ...}
+## plus "replay_json" hanya bila replay_json yang diserahkan pemanggil
+## non-kosong (lihat report_result_async()).
 ## ke endpoint internal backend (docs/07-BACKEND.md, ADR 0003).
 ## replay_signature adalah HMAC-SHA256 atas
 ## "%d|%d|%s|%d" % [match_id, winner_id, replay_hash, config_version]
@@ -100,9 +102,14 @@ func configure(p_base_url: String, p_token: String) -> void:
 ## di body. Default ""/0 hanya menjaga probe lama (tiga argumen)
 ## tetap dapat dikompilasi — backend baru akan menolak signature
 ## kosong itu, bukan menerimanya diam-diam.
+## replay_json adalah string rekaman kanonik recorder pemanggil
+## (string persis yang di-hash menjadi replay_hash); ia hanya
+## disertakan sebagai field "replay_json" pada body bila non-kosong.
+## Default "" menjaga pemanggil lama tetap dapat dikompilasi tanpa
+## mengubah body yang mereka kirim.
 func report_result_async(match_id: int, winner_id: int,
 		replay_hash: String, signature: String = "",
-		config_version: int = 0) -> void:
+		config_version: int = 0, replay_json: String = "") -> void:
 	if base_url == "":
 		report_completed.emit(_make_result(false, 0, {},
 			"base_url BackendReporter kosong; panggil configure() terlebih dahulu."))
@@ -119,12 +126,15 @@ func report_result_async(match_id: int, winner_id: int,
 	var headers := PackedStringArray(["Content-Type: application/json"])
 	if server_token != "":
 		headers.append("X-Server-Token: " + server_token)
-	var body_text := JSON.stringify({
+	var body: Dictionary = {
 		"winner_id": winner_id,
 		"replay_hash": replay_hash,
 		"replay_signature": signature,
 		"config_version": config_version,
-	})
+	}
+	if replay_json != "":
+		body["replay_json"] = replay_json
+	var body_text := JSON.stringify(body)
 	_in_flight = true
 	_pending_url = url
 	var start_err := http.request(url, headers, HTTPClient.METHOD_POST, body_text)

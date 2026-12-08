@@ -6,8 +6,11 @@
 // dilaporkan peserta (winner_id). Endpoint internal
 // POST /internal/matches/{id}/result menerima hasil dari dedicated
 // server Godot (diverifikasi header X-Server-Token dan tanda tangan
-// HMAC-SHA256 replay, lihat InternalResult) beserta replay_hash yang
-// disimpan apa adanya. Handler assignment mengelola token join
+// HMAC-SHA256 replay, lihat InternalResult) beserta replay_hash,
+// config_version, dan replay_json opsional (maks. 1.000.000 karakter)
+// yang disimpan apa adanya dalam transaksi penyelesaian yang sama;
+// GET /internal/matches/{id}/replay mengembalikan replay_json yang
+// tersimpan itu khusus kepada pemegang token server. Handler assignment mengelola token join
 // pengikatan sesi Godot per peserta (POST/GET assignment) dan bacaan
 // hash-nya untuk server internal. Backend domain ini tetap TIDAK
 // mensimulasikan bola/tembakan dan TIDAK memverifikasi isi replay —
@@ -32,6 +35,17 @@ import (
 	"opencue/backend/internal/httputil"
 	"opencue/backend/internal/store"
 )
+
+// maksReplayJSONKarakter adalah batas panjang replay_json pada body
+// hasil internal: lebih dari ini ditolak 400 sebelum store dipanggil.
+const maksReplayJSONKarakter = 1_000_000
+
+// batasBodyInternalResult adalah batas ukuran body JSON endpoint hasil
+// internal (8 MiB) khusus agar replay_json yang sah sampai
+// maksReplayJSONKarakter karakter tetap terbaca sebagai JSON
+// (bentuk ter-escape-nya dapat melewati batas umum DecodeJSON 1 MiB).
+// Body lebih besar dari ini ditolak 400 dengan pesan ukuran replay.
+const batasBodyInternalResult = 8 << 20
 
 // Handler adalah handler domain pertandingan.
 type Handler struct {
@@ -62,12 +76,30 @@ type resultRequest struct {
 // recorder server; replay_signature (wajib, 64-hex lowercase) adalah
 // HMAC-SHA256 dengan kunci byte GODOT_SERVER_TOKEN atas pesan
 // "<matchID>|<winnerID>|<replayHash>|<configVersion>" yang diverifikasi
-// handler sebelum hasil diterapkan.
+// handler sebelum hasil diterapkan. replay_json opsional: string
+// kosong (atau field hilang) disimpan sebagai NULL; isinya tidak ikut
+// dalam pesan HMAC dan tidak diverifikasi handler terhadap
+// replay_hash — handler hanya menyimpannya apa adanya.
 type internalResultRequest struct {
 	WinnerID        *int64 `json:"winner_id"`
 	ReplayHash      string `json:"replay_hash"`
 	ConfigVersion   *int   `json:"config_version"`
 	ReplaySignature string `json:"replay_signature"`
+	ReplayJSON      string `json:"replay_json"`
+}
+
+// internalReplayResponse adalah DTO balasan GET replay internal:
+// satu-satunya tempat replay_json tersimpan diekspos. WinnerID nil
+// berarti seri (atau belum ada pemenang); ConfigVersion int karena
+// jalur internal selalu menyimpan config_version >= 1 (fallback 1
+// hanya untuk baris lama tanpa nilai).
+type internalReplayResponse struct {
+	MatchID         int64   `json:"match_id"`
+	WinnerID        *int64  `json:"winner_id"`
+	ReplayHash      *string `json:"replay_hash"`
+	ReplaySignature *string `json:"replay_signature"`
+	ConfigVersion   int     `json:"config_version"`
+	ReplayJSON      string  `json:"replay_json"`
 }
 
 // assignmentPesertaResponse adalah DTO balasan assignment untuk satu
@@ -443,13 +475,20 @@ func (h *Handler) InternalAssignment(w http.ResponseWriter, r *http.Request) {
 // token salah membalas 401. Hasil diterapkan langsung lewat
 // store.FinishMatchFromServer (melewati konfirmasi dua pihak, karena
 // sumbernya server pertandingan) dengan result_source
-// "dedicated_server" dan replay_hash/replay_signature tersimpan dalam
-// transaksi yang sama. Backend tidak mensimulasikan atau memverifikasi
-// isi replay.
+// "dedicated_server" dan replay_hash/replay_signature/config_version/
+// replay_json tersimpan dalam transaksi yang sama. Backend tidak
+// mensimulasikan atau memverifikasi isi replay (termasuk tidak
+// memeriksa bahwa replay_hash adalah hash dari replay_json) — ia
+// hanya menyimpannya agar dapat dibaca/verifikasi kemudian lewat
+// GET /internal/matches/{id}/replay.
 //
-// Urutan validasi: token header -> parse body -> winner nil (400) ->
-// replay_hash format 64-hex (400) -> config_version/signature format
-// (400) -> verifikasi HMAC-SHA256 (401 generik) -> store finish.
+// Urutan validasi: token header -> parse body (batas baca khusus
+// endpoint ini) -> winner nil (400) -> replay_hash format 64-hex
+// (400) -> config_version/signature format (400) -> panjang
+// replay_json (400) -> verifikasi HMAC-SHA256 (401 generik) -> store
+// finish. Verifikasi HMAC TIDAK berubah: pesannya tetap persis
+// "<matchID>|<winnerID>|<replayHash>|<configVersion>" dan
+// replay_json tidak ikut di dalamnya.
 // Kunci HMAC adalah byte token server lingkungan dan pesannya
 // "<matchID>|<winnerID>|<replayHash>|<configVersion>"; perbandingan
 // memakai hmac.Equal atas byte mentah hasil hex-decode tanda tangan.
@@ -468,7 +507,11 @@ func (h *Handler) InternalResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req internalResultRequest
-	if err := httputil.DecodeJSON(r, &req); err != nil {
+	if err := httputil.DecodeJSONWithLimit(r, &req, batasBodyInternalResult); err != nil {
+		if errors.Is(err, httputil.ErrBodyTooLarge) {
+			httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_json melebihi batas ukuran.")
+			return
+		}
 		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "Format permintaan tidak valid.")
 		return
 	}
@@ -495,6 +538,10 @@ func (h *Handler) InternalResult(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_signature harus berupa tanda tangan HMAC-SHA256 hex 64 karakter.")
 		return
 	}
+	if utf8.RuneCountInString(req.ReplayJSON) > maksReplayJSONKarakter {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_json melebihi batas ukuran.")
+		return
+	}
 	mac := hmac.New(sha256.New, []byte(tokenHarapan))
 	mac.Write([]byte(fmt.Sprintf("%d|%d|%s|%d", matchID, *req.WinnerID, req.ReplayHash, *req.ConfigVersion)))
 	tandaDiberikan, err := hex.DecodeString(req.ReplaySignature)
@@ -506,7 +553,7 @@ func (h *Handler) InternalResult(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusUnauthorized, "unauthorized", "Tanda tangan hasil tidak valid.")
 		return
 	}
-	hasil, err := h.Store.FinishMatchFromServer(r.Context(), matchID, *req.WinnerID, req.ReplayHash, req.ReplaySignature)
+	hasil, err := h.Store.FinishMatchFromServer(r.Context(), matchID, *req.WinnerID, req.ReplayHash, req.ReplaySignature, req.ReplayJSON, *req.ConfigVersion)
 	if errors.Is(err, store.ErrMatchFinished) {
 		httputil.WriteError(w, http.StatusConflict, "conflict", "Pertandingan sudah selesai.")
 		return
@@ -525,4 +572,61 @@ func (h *Handler) InternalResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, hasil)
+}
+
+// InternalReplay menangani GET /internal/matches/{id}/replay: khusus
+// dedicated server/verifikator internal (header X-Server-Token, pola
+// auth yang sama persis dengan InternalResult: env kosong 503, token
+// salah 401). Balasan memuat hasil ringkas pertandingan beserta
+// replay_json tersimpan apa adanya — satu-satunya respons yang
+// memuat replay_json; respons match biasa tidak pernah memuatnya
+// (field Match.ReplayJSON bertag json:"-"). Match tidak ada -> 404
+// "Pertandingan tidak ditemukan."; replay_json NULL (termasuk match
+// yang selesai lewat jalur peserta, hasil internal tanpa replay_json,
+// dan match yang masih pending) -> 404 "Replay belum tersimpan untuk
+// pertandingan ini."
+func (h *Handler) InternalReplay(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		httputil.WriteNotFound(w)
+		return
+	}
+	if !h.cekTokenServer(w, r) {
+		return
+	}
+	matchID, ok := httputil.ParseIDParam(r, "id")
+	if !ok {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Pertandingan tidak ditemukan.")
+		return
+	}
+	match, err := h.Store.GetMatch(r.Context(), matchID)
+	if errors.Is(err, store.ErrNotFound) {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Pertandingan tidak ditemukan.")
+		return
+	}
+	if err != nil {
+		log.Printf("gagal membaca match %d untuk replay internal: %v", matchID, err)
+		httputil.WriteInternalError(w)
+		return
+	}
+	if match.ReplayJSON == nil || *match.ReplayJSON == "" {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Replay belum tersimpan untuk pertandingan ini.")
+		return
+	}
+	configVersion := 1
+	if match.ConfigVersion != nil {
+		configVersion = *match.ConfigVersion
+	}
+	var winnerID *int64
+	if match.WinnerID != nil {
+		w := *match.WinnerID
+		winnerID = &w
+	}
+	httputil.WriteJSON(w, http.StatusOK, internalReplayResponse{
+		MatchID:         match.ID,
+		WinnerID:        winnerID,
+		ReplayHash:      match.ReplayHash,
+		ReplaySignature: match.ReplaySignature,
+		ConfigVersion:   configVersion,
+		ReplayJSON:      *match.ReplayJSON,
+	})
 }

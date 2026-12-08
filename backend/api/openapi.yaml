@@ -664,9 +664,19 @@ paths:
         (integer >= 1), dan replay_signature (HMAC-SHA256 hex 64 dengan
         kunci byte GODOT_SERVER_TOKEN atas pesan
         "<matchID>|<winnerID>|<replayHash>|<configVersion>"; format
-        salah 400, tanda tangan salah 401). Hasil diterapkan langsung
-        (result_source dedicated_server, replay_hash dan
-        replay_signature tersimpan) melewati konfirmasi dua pihak.
+        salah 400, tanda tangan salah 401). Body juga boleh memuat
+        replay_json opsional (string, kosong berarti tidak disimpan;
+        maksimum 1.000.000 karakter, lebih dari itu 400 dengan pesan
+        "replay_json melebihi batas ukuran."). replay_json tidak ikut
+        dalam pesan HMAC (verifikasi HMAC tidak berubah) dan backend
+        tidak memverifikasi isinya terhadap replay_hash — isinya hanya
+        disimpan apa adanya. Hasil diterapkan langsung
+        (result_source dedicated_server, replay_hash, replay_signature,
+        config_version, dan replay_json tersimpan dalam satu transaksi)
+        melewati konfirmasi dua pihak. replay_json dan config_version
+        tidak pernah muncul pada respons Match; replay_json yang
+        tersimpan hanya dapat dibaca lewat GET
+        /internal/matches/{id}/replay.
       security:
         - serverToken: []
       operationId: submitInternalMatchResult
@@ -773,6 +783,72 @@ paths:
                 error:
                   code: disabled
                   message: Endpoint internal server tidak aktif.
+  /internal/matches/{id}/replay:
+    get:
+      tags: [internal]
+      summary: Replay tersimpan untuk dedicated server/verifikator internal
+      description: >-
+        Di luar /api/v1 dan tanpa Bearer pemain. Header X-Server-Token
+        dibandingkan constant-time dengan env GODOT_SERVER_TOKEN;
+        bila env kosong endpoint nonaktif (503 disabled), token salah
+        401. Mengembalikan replay_json yang disimpan oleh POST
+        /internal/matches/{id}/result apa adanya beserta winner_id
+        (null bila seri), replay_hash, replay_signature, dan
+        config_version tersimpan. Backend tidak memverifikasi isi
+        replay terhadap replay_hash pada endpoint ini maupun saat
+        penyimpanan. Match tak ada membalas 404 "Pertandingan tidak
+        ditemukan."; replay_json NULL (match selesai lewat jalur
+        peserta, hasil internal tanpa replay_json, atau masih pending)
+        membalas 404 "Replay belum tersimpan untuk pertandingan ini.".
+        Endpoint ini adalah satu-satunya respons yang memuat
+        replay_json; skema Match sengaja tidak memuatnya.
+      security:
+        - serverToken: []
+      operationId: getInternalMatchReplay
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Replay tersimpan beserta ringkasan hasil.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InternalReplayResponse'
+        '401':
+          description: Token server tidak valid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: unauthorized
+                  message: Token server tidak valid.
+        '404':
+          description: Pertandingan tidak ditemukan, atau replay belum tersimpan untuk pertandingan ini.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: not_found
+                  message: Replay belum tersimpan untuk pertandingan ini.
+        '503':
+          description: Endpoint internal server tidak aktif (env token kosong).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: disabled
+                  message: Endpoint internal server tidak aktif.
 components:
   securitySchemes:
     bearerAuth:
@@ -854,6 +930,12 @@ components:
           example: 0
     Match:
       type: object
+      description: >-
+        Respons match biasa/daftar match. replay_json dan
+        config_version dari hasil internal sengaja TIDAK menjadi
+        properti skema ini dan tidak pernah muncul pada respons
+        Match (struct Go menandainya json:"-"); keduanya hanya
+        tersedia lewat GET /internal/matches/{id}/replay.
       required: [id, mode, player1_id, player2_id, status, winner_id, result_source, replay_hash, replay_signature, elo_changes]
       properties:
         id:
@@ -1019,7 +1101,9 @@ components:
           description: >-
             Wajib versi format konfigurasi fisika recorder server
             (integer >= 1); hilang atau kurang dari 1 ditolak 400.
-            Nilai ini ikut dalam pesan HMAC replay_signature.
+            Nilai ini ikut dalam pesan HMAC replay_signature dan
+            disimpan pada kolom matches.config_version untuk
+            dikembalikan oleh GET /internal/matches/{id}/replay.
           example: 2
         replay_signature:
           type: string
@@ -1033,6 +1117,62 @@ components:
             Format salah ditolak 400; tanda tangan salah ditolak 401
             dengan pesan "Tanda tangan hasil tidak valid.".
           example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        replay_json:
+          type: string
+          maxLength: 1000000
+          description: >-
+            Opsional isi replay dari dedicated server Godot; hilang atau
+            kosong disimpan sebagai NULL. Maksimum 1.000.000 karakter;
+            lebih dari itu ditolak 400 dengan pesan "replay_json
+            melebihi batas ukuran.". Tidak ikut dalam pesan HMAC
+            replay_signature dan tidak diverifikasi backend terhadap
+            replay_hash — hanya disimpan apa adanya dalam transaksi
+            penyelesaian yang sama, lalu dapat dibaca lewat GET
+            /internal/matches/{id}/replay. Tidak pernah muncul pada
+            respons Match biasa.
+          example: '{"config_version":2,"actions":[]}'
+    InternalReplayResponse:
+      type: object
+      required: [match_id, winner_id, replay_hash, replay_signature, config_version, replay_json]
+      properties:
+        match_id:
+          type: integer
+          format: int64
+          example: 7
+        winner_id:
+          type: integer
+          format: int64
+          nullable: true
+          description: ID pemenang, atau null bila seri/belum ada.
+          example: 2
+        replay_hash:
+          type: string
+          nullable: true
+          minLength: 64
+          maxLength: 64
+          pattern: '^[0-9a-f]{64}$'
+          description: replay_hash tersimpan dari hasil internal.
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        replay_signature:
+          type: string
+          nullable: true
+          minLength: 64
+          maxLength: 64
+          pattern: '^[0-9a-f]{64}$'
+          description: replay_signature tersimpan dari hasil internal.
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        config_version:
+          type: integer
+          minimum: 1
+          description: >-
+            config_version tersimpan dari body hasil internal
+            (integer >= 1). Nilai 1 dikembalikan hanya sebagai
+            fallback untuk baris lama tanpa kolom terisi.
+          example: 2
+        replay_json:
+          type: string
+          description: Isi replay tersimpan apa adanya dari hasil internal.
+          example: '{"config_version":2,"actions":[]}'
     Assignment:
       type: object
       required: [match_id, player1_id, player2_id, mode, join_token, expires_at]

@@ -69,10 +69,12 @@ func scanMatch(row rowScanner) (*Match, error) {
 	var resultSource sql.NullString
 	var replayHash sql.NullString
 	var replaySignature sql.NullString
+	var configVersion sql.NullInt64
+	var replayJSON sql.NullString
 	var finished sql.NullTime
 	err := row.Scan(
 		&m.ID, &m.Mode, &m.Player1ID, &m.Player2ID, &m.Status,
-		&winner, &reportedWinner, &reportedBy, &resultSource, &replayHash, &replaySignature,
+		&winner, &reportedWinner, &reportedBy, &resultSource, &replayHash, &replaySignature, &configVersion, &replayJSON,
 		&m.CreatedAt, &finished,
 	)
 	if err != nil {
@@ -106,6 +108,14 @@ func scanMatch(row rowScanner) (*Match, error) {
 	if replaySignature.Valid && replaySignature.String != "" {
 		t := replaySignature.String
 		m.ReplaySignature = &t
+	}
+	if configVersion.Valid {
+		v := int(configVersion.Int64)
+		m.ConfigVersion = &v
+	}
+	if replayJSON.Valid && replayJSON.String != "" {
+		r := replayJSON.String
+		m.ReplayJSON = &r
 	}
 	return &m, nil
 }
@@ -274,7 +284,7 @@ func (s *PostgresStore) CreateMatch(ctx context.Context, match *Match) (*Match, 
 	row := s.db.QueryRowContext(ctx,
 		`INSERT INTO matches (mode, player1_id, player2_id, status, result_source, replay_hash, replay_signature)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7)
-		 RETURNING id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, created_at, finished_at`,
+		 RETURNING id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, config_version, replay_json, created_at, finished_at`,
 		match.Mode, match.Player1ID, match.Player2ID, status, resultSource, replayHashArg, replaySignatureArg)
 	m, err := scanMatch(row)
 	if err != nil {
@@ -288,7 +298,7 @@ func (s *PostgresStore) CreateMatch(ctx context.Context, match *Match) (*Match, 
 
 func (s *PostgresStore) GetMatch(ctx context.Context, id int64) (*Match, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, created_at, finished_at
+		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, config_version, replay_json, created_at, finished_at
 		   FROM matches WHERE id = $1`, id)
 	m, err := scanMatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -302,7 +312,7 @@ func (s *PostgresStore) GetMatch(ctx context.Context, id int64) (*Match, error) 
 
 func (s *PostgresStore) ListMatchesByPlayer(ctx context.Context, playerID int64) ([]*Match, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, created_at, finished_at
+		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, config_version, replay_json, created_at, finished_at
 		   FROM matches
 		  WHERE player1_id = $1 OR player2_id = $1
 		  ORDER BY created_at DESC, id DESC
@@ -331,21 +341,22 @@ func (s *PostgresStore) ListMatchesByPlayer(ctx context.Context, playerID int64)
 // kedua pemain berurutan ID naik (menghindari deadlock) -> hitung Elo dari
 // rating yang terkunci -> perbarui pemain -> (ranked) sisipkan dua baris
 // ranking_history -> tandai match finished -> commit.
-// Jalur peserta biasa: result_source "participants", replay_hash dan
-// replay_signature NULL.
+// Jalur peserta biasa: result_source "participants", replay_hash,
+// replay_signature, config_version, dan replay_json NULL.
 func (s *PostgresStore) FinishMatch(ctx context.Context, matchID, winnerID int64) (*Match, error) {
-	return s.finishMatchInternal(ctx, matchID, winnerID, ResultSourceParticipants, "", "")
+	return s.finishMatchInternal(ctx, matchID, winnerID, ResultSourceParticipants, "", "", "", 0)
 }
 
 // FinishMatchFromServer menyelesaikan match dalam transaksi yang sama
 // persis seperti FinishMatch, ditambah result_source "dedicated_server"
-// serta replay_hash dan replay_signature disimpan dalam UPDATE yang
-// sama sebelum commit.
-func (s *PostgresStore) FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash, replaySignature string) (*Match, error) {
-	return s.finishMatchInternal(ctx, matchID, winnerID, ResultSourceDedicatedServer, replayHash, replaySignature)
+// serta replay_hash, replay_signature, config_version, dan replay_json
+// disimpan dalam UPDATE yang sama sebelum commit (string kosong /
+// configVersion <= 0 disimpan sebagai NULL).
+func (s *PostgresStore) FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash, replaySignature, replayJSON string, configVersion int) (*Match, error) {
+	return s.finishMatchInternal(ctx, matchID, winnerID, ResultSourceDedicatedServer, replayHash, replaySignature, replayJSON, configVersion)
 }
 
-func (s *PostgresStore) finishMatchInternal(ctx context.Context, matchID, winnerID int64, resultSource, replayHash, replaySignature string) (*Match, error) {
+func (s *PostgresStore) finishMatchInternal(ctx context.Context, matchID, winnerID int64, resultSource, replayHash, replaySignature, replayJSON string, configVersion int) (*Match, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("memulai transaksi finish match: %w", err)
@@ -353,7 +364,7 @@ func (s *PostgresStore) finishMatchInternal(ctx context.Context, matchID, winner
 	defer tx.Rollback() // nol-op setelah Commit berhasil
 
 	row := tx.QueryRowContext(ctx,
-		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, created_at, finished_at
+		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, config_version, replay_json, created_at, finished_at
 		   FROM matches WHERE id = $1 FOR UPDATE`, matchID)
 	m, err := scanMatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -430,9 +441,17 @@ func (s *PostgresStore) finishMatchInternal(ctx context.Context, matchID, winner
 	if replaySignature != "" {
 		replaySignatureArg = sql.NullString{String: replaySignature, Valid: true}
 	}
+	var configVersionArg sql.NullInt64
+	if configVersion > 0 {
+		configVersionArg = sql.NullInt64{Int64: int64(configVersion), Valid: true}
+	}
+	var replayJSONArg sql.NullString
+	if replayJSON != "" {
+		replayJSONArg = sql.NullString{String: replayJSON, Valid: true}
+	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE matches SET status = $1, winner_id = $2, result_source = $3, replay_hash = $4, replay_signature = $5, finished_at = now() WHERE id = $6`,
-		StatusFinished, winnerArg, resultSource, replayHashArg, replaySignatureArg, m.ID); err != nil {
+		`UPDATE matches SET status = $1, winner_id = $2, result_source = $3, replay_hash = $4, replay_signature = $5, config_version = $6, replay_json = $7, finished_at = now() WHERE id = $8`,
+		StatusFinished, winnerArg, resultSource, replayHashArg, replaySignatureArg, configVersionArg, replayJSONArg, m.ID); err != nil {
 		return nil, fmt.Errorf("menandai match selesai di dalam transaksi: %w", err)
 	}
 
@@ -462,6 +481,18 @@ func (s *PostgresStore) finishMatchInternal(ctx context.Context, matchID, winner
 	} else {
 		m.ReplaySignature = nil
 	}
+	if replayJSON != "" {
+		r := replayJSON
+		m.ReplayJSON = &r
+	} else {
+		m.ReplayJSON = nil
+	}
+	if configVersion > 0 {
+		v := configVersion
+		m.ConfigVersion = &v
+	} else {
+		m.ConfigVersion = nil
+	}
 	m.EloChanges = eloChanges
 	return m, nil
 }
@@ -478,7 +509,7 @@ func (s *PostgresStore) ReportResult(ctx context.Context, matchID, reporterID, w
 	defer tx.Rollback()
 
 	row := tx.QueryRowContext(ctx,
-		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, created_at, finished_at
+		`SELECT id, mode, player1_id, player2_id, status, winner_id, reported_winner_id, reported_by_id, result_source, replay_hash, replay_signature, config_version, replay_json, created_at, finished_at
 		   FROM matches WHERE id = $1 FOR UPDATE`, matchID)
 	m, err := scanMatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -568,7 +599,7 @@ func (s *PostgresStore) ReportResult(ctx context.Context, matchID, reporterID, w
 		winnerArg = sql.NullInt64{Int64: winnerID, Valid: true}
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE matches SET status = $1, winner_id = $2, result_source = 'participants', replay_hash = NULL, replay_signature = NULL, finished_at = now() WHERE id = $3`,
+		`UPDATE matches SET status = $1, winner_id = $2, result_source = 'participants', replay_hash = NULL, replay_signature = NULL, config_version = NULL, replay_json = NULL, finished_at = now() WHERE id = $3`,
 		StatusFinished, winnerArg, m.ID); err != nil {
 		return nil, false, fmt.Errorf("menandai match selesai di dalam transaksi laporan: %w", err)
 	}
@@ -587,6 +618,8 @@ func (s *PostgresStore) ReportResult(ctx context.Context, matchID, reporterID, w
 	m.ResultSource = ResultSourceParticipants
 	m.ReplayHash = nil
 	m.ReplaySignature = nil
+	m.ConfigVersion = nil
+	m.ReplayJSON = nil
 	m.EloChanges = eloChanges
 	return m, true, nil
 }

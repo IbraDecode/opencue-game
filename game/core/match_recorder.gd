@@ -60,6 +60,14 @@ extends RefCounted
 ##      nama kunci pertama yang berbeda. Keberhasilan replay hanya
 ##      diklaim dalam satu build/proses yang sama, sesuai ADR 0002;
 ##      kesamaan lintas platform BELUM TERVERIFIKASI.
+##   6. verify_replay_text(json, match_id, key, expected_signature)
+##      adalah verifier bukti mandiri (static; replay() di atas tidak
+##      berubah): ia menolak v1 untuk bukti, memutar ulang v2,
+##      mewajibkan final_state game-over (winner slot 1/2 di level atas
+##      snapshot sesi), menghitung SHA-256 atas string persis yang
+##      diberikan, dan menghitung HMAC-SHA256 tuple
+##      "%d|%d|%s|%d" % [match_id, winner, replay_hash,
+##      config_version] -- tuple persis BackendReporter.sign_result().
 ##
 ## Kompatibilitas versi 1: replay() juga menerima rekaman lama
 ## {"version": 1, "shots": [canonical_shot, ...]} tanpa
@@ -380,6 +388,224 @@ static func replay(replay_json: String) -> Dictionary:
 		"reason": "Replay berhasil: final_state sama persis dengan rekaman.",
 		"final_state": actual,
 	}
+
+## SHA-256 atas text.to_utf8_buffer() sebagai hex lowercase 64
+## karakter. Konstruksi dan cabang gagalnya meniru persis
+## BackendReporter.sha256_hex(): "" hanya bila HashingContext gagal
+## dimulai atau update ditolak engine.
+static func sha256_hex(text: String) -> String:
+	var ctx := HashingContext.new()
+	if ctx.start(HashingContext.HASH_SHA256) != OK:
+		return ""
+	if ctx.update(text.to_utf8_buffer()) != OK:
+		return ""
+	return ctx.finish().hex_encode().to_lower()
+
+
+## HMAC-SHA256 hex lowercase atas message dengan kunci key (keduanya
+## byte UTF-8). Meniru BackendReporter.sign_result(): kunci kosong
+## mengembalikan "" TANPA memanggil hmac_digest (engine menolak
+## kunci kosong), dan digest kosong juga "".
+static func _hmac_sha256_hex(key: String, message: String) -> String:
+	if key == "":
+		return ""
+	var crypto := Crypto.new()
+	var digest := crypto.hmac_digest(HashingContext.HASH_SHA256,
+		key.to_utf8_buffer(), message.to_utf8_buffer())
+	if digest.is_empty():
+		return ""
+	return digest.hex_encode().to_lower()
+
+
+## Bandingkan dua hex secara lowercase tanpa berhenti pada karakter
+## pertama yang beda: semua byte diakumulasi lewat XOR-OR, sehingga
+## waktu tidak membocorkan posisi perbedaan pertama (constant-time-
+## ish; GDScript tidak memberi jaminan constant-time penuh, dan
+## panjang tetap terbaca dari hasil != lebih awal).
+static func _signature_equal_lowercase(left: String, right: String) -> bool:
+	var a := left.to_lower().to_utf8_buffer()
+	var b := right.to_lower().to_utf8_buffer()
+	if a.size() != b.size():
+		return false
+	var diff := 0
+	for i in range(a.size()):
+		diff |= a[i] ^ b[i]
+	return diff == 0
+
+
+static func _verify_result(ok: bool, reason: String, replay_hash: String,
+		signature_expected: String, winner_id: int, config_version: int,
+		shot_count: int) -> Dictionary:
+	return {
+		"ok": ok,
+		"reason": reason,
+		"replay_hash": replay_hash,
+		"signature_expected": signature_expected,
+		"winner_id": winner_id,
+		"config_version": config_version,
+		"shot_count": shot_count,
+	}
+
+
+## Verifikasi mandiri satu teks replay sebagai bukti hasil game-over.
+##
+## Berbeda dengan replay() (playback, yang tetap menerima v1), fungsi
+## ini adalah gerbang bukti: rekaman v1 DITOLAK di sini karena v1
+## tidak memuat physics_config penuh, sehingga tidak cukup kuat
+## untuk dipakai sebagai bukti hasil pertandingan. Hanya format
+## "opencue-replay" version 2 yang diterima, dan config_version
+## rekaman wajib sama dengan MatchSession.CONFIG_VERSION sesi kini.
+##
+## Winner dibaca dari final_state["winner"] di LEVEL ATAS: final_state
+## rekaman v2 adalah snapshot_state_data() sesi (match_session.gd),
+## yang menaruh "winner" (rules.winner_player: 0 bila belum selesai,
+## 1/2 bila game over), "game_over", dan "current_player" sebagai
+## kunci level atas Dictionary snapshot -- jadi tidak perlu turunan
+## dari current_player+game_over. Karena replay() yang sukses sudah
+## membuktikan final_state rekaman sama persis dengan snapshot hasil
+## putar ulang, winner rekaman ini sama dengan winner sesi replay.
+## Untuk bukti game-over winner wajib 1 atau 2; winner 0 berarti
+## rekaman belum game over dan ditolak.
+##
+## replay_hash adalah SHA-256 atas replay_json PERSIS string yang
+## diberikan (whitespace dan urutan kunci ikut menentukan hash;
+## jangan restringify sebelum memanggil fungsi ini bila hash harus
+## cocok dengan hash producer atas string kanonik recorder).
+## signature_expected adalah HMAC-SHA256 hex lowercase dengan kunci
+## key atas pesan persis "%d|%d|%s|%d" % [match_id, winner,
+## replay_hash, config_version] -- tuple yang sama persis dengan
+## BackendReporter.sign_result(match_id, winner_id, replay_hash,
+## config_version, server_token). PERHATIAN domain winner:
+## sign_result() sendiri netral (menghitung tuple dari argumennya),
+## tetapi pemanggilnya di server_main.gd mengisi winner_id dengan ID
+## pemain backend hasil mapping dari slot sesi, sedangkan fungsi ini
+## memakai winner slot sesi (1/2) dari final_state. Keduanya sama
+## hanya bila mapping slot->ID backend itu identitas; lihat laporan
+## tugas verifier untuk temuan ini. Kunci kosong menghasilkan
+## signature_expected "" (meniru sign_result); bila expected_signature
+## non-kosong, "" itu tidak akan cocok sehingga verifikasi gagal.
+##
+## Mengembalikan Dictionary berbentuk selalu sama:
+##   {"ok": bool, "reason": String, "replay_hash": String,
+##    "signature_expected": String, "winner_id": int,
+##    "config_version": int, "shot_count": int}
+## Bidang diisi sebaik mungkin mengikuti tahap yang tercapai:
+## replay_hash terisi setelah batas ukuran lolos; config_version
+## adalah nilai rekaman bila bilangan bulat yang sah (walau gagal di
+## tahap versi/config); winner_id/shot_count/signature_expected
+## terisi setelah versi 2 + config cocok dan winner final_state sah
+## 0..2 terbaca. shot_count adalah jumlah entri actions rekaman.
+## Kegagalan berhenti tanpa crash dengan alasan Bahasa Indonesia.
+static func verify_replay_text(replay_json: String, match_id: int,
+		key: String, expected_signature: String = "",
+		backend_winner_id: int = 0, allow_in_progress: bool = false) -> Dictionary:
+	# Batas ukuran yang sama dengan replay(): teks tak tepercaya
+	# tidak di-parse tanpa batas; rekor pertandingan loopback jauh
+	# di bawah batas ini. Ditolak sebelum hash/parse agar kerja
+	# verifier pada masukan raksasa tetap terbatas.
+	if replay_json.length() > 10000000:
+		return _verify_result(false,
+			"JSON replay melebihi batas ukuran 10 juta karakter (batas yang sama dengan replay()); verifier menolak sebelum parse.",
+			"", "", 0, 0, 0)
+	var replay_hash := sha256_hex(replay_json)
+	if replay_hash == "":
+		return _verify_result(false,
+			"Gagal menghitung SHA-256 replay.", "", "", 0, 0, 0)
+	var parsed: Variant = JSON.parse_string(replay_json)
+	if parsed == null:
+		return _verify_result(false,
+			"Gagal parse JSON replay.", replay_hash, "", 0, 0, 0)
+	if not (parsed is Dictionary):
+		return _verify_result(false,
+			"JSON replay harus berupa object/Dictionary di tingkat atas.",
+			replay_hash, "", 0, 0, 0)
+	var record: Dictionary = parsed
+	if str(record.get("format", "")) != FORMAT_NAME:
+		return _verify_result(false,
+			"Format replay tidak dikenal pada kunci 'format': %s (diharapkan '%s')."
+				% [str(record.get("format", "<kosong>")), FORMAT_NAME],
+			replay_hash, "", 0, 0, 0)
+	var config_early_conv := _int_value(record.get("config_version", null))
+	var config_early := int(config_early_conv[1]) \
+		if bool(config_early_conv[0]) else 0
+	var version_conv := _int_value(record.get("version", null))
+	if not bool(version_conv[0]) or int(version_conv[1]) != FORMAT_VERSION:
+		var version_is_v1 := bool(version_conv[0]) \
+			and int(version_conv[1]) == FORMAT_VERSION_V1
+		if version_is_v1:
+			return _verify_result(false,
+				"Versi replay v1 (version=1) ditolak untuk bukti: verifier hanya menerima version 2 yang memuat physics_config penuh.",
+				replay_hash, "", 0, config_early, 0)
+		return _verify_result(false,
+			"Versi replay pada kunci 'version' tidak didukung untuk bukti: %s (diharapkan %d; v1 ditolak untuk bukti)."
+				% [str(record.get("version", "<kosong>")), FORMAT_VERSION],
+			replay_hash, "", 0, config_early, 0)
+	var config_conv := _int_value(record.get("config_version", null))
+	if not bool(config_conv[0]) \
+			or int(config_conv[1]) != MatchSession.CONFIG_VERSION:
+		return _verify_result(false,
+			"config_version replay pada kunci 'config_version' tidak cocok: %s (sesi kini %d)."
+				% [str(record.get("config_version", "<kosong>")),
+					MatchSession.CONFIG_VERSION],
+			replay_hash, "", 0, config_early, 0)
+	var config_version := int(config_conv[1])
+	var shot_count := 0
+	var actions_value: Variant = record.get("actions", null)
+	if actions_value is Array:
+		shot_count = (actions_value as Array).size()
+	var final_state_value: Variant = record.get("final_state", null)
+	if not (final_state_value is Dictionary):
+		return _verify_result(false,
+			"Kunci 'final_state' replay harus berupa Dictionary untuk membaca winner.",
+			replay_hash, "", 0, config_version, shot_count)
+	var final_state: Dictionary = final_state_value
+	var winner_conv := _int_value(final_state.get("winner", null))
+	if not bool(winner_conv[0]) or int(winner_conv[1]) < 0 \
+			or int(winner_conv[1]) > 2:
+		return _verify_result(false,
+			"winner pada final_state replay harus bilangan bulat 0..2 pada kunci level atas 'winner'; ditemukan: %s."
+				% str(final_state.get("winner", "<kosong>")),
+			replay_hash, "", 0, config_version, shot_count)
+	var winner := int(winner_conv[1])
+	# Domain tanda tangan adalah player_id BACKEND (yang diverifikasi
+	# server backend), bukan slot sesi. Pemanggil bukti meneruskan
+	# backend_winner_id dari assignment; bila 0, dipakai winner slot
+	# final_state sebagai fallback kompatibilitas lokal.
+	var effective_winner := backend_winner_id if backend_winner_id > 0 else winner
+	var signature_expected := _hmac_sha256_hex(key,
+		"%d|%d|%s|%d" % [match_id, effective_winner, replay_hash, config_version])
+	var signature_mismatch := false
+	if expected_signature != "":
+		signature_mismatch = not _signature_equal_lowercase(
+			expected_signature, signature_expected)
+	var replay_result := replay(replay_json)
+	if not bool(replay_result.get("ok", false)):
+		var replay_reason := "Replay ulang gagal: %s" % str(
+			replay_result.get("reason",
+				replay_result.get("error", "penolakan tanpa pesan")))
+		if signature_mismatch:
+			replay_reason += " Tanda tangan juga tidak cocok untuk hash replay ini."
+		return _verify_result(false, replay_reason, replay_hash,
+			signature_expected, winner, config_version, shot_count)
+	if winner == 0 and not allow_in_progress:
+		var belum_reason := "rekaman belum game over: winner=0 pada final_state replay (bukti game-over memerlukan winner 1 atau 2)."
+		if signature_mismatch:
+			belum_reason += " Tanda tangan juga tidak cocok untuk hash replay ini."
+		return _verify_result(false, belum_reason, replay_hash,
+			signature_expected, winner, config_version, shot_count)
+	if signature_mismatch:
+		return _verify_result(false,
+			"Tanda tangan tidak cocok: expected_signature bukan HMAC-SHA256 tuple match_id|winner|replay_hash|config_version dengan kunci yang diberikan.",
+			replay_hash, signature_expected, winner, config_version,
+			shot_count)
+	var alasan_sukses := "Verifikasi replay berhasil: putar ulang sama dengan final_state, winner game-over terkonfirmasi, dan tanda tangan cocok bila diberikan."
+	if winner == 0:
+		alasan_sukses = "Verifikasi replay in-progress berhasil: putar ulang sama dengan final_state; rekaman belum game over (diterima pemanggil via allow_in_progress)."
+	var sukses := _verify_result(true, alasan_sukses,
+		replay_hash, signature_expected, winner, config_version, shot_count)
+	sukses["backend_winner_id"] = effective_winner
+	sukses["slot_winner_id"] = winner
+	return sukses
 
 
 ## Pukul satu canonical_shot terekam pada sesi replay PERSIS dengan
