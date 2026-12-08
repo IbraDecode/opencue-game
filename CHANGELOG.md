@@ -116,6 +116,34 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
   `initial_state`, `shots` (daftar `canonical_shot` yang benar-benar
   dipukul sesi), dan `final_state`, beserta `format`/`version`/
   `config_version`. Hasil verifikasi dinyatakan oleh pemimpin tim.
+- Recorder replay v2 (sprint ini): format `opencue-replay` versi 2
+  merekam langkah sebagai `actions` — tembakan kanonik dan penempatan
+  bola saat ball-in-hand — beserta `initial_state`,
+  `physics_config` penuh milik sesi, dan `final_state`; rekaman v1
+  lama tetap dapat diputar ulang. Recorder kini terintegrasi ke
+  dedicated server loopback: server merekam tembakan kanonik sesi
+  dan menyiarkan `replay_json` pada hasil tembakan prototype, dan
+  klien multiplayer loopback menyimpan replay pertandingan terakhir
+  ke `user://replays/last_match.json` saat pertandingan selesai.
+  Replay **belum ditandatangani**, sehingga belum menjadi bukti
+  anti-cheat (lihat `docs/06-MULTIPLAYER.md`); recorder playable
+  lokal belum terintegrasi. Hasil verifikasi dinyatakan oleh
+  pemimpin tim.
+- Domain Friends fondasi backend Phase 6 (sprint ini): relasi
+  pertemanan antar-pemain dengan permintaan berstatus
+  `pending`/`accepted`/`declined` yang disimpan pada tabel
+  `friendships` dengan `pair_key` unik per pasangan pemain
+  (rincian skema dan semantiknya di `docs/12-DATABASE.md`, endpoint
+  di `docs/07-BACKEND.md`).
+- Endpoint internal hasil pertandingan (sprint ini):
+  `POST /internal/matches/{id}/result` khusus dedicated server yang
+  memuat `X-Server-Token`, dinonaktifkan bila token dari lingkungan
+  kosong; hasil dari jalur ini tercatat sumbernya beserta hash
+  replay pada kolom baru `matches.result_source` dan
+  `matches.replay_hash`. Jalur ini adalah jalur integritas hasil
+  target — bukan klaim bahwa replay sudah ditandatangani atau
+  terverifikasi oleh backend (backend tetap tidak mensimulasikan
+  bola). Hasil verifikasi dinyatakan oleh pemimpin tim.
 
 Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
 lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
@@ -131,6 +159,10 @@ dedicated server **belum diimplementasikan**. Domain backend fondasi
 Phase 6 sprint ini (auth token HMAC, profil, match/ranking fondasi,
 matchmaking in-memory per-proses) kini **terimplementasi sebagai
 fondasi** — bukan berarti multiplayer internet atau backend produksi
-sudah selesai; friends, inventory, tournament, achievement,
-analytics, dan moderation **belum diimplementasikan**, dan Redis
-**belum dipakai** pada sprint ini.
+sudah selesai; friends fondasi kini terimplementasi dan hasil
+resmi pertandingan memiliki jalur internal khusus dedicated server
+(`POST /internal/matches/{id}/result`) sebagai jalur integritas
+target, sedangkan inventory, tournament, achievement, analytics,
+dan moderation **belum diimplementasikan**, Redis **belum dipakai**
+pada sprint ini, dan replay recorder sendiri **belum ditandatangani**
+sehingga belum menjadi bukti anti-cheat.
