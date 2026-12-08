@@ -280,6 +280,9 @@ func TestFriendsDeclineMemblokirRequestUlang(t *testing.T) {
 }
 
 func TestInternalResultServer(t *testing.T) {
+	// Hash valid untuk jalur sukses: SHA-256 hex lowercase 64 karakter.
+	hashValid := strings.Repeat("a", 64)
+
 	// Server terpisah dengan token server KOSONG secara eksplisit:
 	// endpoint internal harus nonaktif 503 disabled.
 	hMati := serverUjiTokenServer("")
@@ -288,7 +291,7 @@ func TestInternalResultServer(t *testing.T) {
 	matchMati := buatMatchRankedMatchmaking(t, hMati, aMati, bMati)
 	code, raw := doReqServerToken(t, hMati, http.MethodPost,
 		fmt.Sprintf("/internal/matches/%d/result", matchMati.ID),
-		map[string]any{"winner_id": bMati.Player.ID, "replay_hash": "hash-uji"}, "token-apa-pun")
+		map[string]any{"winner_id": bMati.Player.ID, "replay_hash": hashValid}, "token-apa-pun")
 	if code != http.StatusServiceUnavailable {
 		t.Fatalf("endpoint internal tanpa token env: status %d body %s, ingin 503", code, raw)
 	}
@@ -314,19 +317,19 @@ func TestInternalResultServer(t *testing.T) {
 
 	// Tanpa header token -> 401; token salah -> 401.
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathInternal,
-		map[string]any{"winner_id": b.Player.ID, "replay_hash": "hash-uji"}, "")
+		map[string]any{"winner_id": b.Player.ID, "replay_hash": hashValid}, "")
 	if code != http.StatusUnauthorized {
 		t.Fatalf("internal tanpa token: status %d body %s, ingin 401", code, raw)
 	}
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathInternal,
-		map[string]any{"winner_id": b.Player.ID, "replay_hash": "hash-uji"}, "token-salah")
+		map[string]any{"winner_id": b.Player.ID, "replay_hash": hashValid}, "token-salah")
 	if code != http.StatusUnauthorized {
 		t.Fatalf("internal token salah: status %d body %s, ingin 401", code, raw)
 	}
 
 	// Winner bukan peserta -> 400; replay_hash >128 -> 400.
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathInternal,
-		map[string]any{"winner_id": c.Player.ID, "replay_hash": "hash-uji"}, "token-server-rahasia-uji")
+		map[string]any{"winner_id": c.Player.ID, "replay_hash": hashValid}, "token-server-rahasia-uji")
 	if code != http.StatusBadRequest {
 		t.Fatalf("internal winner bukan peserta: status %d body %s, ingin 400", code, raw)
 	}
@@ -336,16 +339,39 @@ func TestInternalResultServer(t *testing.T) {
 		t.Fatalf("internal replay_hash terlalu panjang: status %d body %s, ingin 400", code, raw)
 	}
 
+	// Format replay_hash wajib persis SHA-256 hex lowercase 64 karakter
+	// ([0-9a-f]{64}); semua kasus di bawah memakai token yang benar agar
+	// yang diuji formatnya: kosong, 63 karakter, uppercase 64, non-hex 64.
+	kasusHashInvalid := []struct {
+		nama string
+		hash string
+	}{
+		{"kosong", ""},
+		{"63 karakter", strings.Repeat("a", 63)},
+		{"uppercase 64 karakter", strings.Repeat("A", 64)},
+		{"non-hex 64 karakter", strings.Repeat("g", 64)},
+	}
+	for _, kasus := range kasusHashInvalid {
+		code, raw = doReqServerToken(t, h, http.MethodPost, pathInternal,
+			map[string]any{"winner_id": b.Player.ID, "replay_hash": kasus.hash}, "token-server-rahasia-uji")
+		if code != http.StatusBadRequest {
+			t.Fatalf("internal replay_hash %s: status %d body %s, ingin 400", kasus.nama, code, raw)
+		}
+		if !strings.Contains(string(raw), "replay_hash harus berupa hash SHA-256 hex 64 karakter.") {
+			t.Fatalf("internal replay_hash %s: pesan salah body %s", kasus.nama, raw)
+		}
+	}
+
 	// Token benar: match ranked selesai langsung (tanpa konfirmasi
 	// peserta), result_source dedicated_server, replay_hash tersimpan.
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathInternal,
-		map[string]any{"winner_id": b.Player.ID, "replay_hash": "abc123replay"}, "token-server-rahasia-uji")
+		map[string]any{"winner_id": b.Player.ID, "replay_hash": hashValid}, "token-server-rahasia-uji")
 	if code != http.StatusOK {
 		t.Fatalf("internal token benar: status %d body %s, ingin 200", code, raw)
 	}
 	hasil := decodeJSON[matchJSON](t, raw)
 	if hasil.Status != "finished" || hasil.WinnerID == nil || *hasil.WinnerID != b.Player.ID ||
-		hasil.ResultSource != "dedicated_server" || hasil.ReplayHash == nil || *hasil.ReplayHash != "abc123replay" {
+		hasil.ResultSource != "dedicated_server" || hasil.ReplayHash == nil || *hasil.ReplayHash != hashValid {
 		t.Fatalf("hasil internal tidak sesuai: %+v body %s", hasil, raw)
 	}
 	// Ranked lewat jalur server tetap menerapkan Elo K=32 (+16/-16).
@@ -357,7 +383,7 @@ func TestInternalResultServer(t *testing.T) {
 
 	// Replay internal kedua -> 409.
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathInternal,
-		map[string]any{"winner_id": a.Player.ID, "replay_hash": "abc123replay"}, "token-server-rahasia-uji")
+		map[string]any{"winner_id": a.Player.ID, "replay_hash": hashValid}, "token-server-rahasia-uji")
 	if code != http.StatusConflict {
 		t.Fatalf("internal replay kedua: status %d body %s, ingin 409", code, raw)
 	}
@@ -369,7 +395,7 @@ func TestInternalResultServer(t *testing.T) {
 	}
 	lm := decodeJSON[matchesJSON](t, raw)
 	if len(lm.Matches) != 1 || lm.Matches[0].ResultSource != "dedicated_server" ||
-		lm.Matches[0].ReplayHash == nil || *lm.Matches[0].ReplayHash != "abc123replay" {
+		lm.Matches[0].ReplayHash == nil || *lm.Matches[0].ReplayHash != hashValid {
 		t.Fatalf("daftar match tidak memuat sumber/hash server: %+v", lm.Matches)
 	}
 }

@@ -144,6 +144,29 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
   target — bukan klaim bahwa replay sudah ditandatangani atau
   terverifikasi oleh backend (backend tetap tidak mensimulasikan
   bola). Hasil verifikasi dinyatakan oleh pemimpin tim.
+- Rantai bukti hasil server (sprint rantai bukti): producer Godot
+  kini ada — `BackendReporter` terhubung dari `server_main` saat
+  pertandingan selesai (*game over*) dan, bila `match_id` backend
+  terkonfigurasi lewat env `OPENCUE_BACKEND_MATCH_ID`, mengirim hasil
+  ke endpoint internal beserta hash SHA-256 atas `replay_json` kanonik
+  recorder server (string yang sama persis yang dihasilkan recorder);
+  bila env itu tidak terkonfigurasi, perilaku lama tetap berlaku.
+  Endpoint internal kini mewajibkan `replay_hash` berformat SHA-256
+  hex 64 karakter, disimpan bersama `result_source =
+  'dedicated_server'` (jalur peserta tetap `participants` dengan hash
+  `NULL`). Harness `tools/run-server-proof-test.sh` menghubungkan
+  reporter -> endpoint -> tersimpan end-to-end, tetapi probe reporter
+  (`tests/server/probe_reporter.gd`) memakai rekaman sesi lokalnya
+  sendiri — belum ada pertandingan sungguhan yang dibuktikan
+  laporannya oleh uji ini, replay tetap belum ditandatangani, dan
+  binding `match_id` lewat env masih prototype loopback (lihat ADR
+  0003 serta `docs/06-MULTIPLAYER.md` dan `docs/07-BACKEND.md`). Hasil
+  verifikasi dinyatakan oleh pemimpin tim.
+- Recorder fullgame (sprint rantai bukti): recorder kini menangani
+  aksi `place` dan `physics_config` penuh untuk pertandingan penuh,
+  dan pertandingan penuh terbukti dapat diputar ulang sampai
+  `final_state` sama di suite fullgame recorder. Hasil verifikasi
+  dinyatakan oleh pemimpin tim.
 
 Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
 lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
@@ -159,10 +182,14 @@ dedicated server **belum diimplementasikan**. Domain backend fondasi
 Phase 6 sprint ini (auth token HMAC, profil, match/ranking fondasi,
 matchmaking in-memory per-proses) kini **terimplementasi sebagai
 fondasi** — bukan berarti multiplayer internet atau backend produksi
-sudah selesai; friends fondasi kini terimplementasi dan hasil
+sudah selesai; friends fondasi kini terimplementasi, hasil
 resmi pertandingan memiliki jalur internal khusus dedicated server
 (`POST /internal/matches/{id}/result`) sebagai jalur integritas
-target, sedangkan inventory, tournament, achievement, analytics,
+target, dan producer Godot kini ada untuk jalur itu bila
+`OPENCUE_BACKEND_MATCH_ID` terkonfigurasi — tetapi binding lewat env
+itu masih prototype loopback dan uji rantai buktinya memakai rekaman
+sesi lokal probe, bukan pertandingan sungguhan — sedangkan inventory,
+tournament, achievement, analytics,
 dan moderation **belum diimplementasikan**, Redis **belum dipakai**
 pada sprint ini, dan replay recorder sendiri **belum ditandatangani**
 sehingga belum menjadi bukti anti-cheat.

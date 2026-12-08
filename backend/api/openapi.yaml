@@ -737,7 +737,9 @@ components:
           type: string
           nullable: true
           maxLength: 128
-          description: Hash replay dari dedicated server; null bila kosong/belum ada.
+          description: >-
+            Hash replay SHA-256 hex lowercase 64 karakter ([0-9a-f]{64})
+            dari dedicated server; null bila kosong/belum ada.
           example: null
         elo_changes:
           type: object
@@ -837,9 +839,14 @@ components:
           example: 2
         replay_hash:
           type: string
-          maxLength: 128
-          description: Hash replay dari dedicated server; disimpan apa adanya.
-          example: abc123replay
+          minLength: 64
+          maxLength: 64
+          pattern: '^[0-9a-f]{64}$'
+          description: >-
+            Wajib hash SHA-256 hex lowercase 64 karakter ([0-9a-f]{64})
+            dari dedicated server Godot; format lain ditolak 400.
+            Hash yang valid disimpan apa adanya.
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
     AuthResponse:
       type: object
       required: [token, player]
