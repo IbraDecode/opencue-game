@@ -22,9 +22,20 @@
 #        assignment dinyatakan BLOCKED dengan bukti grep dan runner
 #        MELANJUTKAN rantai lama (reporter) apa adanya; exit akhir
 #        tetap BLOCKED (2), tidak pernah diklaim lulus.
+#   4b. DETEKSI_ATESTASI: deteksi statis gerbang verifikasi dua fase
+#        yang sudah mendarat (backend pending_verification +
+#        verification_status + endpoint verify; probe/reporter
+#        attest_verification_async + verify_replay_text lokal).
+#        Bila belum lengkap, tahap ini BLOCKED dengan bukti grep,
+#        rantai reporter tetap dijalankan apa adanya sebagai
+#        regresi, dan exit akhir tetap BLOCKED (2) — tidak pernah
+#        diklaim lulus untuk gerbang ini.
 #   5. INTERNAL_NEGATIF: POST /internal/matches/<match_id>/result
 #        TANPA header token apa pun; wajib HTTP 401 (token env memang
-#        ter-set). Gagal membatalkan PROBE_REPORTER lama.
+#        ter-set). Gagal membatalkan PROBE_REPORTER lama. BERNILAI
+#        TETAP pada sprint gerbang verifikasi: tanpa token wajib
+#        tetap 401 karena GODOT_SERVER_TOKEN memang ter-set pada
+#        stack proof ini (bukan 503).
 #   6. BUAT_ASSIGNMENT (hanya bila deteksi lulus): proof_setup.py
 #        assignment (POST sebagai A, mundur GET hanya pada 404/405)
 #        lalu assignment-b (GET sebagai B, mundur POST hanya pada
@@ -48,10 +59,17 @@
 #        game over: status bukan finished dan result_source bukan
 #        dedicated_server). Verifikasi ini dijalankan SEBELUM
 #        PROBE_REPORTER lama menyelesaikan match yang sama.
-#   9. PROBE_REPORTER  : rantai lama apa adanya — probe reporter
-#        dedicated server melaporkan hasil ke endpoint internal
-#        bertoken untuk match yang sama (OPENCUE_WINNER_ID=A).
-#   10. VERIFY_BACKEND : rantai lama — GET match pemain A wajib
+#   9. PROBE_REPORTER  : probe reporter dedicated server melaporkan
+#        hasil ke endpoint internal bertoken untuk match yang sama
+#        (OPENCUE_WINNER_ID=A), lalu kini juga melakukan ATESTASI:
+#        verifikasi lokal replay-nya sendiri
+#        (MatchRecorder.verify_replay_text) dan POST verify
+#        (attest_verification_async) ke backend. Atestasi ini
+#        self-attestation oleh proses producer yang sama (lihat
+#        keterbatasan di akhir berkas).
+#   10. VERIFY_BACKEND : GET match pemain A wajib kini berstatus
+#        finished + verification_status verified (bukan lagi cukup
+#        finished/dedicated_server dari fase laporan), ditambah
 #        result_source="dedicated_server" dan replay_hash cocok/
 #        berformat 64-hex terhadap log probe reporter.
 #   11. CLEANUP        : trap EXIT menghapus berkas token/log/flag
@@ -550,6 +568,65 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Tahap DETEKSI_ATESTASI — deteksi statis gerbang verifikasi dua
+# fase yang sudah mendarat: backend (status pending_verification,
+# field verification_status, endpoint verify) dan atestasi pada
+# probe reporter/reporter (attest_verification_async untuk POST
+# verify + verify_replay_text untuk verifikasi lokal). Bila belum
+# lengkap, tahap ini BLOCKED dengan bukti grep dan tercatat
+# sebagai kegagalan pertama (exit akhir 2) agar tidak pernah
+# diklaim lulus tersamar; rantai reporter tetap dijalankan apa
+# adanya sebagai regresi dan VERIFY_BACKEND tetap memakai
+# kriteria baru finished+verified.
+# ---------------------------------------------------------------------------
+echo "=== [DETEKSI_ATESTASI] Memeriksa kode gerbang verifikasi dua fase dan atestasi probe yang sudah mendarat ==="
+ATTEST_BACKEND_OK=0
+ATTEST_PROBE_OK=0
+ATTEST_CODE_OK=0
+if grep -rq "pending_verification" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null \
+    && grep -rq "verification_status" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null \
+    && grep -rqE "InternalVerify|/verify" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null; then
+  ATTEST_BACKEND_OK=1
+fi
+if grep -qE "attest_verification_async|verify_replay_text" "$ROOT/tests/server/probe_reporter.gd" 2>/dev/null \
+    || grep -qE "attest_verification_async" "$ROOT/game/server/backend_reporter.gd" 2>/dev/null; then
+  ATTEST_PROBE_OK=1
+fi
+echo "DETEKSI_ATESTASI: deteksi statis — gerbang_backend=$ATTEST_BACKEND_OK atestasi_probe=$ATTEST_PROBE_OK."
+echo "DETEKSI_ATESTASI: bukti grep backend (pending_verification):"
+grep -rn "pending_verification" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null | head -n 5 || true
+if ! grep -rq "pending_verification" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null; then
+  echo "  (pending_verification tidak ditemukan pada kode backend)" >&2
+fi
+echo "DETEKSI_ATESTASI: bukti grep backend (verification_status):"
+grep -rn "verification_status" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null | head -n 5 || true
+if ! grep -rq "verification_status" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null; then
+  echo "  (verification_status tidak ditemukan pada kode backend)" >&2
+fi
+echo "DETEKSI_ATESTASI: bukti grep backend (endpoint verify):"
+grep -rnE "InternalVerify|/verify" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null | head -n 5 || true
+if ! grep -rqE "InternalVerify|/verify" "$BACKEND_DIR/internal" "$BACKEND_DIR/cmd" 2>/dev/null; then
+  echo "  (endpoint verify tidak ditemukan pada kode backend)" >&2
+fi
+echo "DETEKSI_ATESTASI: bukti grep atestasi pada probe reporter (attest_verification_async/verify_replay_text):"
+grep -nE "attest_verification_async|verify_replay_text" "$ROOT/tests/server/probe_reporter.gd" 2>/dev/null | head -n 10 || true
+if ! grep -qE "attest_verification_async|verify_replay_text" "$ROOT/tests/server/probe_reporter.gd" 2>/dev/null; then
+  echo "  (atestasi tidak ditemukan pada tests/server/probe_reporter.gd)" >&2
+fi
+echo "DETEKSI_ATESTASI: bukti grep atestasi pada BackendReporter (attest_verification_async):"
+grep -nE "attest_verification_async" "$ROOT/game/server/backend_reporter.gd" 2>/dev/null | head -n 5 || true
+if ! grep -qE "attest_verification_async" "$ROOT/game/server/backend_reporter.gd" 2>/dev/null; then
+  echo "  (attest_verification_async tidak ditemukan pada game/server/backend_reporter.gd)" >&2
+fi
+if [ "$ATTEST_BACKEND_OK" -eq 1 ] && [ "$ATTEST_PROBE_OK" -eq 1 ]; then
+  ATTEST_CODE_OK=1
+  echo "DETEKSI_ATESTASI: LULUS deteksi statis (gerbang backend dua fase terdeteksi pada kode aktual dan atestasi probe/reporter terdeteksi); VERIFY_BACKEND memakai kriteria baru finished + verification_status verified."
+else
+  echo "DETEKSI_ATESTASI: BLOCKED — gerbang verifikasi dua fase dan/atau atestasi probe belum mendarat lengkap pada checkpoint ini (gerbang_backend=$ATTEST_BACKEND_OK atestasi_probe=$ATTEST_PROBE_OK), dengan bukti grep di atas. Rantai reporter tetap dijalankan apa adanya sebagai regresi; kriteria VERIFY_BACKEND tetap finished+verified sehingga ketiadaan atestasi terlihat apa adanya. Tahap ini tidak diklaim lulus." >&2
+  catat_kegagalan 2
+fi
+
+# ---------------------------------------------------------------------------
 # Tahap 4: INTERNAL_NEGATIF — POST internal tanpa token ke match nyata
 # sebelum probe sukses. Token env memang ter-set, jadi balasan yang
 # benar adalah 401 (bukan 503). Isi balasan dibuang.
@@ -934,7 +1011,9 @@ fi
 
 # ---------------------------------------------------------------------------
 # Tahap 5: PROBE_REPORTER — probe GDScript dedicated server melaporkan
-# hasil resmi ke backend lewat endpoint internal bertoken.
+# hasil resmi ke backend lewat endpoint internal bertoken, lalu
+# melakukan atestasi (verifikasi lokal replay-nya sendiri + POST
+# verify) sesuai gerbang dua fase sprint ini.
 # ---------------------------------------------------------------------------
 echo "=== [PROBE_REPORTER] Menjalankan probe reporter dedicated server ==="
 PROBE_OK=0
@@ -982,8 +1061,9 @@ fi
 
 # ---------------------------------------------------------------------------
 # Tahap 6: VERIFY_BACKEND — baca ulang match dari backend memakai token
-# A (dari berkas sementara; tidak dicetak), lalu cocokkan sumber hasil,
-# pemenang, dan replay_hash terhadap log probe.
+# A (dari berkas sementara; tidak dicetak), lalu cocokkan status
+# finished, verification_status verified (gerbang dua fase sprint
+# ini), sumber hasil, pemenang, dan replay_hash terhadap log probe.
 # ---------------------------------------------------------------------------
 echo "=== [VERIFY_BACKEND] Memverifikasi hasil tersimpan di backend ==="
 VERIFY_OK=0
@@ -1053,7 +1133,7 @@ lines = []
 for match in matches:
     if isinstance(match, dict) and str(match.get("id")) == target:
         lines.append("found=1")
-        for key in ("status", "winner_id", "result_source", "replay_hash"):
+        for key in ("status", "winner_id", "result_source", "replay_hash", "verification_status"):
             value = match.get(key)
             lines.append(key + "=" + ("" if value is None else str(value)))
         break
@@ -1065,6 +1145,7 @@ PYEOF_INNER
         V_WINNER=""
         V_SOURCE=""
         V_REPLAY_HASH=""
+        V_VERIFICATION=""
         while IFS='=' read -r kunci nilai; do
           case "$kunci" in
             found) V_FOUND="$nilai" ;;
@@ -1072,6 +1153,7 @@ PYEOF_INNER
             winner_id) V_WINNER="$nilai" ;;
             result_source) V_SOURCE="$nilai" ;;
             replay_hash) V_REPLAY_HASH="$nilai" ;;
+            verification_status) V_VERIFICATION="$nilai" ;;
           esac
         done <<< "$VERIFY_PARSED"
 
@@ -1080,9 +1162,13 @@ PYEOF_INNER
           echo "VERIFY_BACKEND: GAGAL — match_id $MATCH_ID tidak ditemukan pada daftar match pemain A." >&2
           VERIFY_GAGAL=1
         else
-          echo "VERIFY_BACKEND: match tersimpan terbaca: status=$V_STATUS winner_id=$V_WINNER result_source=$V_SOURCE replay_hash=$V_REPLAY_HASH"
+          echo "VERIFY_BACKEND: match tersimpan terbaca: status=$V_STATUS verification_status=$V_VERIFICATION winner_id=$V_WINNER result_source=$V_SOURCE replay_hash=$V_REPLAY_HASH"
           if [ "$V_STATUS" != "finished" ]; then
             echo "VERIFY_BACKEND: GAGAL — status match '$V_STATUS' bukan 'finished'." >&2
+            VERIFY_GAGAL=1
+          fi
+          if [ "$V_VERIFICATION" != "verified" ]; then
+            echo "VERIFY_BACKEND: GAGAL — verification_status match '$V_VERIFICATION' bukan 'verified'; gerbang verifikasi dua fase belum lolos (atestasi POST verify probe belum terjadi/berhasil, mis. match masih pending_verification)." >&2
             VERIFY_GAGAL=1
           fi
           if [ "$V_WINNER" != "$PLAYER_A_ID" ]; then
@@ -1128,9 +1214,9 @@ PYEOF_INNER
         if [ "$VERIFY_GAGAL" -eq 0 ]; then
           VERIFY_OK=1
           if [ "$HASH_MODE" = "prefiks" ]; then
-            echo "VERIFY_BACKEND: LULUS TERBATAS — result_source=dedicated_server dan replay_hash tersimpan berformat 64-hex; karena probe hanya mencetak prefiks hash ($HASH_PREFIX...), kesamaan penuh dengan hash probe BELUM terverifikasi (batas ini disengaja dinyatakan)."
+            echo "VERIFY_BACKEND: LULUS TERBATAS — status=finished verification_status=verified result_source=dedicated_server dan replay_hash tersimpan berformat 64-hex; karena probe hanya mencetak prefiks hash ($HASH_PREFIX...), kesamaan penuh dengan hash probe BELUM terverifikasi (batas ini disengaja dinyatakan)."
           else
-            echo "VERIFY_BACKEND: LULUS (result_source=dedicated_server; replay_hash tersimpan sama persis dengan hash penuh 64-hex pada baris PROBE_REPORTER_OK)"
+            echo "VERIFY_BACKEND: LULUS (status=finished verification_status=verified result_source=dedicated_server; replay_hash tersimpan sama persis dengan hash penuh 64-hex pada baris PROBE_REPORTER_OK)"
           fi
         else
           catat_kegagalan 1
@@ -1145,6 +1231,8 @@ echo "- Rantai assignment pada harness ini berhenti pada verifikasi slot/kebenar
 echo "- match_id lewat env OPENCUE_BACKEND_MATCH_ID adalah binding prototype uji ini, bukan bukti pengikatan sesi dedicated server produksi ke match backend."
 echo "- probe reporter memproduksi hash dari rekaman sesi lokalnya sendiri (mensimulasikan produksi hash dedicated server); rantai server_main -> backend pada game_over sungguhan BELUM dicakup uji ini."
 echo "- backend menyimpan replay_hash apa adanya dan tidak memverifikasi isi replay (lihat handler matches); uji ini membuktikan rantai tersimpan, bukan kebenaran isi replay."
+echo "- Atestasi probe pada sprint ini adalah self-attestation oleh proses producer yang sama: probe yang melaporkan hasil juga memverifikasi replay lokalnya sendiri lalu mengatestasikan verdict ke backend. VERIFY_BACKEND membuktikan backend hanya menyelesaikan match sesudah atestasi itu (finished + verification_status verified), bukan verifikasi independen oleh proses/pihak ketiga yang terpisah."
+echo "- Tahap INTERNAL_NEGATIF tetap dipertahankan apa adanya: POST internal hasil tanpa token wajib tetap ditolak 401 karena GODOT_SERVER_TOKEN memang ter-set pada stack proof ini."
 
 echo "=== Uji pembuktian rantai server selesai (exit akhir = kegagalan pertama: $FINAL_EXIT) ==="
 exit "$FINAL_EXIT"

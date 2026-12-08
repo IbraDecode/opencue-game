@@ -46,17 +46,34 @@ extends Node
 ## token; perilaku itu disengaja untuk diagnosis, bukan kegagalan
 ## diam-diam di sisi reporter.
 ##
-## Request laporan dan request assignment masing-masing memakai satu
-## HTTPRequest child terpisah yang dipakai ulang, sehingga fetch
-## assignment saat startup tidak pernah bentrok dengan laporan hasil:
-## bila request sejenisnya masih berjalan, panggilan baru untuk
-## jalur itu diabaikan dan sinyalnya segera dipancarkan dengan error
-## deskriptif, sehingga pemanggil tidak pernah menunggu dua hasil
-## sekaligus pada jalur yang sama. Nilai token tidak pernah dicetak
-## oleh kelas ini.
+## Request laporan, request assignment, dan request atestasi
+## verifikasi masing-masing memakai satu HTTPRequest child terpisah
+## yang dipakai ulang, sehingga fetch assignment saat startup tidak
+## pernah bentrok dengan laporan hasil, dan atestasi tidak pernah
+## bentrok dengan keduanya: bila request sejenisnya masih berjalan,
+## panggilan baru untuk jalur itu diabaikan dan sinyalnya segera
+## dipancarkan dengan error deskriptif, sehingga pemanggil tidak
+## pernah menunggu dua hasil sekaligus pada jalur yang sama. Jalur
+## atestasi memakai child terpisah (bukan child laporan bergantian)
+## karena atestasi sengaja dipanggil dari handler report_completed
+## pemanggil sesudah laporan selesai; child sendiri membuat status
+## in-flight laporan tidak pernah tercampur dengan atestasi.
+## Nilai token tidak pernah dicetak oleh kelas ini.
+##
+## Kontrak atestasi: attest_verification_async(match_id, verdict,
+## verifier_instance_id) mengirim POST
+## {base_url}/internal/matches/{match_id}/verify dengan header
+## X-Server-Token yang sama dan body persis
+## {"verdict": ..., "verifier_instance_id": ...}; selesai dilaporkan
+## tepat satu kali lewat attestation_completed(result) dengan bentuk
+## yang sama persis dengan report_completed
+## ({"ok", "status", "data", "error"}). Kelas ini tidak menilai
+## verdict dan tidak mensimulasikan apa pun: pemanggil yang sudah
+## menjalankan verifikasi lokal menyerahkan verdict-nya.
 
 signal report_completed(result: Dictionary)
 signal assignment_fetched(data: Dictionary, error: String)
+signal attestation_completed(result: Dictionary)
 
 var base_url: String = "http://127.0.0.1:8080"
 var server_token: String = ""
@@ -70,6 +87,12 @@ var _pending_url: String = ""
 var _assignment_http: HTTPRequest = null
 var _assignment_in_flight: bool = false
 var _pending_assignment_url: String = ""
+
+## HTTPRequest child terpisah khusus atestasi verifikasi, plus status
+## in-flight dan URL yang sedang berjalan untuk pesan error handler.
+var _attestation_http: HTTPRequest = null
+var _attestation_in_flight: bool = false
+var _pending_attestation_url: String = ""
 
 
 func _ready() -> void:
@@ -142,6 +165,51 @@ func report_result_async(match_id: int, winner_id: int,
 		_in_flight = false
 		_pending_url = ""
 		report_completed.emit(_make_result(false, 0, {},
+			"gagal memulai request HTTP POST %s (Error=%d)"
+			% [url, start_err]))
+
+
+## Kirim atestasi verifikasi satu pertandingan secara asinkron:
+## POST {base_url}/internal/matches/{match_id}/verify dengan header
+## X-Server-Token yang sama dengan laporan hasil dan body persis
+## {"verdict": verdict, "verifier_instance_id": verifier_instance_id}.
+## Selesai (sukses, gagal HTTP, atau gagal memulai request) dilaporkan
+## tepat satu kali lewat attestation_completed dengan bentuk result
+## yang sama persis dengan report_completed. Bila request atestasi
+## sebelumnya masih berjalan, panggilan ini diabaikan dan
+## attestation_completed segera dipancarkan dengan ok=false
+## deskriptif. Verdict ("verified"/"rejected") adalah hasil
+## verifikasi lokal pemanggil; kelas ini hanya meneruskannya.
+func attest_verification_async(match_id: int, verdict: String,
+		verifier_instance_id: String) -> void:
+	if base_url == "":
+		attestation_completed.emit(_make_result(false, 0, {},
+			"base_url BackendReporter kosong; panggil configure() terlebih dahulu."))
+		return
+	var http := _ensure_attestation_http()
+	if _attestation_in_flight or http.get_http_client_status() == HTTPClient.STATUS_REQUESTING:
+		attestation_completed.emit(_make_result(false, 0, {},
+			"atestasi verifikasi lain masih berjalan pada instance BackendReporter "
+			+ "ini; panggilan untuk match_id=%d diabaikan "
+			+ "(satu instance hanya melayani satu atestasi aktif)."
+			% match_id))
+		return
+	var url := base_url + "/internal/matches/%d/verify" % match_id
+	var headers := PackedStringArray(["Content-Type: application/json"])
+	if server_token != "":
+		headers.append("X-Server-Token: " + server_token)
+	var body := {
+		"verdict": verdict,
+		"verifier_instance_id": verifier_instance_id,
+	}
+	var body_text := JSON.stringify(body)
+	_attestation_in_flight = true
+	_pending_attestation_url = url
+	var start_err := http.request(url, headers, HTTPClient.METHOD_POST, body_text)
+	if start_err != OK:
+		_attestation_in_flight = false
+		_pending_attestation_url = ""
+		attestation_completed.emit(_make_result(false, 0, {},
 			"gagal memulai request HTTP POST %s (Error=%d)"
 			% [url, start_err]))
 
@@ -273,6 +341,60 @@ func _on_request_completed(result_code: int, response_code: int,
 	report_completed.emit(_make_result(true, status, data, ""))
 
 
+## Penerima request_completed atestasi verifikasi: parse body JSON
+## secara aman lalu pancarkan attestation_completed tepat satu kali.
+## Pola sama persis dengan _on_request_completed jalur laporan:
+## body yang bukan JSON sah atau bukan objek dilaporkan sebagai
+## error deskriptif, bukan sukses diam-diam dengan data kosong.
+func _on_attestation_request_completed(result_code: int, response_code: int,
+		_headers: PackedStringArray, body: PackedByteArray) -> void:
+	if not _attestation_in_flight:
+		return
+	_attestation_in_flight = false
+	var url := _pending_attestation_url
+	_pending_attestation_url = ""
+	var status := response_code
+	var text := body.get_string_from_utf8()
+	var data: Dictionary = {}
+	if text.strip_edges() != "":
+		var json := JSON.new()
+		var parse_err := json.parse(text)
+		if parse_err != OK:
+			attestation_completed.emit(_make_result(false, status, {},
+				"body respons bukan JSON sah dari POST %s "
+				% url
+				+ "(status=%d, result=%d): %s"
+				% [status, result_code, json.get_error_message()]))
+			return
+		if json.data is Dictionary:
+			data = json.data
+		else:
+			attestation_completed.emit(_make_result(false, status, {},
+				"body JSON respons bukan objek dari POST %s "
+				% url
+				+ "(status=%d, result=%d, tipe=%s)"
+				% [status, result_code, typeof(json.data)]))
+			return
+	if result_code != HTTPRequest.RESULT_SUCCESS:
+		var transport_error := ("request HTTP gagal dari POST %s "
+			% url
+			+ "(result=%d, status=%d)" % [result_code, status])
+		var server_msg := _server_error_message(data)
+		if server_msg != "":
+			transport_error += ": " + server_msg
+		attestation_completed.emit(_make_result(false, status, data, transport_error))
+		return
+	if status < 200 or status >= 300:
+		var message := _server_error_message(data)
+		if message == "":
+			message = "HTTP %d dari server" % status
+		else:
+			message = "HTTP %d: %s" % [status, message]
+		attestation_completed.emit(_make_result(false, status, data, message))
+		return
+	attestation_completed.emit(_make_result(true, status, data, ""))
+
+
 ## Penerima request_completed fetch assignment: parse body JSON
 ## secara aman lalu pancarkan assignment_fetched tepat satu kali.
 ## Kegagalan transport/status/parse dilaporkan lewat error deskriptif
@@ -324,6 +446,18 @@ func _on_assignment_request_completed(result_code: int, response_code: int,
 		assignment_fetched.emit({}, message)
 		return
 	assignment_fetched.emit(data, "")
+
+
+## Buat satu HTTPRequest child terpisah untuk atestasi verifikasi
+## (timeout 30 detik) dan pakai ulang.
+func _ensure_attestation_http() -> HTTPRequest:
+	if _attestation_http == null:
+		_attestation_http = HTTPRequest.new()
+		_attestation_http.timeout = 30.0
+		_attestation_http.request_completed.connect(
+			_on_attestation_request_completed)
+		add_child(_attestation_http)
+	return _attestation_http
 
 
 ## Buat satu HTTPRequest child terpisah untuk fetch assignment

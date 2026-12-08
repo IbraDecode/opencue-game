@@ -32,16 +32,17 @@ type authJSON struct {
 }
 
 type matchJSON struct {
-	ID              int64          `json:"id"`
-	Mode            string         `json:"mode"`
-	Player1ID       int64          `json:"player1_id"`
-	Player2ID       int64          `json:"player2_id"`
-	Status          string         `json:"status"`
-	WinnerID        *int64         `json:"winner_id"`
-	ResultSource    string         `json:"result_source"`
-	ReplayHash      *string        `json:"replay_hash"`
-	ReplaySignature *string        `json:"replay_signature"`
-	EloChanges      map[string]int `json:"elo_changes"`
+	ID                 int64          `json:"id"`
+	Mode               string         `json:"mode"`
+	Player1ID          int64          `json:"player1_id"`
+	Player2ID          int64          `json:"player2_id"`
+	Status             string         `json:"status"`
+	VerificationStatus string         `json:"verification_status"`
+	WinnerID           *int64         `json:"winner_id"`
+	ResultSource       string         `json:"result_source"`
+	ReplayHash         *string        `json:"replay_hash"`
+	ReplaySignature    *string        `json:"replay_signature"`
+	EloChanges         map[string]int `json:"elo_changes"`
 }
 
 type errorJSON struct {
@@ -270,7 +271,8 @@ func TestMatchRankedSeriCasualDanReplay(t *testing.T) {
 	}
 	match := lm.Matches[0]
 	if match.Player1ID != a.Player.ID || match.Player2ID != b.Player.ID ||
-		match.Status != "pending" || match.WinnerID != nil || match.EloChanges != nil {
+		match.Status != "pending" || match.WinnerID != nil || match.EloChanges != nil ||
+		match.VerificationStatus != "unverified" {
 		t.Fatalf("match baru tidak sesuai kontrak: %+v body %s", match, raw)
 	}
 
@@ -319,7 +321,7 @@ func TestMatchRankedSeriCasualDanReplay(t *testing.T) {
 		t.Fatalf("result ranked (laporan pertama): status %d body %s, ingin 200", code, raw)
 	}
 	pending := decodeJSON[matchJSON](t, raw)
-	if pending.Status != "pending" || pending.EloChanges != nil {
+	if pending.Status != "pending" || pending.EloChanges != nil || pending.VerificationStatus != "unverified" {
 		t.Fatalf("laporan pertama harus tetap pending tanpa Elo: %+v body %s", pending, raw)
 	}
 	code, _ = doReq(t, h, http.MethodPost, fmt.Sprintf("/api/v1/matches/%d/result", match.ID), map[string]any{
@@ -335,7 +337,8 @@ func TestMatchRankedSeriCasualDanReplay(t *testing.T) {
 		t.Fatalf("result ranked (konfirmasi): status %d body %s, ingin 200", code, raw)
 	}
 	hasil := decodeJSON[matchJSON](t, raw)
-	if hasil.Status != "finished" || hasil.WinnerID == nil || *hasil.WinnerID != b.Player.ID {
+	if hasil.Status != "finished" || hasil.WinnerID == nil || *hasil.WinnerID != b.Player.ID ||
+		hasil.VerificationStatus != "participant_confirmed" {
 		t.Fatalf("hasil match tidak sesuai: %+v", hasil)
 	}
 	keyA := fmt.Sprintf("%d", a.Player.ID)
@@ -416,7 +419,8 @@ func TestMatchRankedSeriCasualDanReplay(t *testing.T) {
 		t.Fatalf("result casual seri (konfirmasi): status %d body %s, ingin 200", code, raw)
 	}
 	hasilCasual := decodeJSON[matchJSON](t, raw)
-	if hasilCasual.WinnerID != nil || hasilCasual.EloChanges != nil || hasilCasual.Status != "finished" {
+	if hasilCasual.WinnerID != nil || hasilCasual.EloChanges != nil || hasilCasual.Status != "finished" ||
+		hasilCasual.VerificationStatus != "participant_confirmed" {
 		t.Fatalf("hasil casual seri tidak sesuai: %+v body %s", hasilCasual, raw)
 	}
 	_, rawA = doReq(t, h, http.MethodGet, fmt.Sprintf("/api/v1/players/%d", a.Player.ID), nil, a.Token)
@@ -490,7 +494,8 @@ func TestMatchmakingPairing(t *testing.T) {
 		t.Fatalf("list match p1: status %d body %s", code, raw)
 	}
 	lm := decodeJSON[matchesJSON](t, raw)
-	if len(lm.Matches) != 1 || lm.Matches[0].ID != *q2.MatchID || lm.Matches[0].Status != "pending" {
+	if len(lm.Matches) != 1 || lm.Matches[0].ID != *q2.MatchID || lm.Matches[0].Status != "pending" ||
+		lm.Matches[0].VerificationStatus != "unverified" {
 		t.Fatalf("match pairing p1 salah: %+v", lm.Matches)
 	}
 

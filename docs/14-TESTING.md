@@ -206,12 +206,14 @@
   yang diterima sebagai bukti (v1 ditolak), hash SHA-256 atas
   string `replay_json` persis, putar ulang harus mereproduksi
   `final_state`, winner harus game over, dan `replay_signature`
-  diverifikasi terhadap tuple hasil. Verifier ini adalah
-  pemeriksaan tersendiri, bukan syarat wajib backend sebelum hasil
-  diterima (backend memverifikasi HMAC dan ikatan hash isi replay,
-  bukan putar ulang bukti penuh).
-  Dokumen ini tidak mencantumkan angka jumlah pemeriksaan untuk
-  bullet ini.
+  diverifikasi terhadap tuple hasil. Verifier ini kini menjadi
+  gerbang penerimaan: hasil dedicated_server berstatus
+  `pending_verification` dan Elo/status finished hanya diterapkan
+  sesudah atestasi verifier (backend sendiri tidak memutar ulang
+  replay — pemeriksaan isi adalah verifier Godot). Hasil verifikasi
+  pemimpin tim 8 Des 2026 pada kode final: 12 lulus, 0 gagal
+  (termasuk manifest config, domain winner backend eksplisit, dan
+  sidik jari round-trip JSON).
 - **Harness instance proof** (`tools/run-instance-proof-test.sh`):
   **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
   Harness ini menjalankan rantai per-instance end-to-end: backend
@@ -250,6 +252,52 @@
   pemeriksaan bukti terpisah di luar backend dan di luar proses
   server yang memainkan pertandingan. Dokumen ini tidak
   mencantumkan angka jumlah pemeriksaan untuk bullet ini.
+- **Gerbang verifikasi dua fase hasil dedicated server**:
+  **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
+  Cakupannya adalah mekanisme gerbang dua fase (lihat ADR 0003,
+  `docs/06-MULTIPLAYER.md`, `docs/07-BACKEND.md`, dan
+  `docs/12-DATABASE.md`): tes Go pada
+  `backend/cmd/api/verification_test.go` membuktikan laporan
+  internal kini hanya merekam `pending_verification` tanpa
+  perubahan rating/statistik dan tanpa winner publik untuk seri,
+  peserta biasa dan laporan internal kedua ditolak konflik
+  selama menunggu verifikasi, replay tetap terbaca lewat jalur
+  internal selama menunggu, verify sebelum ada laporan server
+  ditolak konflik, verdict `verified` menerapkan penyelesaian
+  termasuk seri lewat `server_winner_id`, verdict `rejected`
+  menandai `rejected_verification` tanpa Elo, dan validasi
+  endpoint verify (token server, verdict, dan instance
+  verifier); suite verifier Godot pada
+  `tests/core/run_verifier_tests.gd` membuktikan gerbang
+  manifest config — sidik jari config default cocok dengan
+  entri manifest dan terbawa pada hasil sukses, config yang
+  dimanipulasi tetap ditolak di gerbang manifest walau putar
+  ulang dan tanda tangan yang dihitung ulang sama-sama cocok,
+  dan `config_version` tak dikenal gagal di gerbang versi.
+  Atestasi pada sprint ini adalah self-attestation prototype
+  oleh proses server yang sama, sehingga cakupan ini tidak
+  menyatakan verifier proses terpisah sudah terbukti. Dokumen
+  ini tidak mencantumkan angka jumlah pemeriksaan untuk bullet
+  ini.
+- **Harness orkestrasi — pembaruan gerbang verifikasi**:
+  **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
+  Harness orkestrasi (`tools/run-orchestrated-match-test.sh`)
+  kini mendeteksi kontrak verify-after-report secara statis
+  (env server dan gerbang backend dua fase) dan memblokir
+  peluncuran bila kontrak itu belum lengkap, meluncurkan server
+  dengan verifikasi pasca-laporan aktif, mensyaratkan penanda
+  atestasi pada log server, lalu membaca hasil backend hanya
+  sebagai lulus bila match sudah `finished` dengan
+  `verification_status = verified` dan sumber dedicated server
+  sesudah atestasi — bukan lagi `finished` langsung sesudah
+  laporan; tahap verifier CLI atas berkas persisten tetap
+  berjalan terpisah sesudahnya dengan winner backend. Harness
+  server-proof (`tools/run-server-proof-test.sh`) diperbarui
+  sejalan: deteksi statis gerbang atestasi backend dan probe,
+  probe mengatestasikan verdict-nya sendiri sebagai
+  self-attestation prototype, dan kriteria backend-nya kini
+  `finished` + `verification_status = verified`. Dokumen ini
+  tidak mencantumkan angka jumlah pemeriksaan untuk bullet ini.
 
 ## Target performa (target engineering — BUKAN hasil terukur)
 

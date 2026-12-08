@@ -73,9 +73,10 @@ func buildHandler(st store.Store, secret string) http.Handler {
 // dilindungi middleware RequireAuth. Routing memakai pola {id} Go 1.22;
 // pemeriksaan metode dilakukan per handler agar metode yang salah
 // membalas 404 JSON sesuai perilaku fondasi. Endpoint
-// /internal/matches/{id}/result, /internal/matches/{id}/assignment,
-// dan /internal/matches/{id}/replay sengaja di luar /api/v1 dan tanpa
-// Bearer pemain: ketiganya memakai header X-Server-Token
+// /internal/matches/{id}/result, /internal/matches/{id}/verify,
+// /internal/matches/{id}/assignment, dan
+// /internal/matches/{id}/replay sengaja di luar /api/v1 dan tanpa
+// Bearer pemain: semuanya memakai header X-Server-Token
 // (serverToken); token kosong berarti endpoint itu nonaktif (503).
 func buildHandlerWithServerToken(st store.Store, secret string, serverToken string) http.Handler {
 	authHandler := &auth.Handler{Store: st, Secret: secret}
@@ -109,6 +110,7 @@ func buildHandlerWithServerToken(st store.Store, secret string, serverToken stri
 	mux.Handle("/api/v1/friends", protected(friendsHandler.ListFriends))
 	mux.Handle("/api/v1/friends/{player_id}", protected(friendsHandler.DeleteFriend))
 	mux.HandleFunc("/internal/matches/{id}/result", matchesHandler.InternalResult)
+	mux.HandleFunc("/internal/matches/{id}/verify", matchesHandler.InternalVerify)
 	mux.HandleFunc("/internal/matches/{id}/assignment", matchesHandler.InternalAssignment)
 	mux.HandleFunc("/internal/matches/{id}/replay", matchesHandler.InternalReplay)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

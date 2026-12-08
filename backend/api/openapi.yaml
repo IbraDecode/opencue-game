@@ -238,8 +238,12 @@ paths:
       description: >-
         Hanya peserta. winner_id 0 berarti seri (ranked dan casual sama-sama
         boleh). Ranked menerapkan Elo K=32 dan menulis ranking_history secara
-        transaksional; casual hanya statistik W/L/D. Match yang sudah selesai
-        ditolak 409.
+        transaksional; casual hanya statistik W/L/D. Penyelesaian jalur
+        peserta menandai verification_status participant_confirmed. Match
+        yang sudah selesai ditolak 409, dan match yang hasil dedicated
+        server-nya sedang menunggu verifikasi (pending_verification) atau
+        sudah ditolak verifikator (rejected_verification) juga ditolak 409
+        dengan pesan "Hasil server menunggu verifikasi replay."
       security:
         - bearerAuth: []
       operationId: reportMatchResult
@@ -280,7 +284,17 @@ paths:
         '404':
           $ref: '#/components/responses/MatchNotFound'
         '409':
-          $ref: '#/components/responses/Conflict'
+          description: >-
+            Match sudah selesai, kedua laporan berbeda, atau hasil server
+            menunggu/ditolak verifikasi replay.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: conflict
+                  message: Hasil server menunggu verifikasi replay.
   /api/v1/matches/{id}/assignment:
     post:
       tags: [matches]
@@ -676,13 +690,17 @@ paths:
         ditolak 400 dengan pesan "replay_hash tidak cocok dengan isi
         replay_json.". Backend tetap tidak memutar ulang replay —
         hanya mengikat hash ke isi itu, lalu menyimpannya apa adanya.
-        Hasil diterapkan langsung
-        (result_source dedicated_server, replay_hash, replay_signature,
-        config_version, dan replay_json tersimpan dalam satu transaksi)
-        melewati konfirmasi dua pihak. replay_json dan config_version
-        tidak pernah muncul pada respons Match; replay_json yang
-        tersimpan hanya dapat dibaca lewat GET
-        /internal/matches/{id}/replay.
+        Hasil hanya DIREKAM (fase pertama dua fase) melewati konfirmasi
+        dua pihak: status dan verification_status menjadi
+        pending_verification, result_source dedicated_server, dan
+        replay_hash, replay_signature, config_version, dan replay_json
+        tersimpan dalam satu transaksi perekaman — Elo, statistik, dan
+        ranking_history BELUM diterapkan (elo_changes null pada balasan
+        200) dan baru diterapkan lewat POST
+        /internal/matches/{id}/verify sesudah verifikator memeriksa
+        replay. replay_json dan config_version tidak pernah muncul pada
+        respons Match; replay_json yang tersimpan hanya dapat dibaca
+        lewat GET /internal/matches/{id}/replay.
       security:
         - serverToken: []
       operationId: submitInternalMatchResult
@@ -701,7 +719,10 @@ paths:
               $ref: '#/components/schemas/InternalMatchResultRequest'
       responses:
         '200':
-          description: Match selesai dari dedicated server.
+          description: >-
+            Hasil direkam sebagai pending_verification (verification_status
+            pending_verification, elo_changes null); Elo belum diterapkan
+            dan menunggu POST /internal/matches/{id}/verify.
           content:
             application/json:
               schema:
@@ -722,6 +743,95 @@ paths:
           $ref: '#/components/responses/MatchNotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '503':
+          description: Endpoint internal server tidak aktif (env token kosong).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: disabled
+                  message: Endpoint internal server tidak aktif.
+  /internal/matches/{id}/verify:
+    post:
+      tags: [internal]
+      summary: Keputusan verifikator atas hasil dedicated server (fase kedua)
+      description: >-
+        Di luar /api/v1 dan tanpa Bearer pemain. Header X-Server-Token
+        dibandingkan constant-time dengan env GODOT_SERVER_TOKEN dengan
+        pola auth yang sama persis dengan POST /internal/matches/{id}/result;
+        bila env kosong endpoint nonaktif (503 disabled). Endpoint ini
+        adalah fase kedua penyelesaian hasil dedicated server dua fase:
+        ia hanya berlaku untuk match berstatus pending_verification yang
+        direkam POST /internal/matches/{id}/result. Body wajib memuat
+        verdict ("verified" atau "rejected"; nilai lain 400) dan
+        verifier_instance_id (string 1..64 karakter; kosong atau lebih
+        dari 64 karakter 400; hanya divalidasi bentuknya, tidak disimpan).
+        verdict verified menerapkan penyelesaian secara transaksional
+        (Elo ranked K=32, statistik W/L/D, ranking_history) memakai
+        winner yang dilaporkan server — termasuk seri — lalu menandai
+        status finished dengan verification_status verified; balasan 200
+        adalah match selesai beserta elo_changes ranked. verdict rejected
+        menandai status rejected_verification dengan verification_status
+        rejected tanpa pernah menerapkan Elo; balasan 200 adalah match
+        rejected_verification itu. Match yang tidak sedang
+        pending_verification membalas 409 dengan pesan "Pertandingan
+        tidak sedang menunggu verifikasi.". Backend tetap tidak
+        mensimulasikan atau memutar ulang replay: keputusan verified
+        adalah keputusan verifikator eksternal yang memeriksa
+        replay_json lewat GET /internal/matches/{id}/replay lebih dulu.
+      security:
+        - serverToken: []
+      operationId: verifyInternalMatchResult
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InternalVerifyRequest'
+      responses:
+        '200':
+          description: >-
+            Keputusan diterapkan: match finished/verified beserta
+            elo_changes (ranked) untuk verdict verified, atau match
+            rejected_verification/rejected tanpa Elo untuk verdict
+            rejected.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Match'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Token server tidak valid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: unauthorized
+                  message: Token server tidak valid.
+        '404':
+          $ref: '#/components/responses/MatchNotFound'
+        '409':
+          description: Pertandingan tidak sedang menunggu verifikasi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: conflict
+                  message: Pertandingan tidak sedang menunggu verifikasi.
         '503':
           description: Endpoint internal server tidak aktif (env token kosong).
           content:
@@ -800,7 +910,11 @@ paths:
         401. Mengembalikan replay_json yang disimpan oleh POST
         /internal/matches/{id}/result apa adanya beserta winner_id
         (null bila seri), replay_hash, replay_signature, dan
-        config_version tersimpan. Backend tidak memverifikasi isi
+        config_version tersimpan. Replay ini juga tersedia saat match
+        masih pending_verification (sesudah perekaman lewat POST
+        /internal/matches/{id}/result, sebelum POST
+        /internal/matches/{id}/verify) agar verifikator dapat
+        memeriksanya lebih dulu. Backend tidak memverifikasi isi
         replay terhadap replay_hash pada endpoint ini maupun saat
         penyimpanan. Match tak ada membalas 404 "Pertandingan tidak
         ditemukan."; replay_json NULL (match selesai lewat jalur
@@ -942,7 +1056,7 @@ components:
         properti skema ini dan tidak pernah muncul pada respons
         Match (struct Go menandainya json:"-"); keduanya hanya
         tersedia lewat GET /internal/matches/{id}/replay.
-      required: [id, mode, player1_id, player2_id, status, winner_id, result_source, replay_hash, replay_signature, elo_changes]
+      required: [id, mode, player1_id, player2_id, status, winner_id, result_source, verification_status, replay_hash, replay_signature, elo_changes]
       properties:
         id:
           type: integer
@@ -962,7 +1076,7 @@ components:
           example: 2
         status:
           type: string
-          enum: [pending, finished]
+          enum: [pending, finished, pending_verification, rejected_verification]
           example: pending
         winner_id:
           type: integer
@@ -974,6 +1088,18 @@ components:
           enum: [participants, dedicated_server]
           description: Asal hasil; participants adalah jalur peserta biasa (default), dedicated_server dari server pertandingan.
           example: participants
+        verification_status:
+          type: string
+          enum: [unverified, pending_verification, verified, rejected, participant_confirmed]
+          description: >-
+            Keadaan verifikasi hasil, terpisah dari status match: unverified
+            untuk match baru dan jalur peserta yang belum selesai;
+            pending_verification selama hasil dedicated server menunggu
+            keputusan POST /internal/matches/{id}/verify (Elo belum
+            diterapkan); verified sesudah verdict verified; rejected
+            sesudah verdict rejected; participant_confirmed sesudah
+            penyelesaian lewat jalur peserta.
+          example: unverified
         replay_hash:
           type: string
           nullable: true
@@ -1139,10 +1265,33 @@ components:
             Tidak ikut dalam pesan HMAC replay_signature; backend
             hanya mengikat hash ke isi itu (tanpa memutar ulang
             replay), lalu menyimpannya apa adanya dalam transaksi
-            penyelesaian yang sama, dan dapat dibaca lewat GET
+            perekaman yang sama (status pending_verification; Elo
+            belum diterapkan dan hanya diterapkan lewat POST
+            /internal/matches/{id}/verify), dan dapat dibaca lewat GET
             /internal/matches/{id}/replay. Tidak pernah muncul pada
             respons Match biasa.
           example: '{"config_version":2,"actions":[]}'
+    InternalVerifyRequest:
+      type: object
+      required: [verdict, verifier_instance_id]
+      properties:
+        verdict:
+          type: string
+          enum: [verified, rejected]
+          description: >-
+            Keputusan verifikator atas replay hasil dedicated server yang
+            direkam sebagai pending_verification. Nilai lain (termasuk
+            kosong) ditolak 400.
+          example: verified
+        verifier_instance_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: >-
+            Identitas instance verifikator (1..64 karakter; kosong atau
+            lebih dari 64 karakter ditolak 400). Hanya divalidasi
+            bentuknya oleh backend pada sprint ini dan tidak disimpan.
+          example: verifikator-1
     InternalReplayResponse:
       type: object
       required: [match_id, winner_id, replay_hash, replay_signature, config_version, replay_json]

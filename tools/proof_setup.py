@@ -46,7 +46,8 @@
 #     GET /api/v1/players/{player_a_id}/matches; dari daftar itu dicari
 #     match_id yang diminta.
 #   - stdout HANYA satu baris JSON {match_id, player_a_id, status,
-#     winner_id, replay_hash, result_source} untuk dibaca runner;
+#     winner_id, replay_hash, result_source, verification_status}
+#     untuk dibaca runner;
 #     winner_id/replay_hash boleh null pada match yang belum selesai
 #     (penilaian akhir urusan runner). Diagnostik stderr hanya
 #     menyebut status, winner_id, dan prefiks hash — token dan hash
@@ -483,13 +484,27 @@ def cmd_match_result(args):
             "replay_hash match %d pada daftar pemain A bukan string" % args.match_id)
     status_match = str(ditemukan.get("status", ""))
     result_source = str(ditemukan.get("result_source", ""))
+    # Gerbang verifikasi dua fase: verification_status backend
+    # (unverified/pending_verification/verified/rejected/
+    # participant_confirmed). Kunci cadangan hanya dibaca bila kunci
+    # utama absen; nilai apa adanya diteruskan ke runner untuk
+    # dinilai (runner yang menuntut "verified" pada tahapnya).
+    verification_status = ditemukan.get("verification_status")
+    if verification_status is None:
+        verification_status = ditemukan.get("verification_state")
+    if verification_status is None:
+        verification_status = ""
+    if not isinstance(verification_status, str):
+        verification_status = str(verification_status)
 
     print("MATCH_RESULT: match_id=%d status=%s winner_id=%s "
           "replay_hash_prefix=%s panjang_replay_hash=%d result_source=%s "
+          "verification_status=%s "
           "(token A dari berkas sementara 0600, tidak dicetak)"
           % (args.match_id, status_match,
              winner_id if winner_id is not None else "null",
-             replay_hash[:12], len(replay_hash), result_source),
+             replay_hash[:12], len(replay_hash), result_source,
+             verification_status),
           file=sys.stderr)
     # Satu-satunya stdout: JSON yang dibaca runner bash (hash penuh di
     # sini hanya hidup di tangkapan runner, tidak di-echo runner).
@@ -500,6 +515,7 @@ def cmd_match_result(args):
         "winner_id": winner_id,
         "replay_hash": replay_hash,
         "result_source": result_source,
+        "verification_status": verification_status,
     }) + "\n")
     return 0
 

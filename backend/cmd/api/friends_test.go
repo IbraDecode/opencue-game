@@ -2,7 +2,8 @@
 // (httptest dengan MemoryStore): alur request -> list incoming ->
 // accept oleh addressee -> list friends tanpa email -> delete,
 // penolakan self/duplikat/decline yang memblokir, serta token
-// X-Server-Token (nonaktif 503, salah 401, benar menyelesaikan match).
+// X-Server-Token (nonaktif 503, salah 401, benar merekam hasil lalu
+// verifikasi dua fase).
 package main
 
 import (
@@ -85,6 +86,27 @@ func buatMatchRankedMatchmaking(t *testing.T, h http.Handler, a, b authJSON) mat
 		t.Fatalf("matchmaking harus membuat tepat satu match: %+v", lm.Matches)
 	}
 	return lm.Matches[0]
+}
+
+// panggilVerifyInternal menjalankan POST
+// /internal/matches/{id}/verify dengan token server yang diberikan
+// (body apa adanya agar kasus validasi 400 dapat diuji).
+func panggilVerifyInternal(t *testing.T, h http.Handler, matchID int64, body any, serverToken string) (int, []byte) {
+	t.Helper()
+	return doReqServerToken(t, h, http.MethodPost, fmt.Sprintf("/internal/matches/%d/verify", matchID), body, serverToken)
+}
+
+// verifikasiVerified memanggil verify dengan verdict verified dan
+// instance contoh, menuntut 200, lalu mengembalikan match hasilnya.
+func verifikasiVerified(t *testing.T, h http.Handler, matchID int64, serverToken string) matchJSON {
+	t.Helper()
+	code, raw := panggilVerifyInternal(t, h, matchID, map[string]any{
+		"verdict": "verified", "verifier_instance_id": "verifikator-uji-1",
+	}, serverToken)
+	if code != http.StatusOK {
+		t.Fatalf("verify verified match %d: status %d body %s, ingin 200", matchID, code, raw)
+	}
+	return decodeJSON[matchJSON](t, raw)
 }
 
 func TestFriendsFlow(t *testing.T) {
@@ -311,8 +333,9 @@ func TestInternalResultServer(t *testing.T) {
 
 	// Jalur peserta biasa: match pending dari matchmaking berumber
 	// "participants" dan replay_hash null.
-	if match.ResultSource != "participants" || match.ReplayHash != nil || match.ReplaySignature != nil || match.Status != "pending" {
-		t.Fatalf("match matchmaking harus participants/null/pending: %+v", match)
+	if match.ResultSource != "participants" || match.ReplayHash != nil || match.ReplaySignature != nil || match.Status != "pending" ||
+		match.VerificationStatus != "unverified" {
+		t.Fatalf("match matchmaking harus participants/null/pending/unverified: %+v", match)
 	}
 
 	pathInternal := fmt.Sprintf("/internal/matches/%d/result", match.ID)
@@ -371,9 +394,11 @@ func TestInternalResultServer(t *testing.T) {
 		}
 	}
 
-	// Token header dan tanda tangan benar: match ranked selesai
-	// langsung (tanpa konfirmasi peserta), result_source
-	// dedicated_server, replay_hash dan replay_signature tersimpan.
+	// Token header dan tanda tangan benar: hasil DIREKAM sebagai
+	// pending_verification (fase pertama dua fase, tanpa konfirmasi
+	// peserta), result_source dedicated_server,
+	// replay_hash/replay_signature tersimpan, dan Elo BELUM
+	// diterapkan (elo_changes null, rating kedua pemain tetap 1000).
 	sigBenar := tandaTanganHasil("token-server-rahasia-uji", match.ID, b.Player.ID, hashValid, 2)
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathInternal,
 		map[string]any{
@@ -385,20 +410,25 @@ func TestInternalResultServer(t *testing.T) {
 		t.Fatalf("internal token benar: status %d body %s, ingin 200", code, raw)
 	}
 	hasil := decodeJSON[matchJSON](t, raw)
-	if hasil.Status != "finished" || hasil.WinnerID == nil || *hasil.WinnerID != b.Player.ID ||
+	if hasil.Status != "pending_verification" || hasil.VerificationStatus != "pending_verification" ||
+		hasil.WinnerID == nil || *hasil.WinnerID != b.Player.ID ||
 		hasil.ResultSource != "dedicated_server" || hasil.ReplayHash == nil || *hasil.ReplayHash != hashValid ||
-		hasil.ReplaySignature == nil || *hasil.ReplaySignature != sigBenar {
-		t.Fatalf("hasil internal tidak sesuai: %+v body %s", hasil, raw)
+		hasil.ReplaySignature == nil || *hasil.ReplaySignature != sigBenar || hasil.EloChanges != nil {
+		t.Fatalf("rekaman internal harus pending_verification tanpa Elo: %+v body %s", hasil, raw)
 	}
-	// Ranked lewat jalur server tetap menerapkan Elo K=32 (+16/-16).
-	keyA := fmt.Sprintf("%d", a.Player.ID)
-	keyB := fmt.Sprintf("%d", b.Player.ID)
-	if hasil.EloChanges[keyA] != -16 || hasil.EloChanges[keyB] != 16 {
-		t.Fatalf("elo_changes jalur server = %v, ingin A:-16 B:+16", hasil.EloChanges)
+	for _, pemainUji := range []authJSON{a, b} {
+		code, raw = doReq(t, h, http.MethodGet, fmt.Sprintf("/api/v1/players/%d", pemainUji.Player.ID), nil, pemainUji.Token)
+		if code != http.StatusOK {
+			t.Fatalf("profil sebelum verifikasi: status %d body %s, ingin 200", code, raw)
+		}
+		if p := decodeJSON[playerJSON](t, raw); p.Rating != 1000 || p.Wins != 0 || p.Losses != 0 || p.Draws != 0 {
+			t.Fatalf("rating/statistik tidak boleh berubah sebelum verifikasi: %+v body %s", p, raw)
+		}
 	}
 
-	// Replay internal kedua -> 409 (signature valid untuk winner a
-	// agar penolakan benar-benar dari store, bukan HMAC).
+	// Replay internal kedua saat masih pending_verification -> 409
+	// (signature valid untuk winner a agar penolakan benar-benar
+	// dari store, bukan HMAC).
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathInternal,
 		map[string]any{
 			"winner_id": a.Player.ID, "replay_hash": hashValid,
@@ -408,6 +438,40 @@ func TestInternalResultServer(t *testing.T) {
 		}, "token-server-rahasia-uji")
 	if code != http.StatusConflict {
 		t.Fatalf("internal replay kedua: status %d body %s, ingin 409", code, raw)
+	}
+
+	// Laporan peserta saat pending_verification -> 409
+	// ErrVerificationPending, tidak dapat menimpa hasil server.
+	code, raw = doReq(t, h, http.MethodPost, fmt.Sprintf("/api/v1/matches/%d/result", match.ID), map[string]any{
+		"winner_id": b.Player.ID,
+	}, a.Token)
+	if code != http.StatusConflict {
+		t.Fatalf("result peserta saat pending_verification: status %d body %s, ingin 409", code, raw)
+	}
+	if errRes := decodeJSON[errorJSON](t, raw); errRes.Error.Message != "Hasil server menunggu verifikasi replay." {
+		t.Fatalf("pesan result peserta pending_verification = %q body %s", errRes.Error.Message, raw)
+	}
+
+	// Verifikasi verified (fase kedua): finished + verified dan Elo
+	// ranked K=32 kini diterapkan (+16/-16).
+	terverifikasi := verifikasiVerified(t, h, match.ID, "token-server-rahasia-uji")
+	keyA := fmt.Sprintf("%d", a.Player.ID)
+	keyB := fmt.Sprintf("%d", b.Player.ID)
+	if terverifikasi.Status != "finished" || terverifikasi.VerificationStatus != "verified" ||
+		terverifikasi.WinnerID == nil || *terverifikasi.WinnerID != b.Player.ID ||
+		terverifikasi.EloChanges[keyA] != -16 || terverifikasi.EloChanges[keyB] != 16 {
+		t.Fatalf("hasil sesudah verifikasi tidak sesuai: %+v", terverifikasi)
+	}
+
+	// Verifikasi kedua -> 409 bukan pending_verification lagi.
+	code, raw = panggilVerifyInternal(t, h, match.ID, map[string]any{
+		"verdict": "verified", "verifier_instance_id": "verifikator-uji-1",
+	}, "token-server-rahasia-uji")
+	if code != http.StatusConflict {
+		t.Fatalf("verify kedua: status %d body %s, ingin 409", code, raw)
+	}
+	if errRes := decodeJSON[errorJSON](t, raw); errRes.Error.Message != "Pertandingan tidak sedang menunggu verifikasi." {
+		t.Fatalf("pesan verify kedua = %q body %s", errRes.Error.Message, raw)
 	}
 
 	// Sumber dan hash terbaca dari daftar match peserta.

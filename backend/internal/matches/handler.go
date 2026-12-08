@@ -8,9 +8,11 @@
 // server Godot (diverifikasi header X-Server-Token dan tanda tangan
 // HMAC-SHA256 replay, lihat InternalResult) beserta replay_hash,
 // config_version, dan replay_json wajib (maks. 1.000.000 karakter)
-// yang disimpan apa adanya dalam transaksi penyelesaian yang sama;
-// GET /internal/matches/{id}/replay mengembalikan replay_json yang
-// tersimpan itu khusus kepada pemegang token server. Handler assignment mengelola token join
+// yang DIREKAM apa adanya sebagai pending_verification (fase pertama
+// dua fase, Elo belum diterapkan); GET /internal/matches/{id}/replay
+// mengembalikan replay_json yang tersimpan itu khusus kepada
+// pemegang token server, dan POST /internal/matches/{id}/verify
+// menerapkan keputusan verifikator (verified/rejected). Handler assignment mengelola token join
 // pengikatan sesi Godot per peserta (POST/GET assignment) dan bacaan
 // hash-nya untuk server internal. Backend domain ini tetap TIDAK
 // mensimulasikan bola/tembakan dan TIDAK memutar ulang replay — ia
@@ -92,6 +94,16 @@ type internalResultRequest struct {
 	ConfigVersion   *int   `json:"config_version"`
 	ReplaySignature string `json:"replay_signature"`
 	ReplayJSON      string `json:"replay_json"`
+}
+
+// internalVerifyRequest adalah body endpoint verifikasi internal:
+// verdict persis "verified" atau "rejected", dan
+// verifier_instance_id identitas instance verifikator (1..64
+// karakter; hanya divalidasi bentuknya di handler ini, tidak
+// disimpan store pada sprint ini).
+type internalVerifyRequest struct {
+	Verdict            string `json:"verdict"`
+	VerifierInstanceID string `json:"verifier_instance_id"`
 }
 
 // internalReplayResponse adalah DTO balasan GET replay internal:
@@ -265,6 +277,10 @@ func (h *Handler) Result(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, store.ErrNotParticipant) {
 		httputil.WriteError(w, http.StatusForbidden, "forbidden", "Hanya peserta pertandingan yang dapat melaporkan hasil.")
+		return
+	}
+	if errors.Is(err, store.ErrVerificationPending) {
+		httputil.WriteError(w, http.StatusConflict, "conflict", "Hasil server menunggu verifikasi replay.")
 		return
 	}
 	if errors.Is(err, store.ErrMatchFinished) {
@@ -478,11 +494,15 @@ func (h *Handler) InternalAssignment(w http.ResponseWriter, r *http.Request) {
 // pemain. Akses memakai header X-Server-Token yang dibandingkan
 // secara constant-time dengan ServerToken (env GODOT_SERVER_TOKEN).
 // Bila token lingkungan kosong endpoint nonaktif (503 disabled);
-// token salah membalas 401. Hasil diterapkan langsung lewat
-// store.FinishMatchFromServer (melewati konfirmasi dua pihak, karena
-// sumbernya server pertandingan) dengan result_source
-// "dedicated_server" dan replay_hash/replay_signature/config_version/
-// replay_json tersimpan dalam transaksi yang sama. Backend tidak
+// token salah membalas 401. Hasil hanya DIREKAM lewat
+// store.FinishMatchFromServer (melewati konfirmasi dua pihak karena
+// sumbernya server pertandingan) sebagai fase pertama dua fase:
+// dalam satu transaksi store menyetel status dan verification_status
+// "pending_verification" dengan result_source "dedicated_server"
+// dan replay_hash/replay_signature/config_version/replay_json;
+// respons sukses 200 adalah match pending_verification itu dengan
+// elo_changes null — Elo/statistik/riwayat BELUM diterapkan dan baru
+// diterapkan lewat POST /internal/matches/{id}/verify. Backend tidak
 // mensimulasikan atau memutar ulang isi replay; sesudah HMAC lolos
 // ia mengikat isi ke hash yang ditandatangani dengan memeriksa
 // bahwa SHA-256 atas string replay_json persis sama dengan
@@ -495,7 +515,8 @@ func (h *Handler) InternalAssignment(w http.ResponseWriter, r *http.Request) {
 // (400) -> config_version/signature format (400) -> panjang
 // replay_json (400) -> verifikasi HMAC-SHA256 (401 generik) ->
 // cocok isi replay_json terhadap replay_hash (400 bila kosong
-// atau hash tidak sama) -> store finish. Verifikasi HMAC TIDAK
+// atau hash tidak sama) -> store rekam pending_verification.
+// Verifikasi HMAC TIDAK
 // berubah: pesannya tetap persis
 // "<matchID>|<winnerID>|<replayHash>|<configVersion>" dan
 // replay_json tidak ikut di dalamnya.
@@ -590,7 +611,67 @@ func (h *Handler) InternalResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		log.Printf("gagal menyelesaikan match %d dari server internal: %v", matchID, err)
+		log.Printf("gagal merekam hasil match %d dari server internal: %v", matchID, err)
+		httputil.WriteInternalError(w)
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, hasil)
+}
+
+// InternalVerify menangani POST /internal/matches/{id}/verify:
+// keputusan verifikator atas hasil dedicated server yang sudah
+// DIREKAM InternalResult sebagai pending_verification (fase kedua
+// dua fase). Auth memakai header X-Server-Token dengan pola yang
+// sama persis dengan InternalResult (cekTokenServer: env kosong
+// 503, token salah 401) dan TANPA Bearer pemain. Body wajib
+// {"verdict":"verified"|"rejected","verifier_instance_id":string
+// 1..64}; verdict lain atau instance kosong/lebih dari 64 karakter
+// ditolak 400. Store.ApplyServerVerification membedakan hasil:
+// verified menerapkan Elo/statistik/riwayatnya (respons 200 match
+// finished dengan elo_changes ranked), rejected menandai
+// rejected_verification tanpa Elo (respons 200). Match yang tidak
+// sedang pending_verification membalas 409 conflict "Pertandingan
+// tidak sedang menunggu verifikasi."; match tak ada 404. Handler ini
+// dan backend tetap tidak mensimulasikan/memutar ulang replay —
+// keputusan verified adalah keputusan verifikator eksternal yang
+// membaca replay_json lewat GET replay internal lebih dulu.
+func (h *Handler) InternalVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		httputil.WriteNotFound(w)
+		return
+	}
+	if !h.cekTokenServer(w, r) {
+		return
+	}
+	matchID, ok := httputil.ParseIDParam(r, "id")
+	if !ok {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Pertandingan tidak ditemukan.")
+		return
+	}
+	var req internalVerifyRequest
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "Format permintaan tidak valid.")
+		return
+	}
+	if req.Verdict != "verified" && req.Verdict != "rejected" {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "verdict harus 'verified' atau 'rejected'.")
+		return
+	}
+	if strings.TrimSpace(req.VerifierInstanceID) == "" || utf8.RuneCountInString(req.VerifierInstanceID) > 64 {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "verifier_instance_id wajib diisi dan maksimal 64 karakter.")
+		return
+	}
+	hasil, err := h.Store.ApplyServerVerification(r.Context(), matchID, req.Verdict == "verified")
+	if errors.Is(err, store.ErrVerificationNotPending) {
+		httputil.WriteError(w, http.StatusConflict, "conflict", "Pertandingan tidak sedang menunggu verifikasi.")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Pertandingan tidak ditemukan.")
+		return
+	}
+	if err != nil {
+		log.Printf("gagal menerapkan verifikasi match %d: %v", matchID, err)
 		httputil.WriteInternalError(w)
 		return
 	}

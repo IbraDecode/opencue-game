@@ -67,8 +67,21 @@ extends SceneTree
 ##    signature_expected sama dengan signature backend itu.
 ## 7. Signature slot (1) tetapi diverifikasi dengan
 ##    backend_winner_id=1042 -> ok=false tanda tangan tidak cocok.
-## 8. backend_winner_id=0 (fallback lama) dengan signature slot ->
-##    tetap ok; perilaku fallback dikunci eksplisit di sini.
+## 8. backend_winner_id=0 -> DITOLAK (fallback slot dihapus pada
+##    integrasi pemimpin tim sesuai audit arsitek; bukti wajib
+##    meneruskan player_id backend dari assignment).
+## 9. Manifest config cocok default: config_fingerprint(
+##    PhysicsConfig.new()) == CONFIG_MANIFEST[1] (dua-duanya dihitung
+##    di tes dari produksi), dan rekaman default terverifikasi ok
+##    dengan config_fingerprint itu pada hasil sukses.
+## 10. Config dimanipulasi: satu nilai physics_config diubah pada
+##    teks rekaman dan signature dihitung ulang dengan benar atas
+##    hash teks baru (kunci uji) -> replay() sendiri tetap ok untuk
+##    varian utama, tetapi verify GAGAL di gerbang manifest; ini
+##    membuktikan manifest adalah gerbang terpisah dari replay.
+## 11. config_version diubah ke 99 (signature dihitung ulang untuk
+##    tuple itu) -> gagal di gerbang config_version yang ada,
+##    bukan crash.
 
 const KEY_UJI: String = "kunci-uji-loopback"
 const MATCH_ID_UJI: int = 7
@@ -93,6 +106,10 @@ func _init() -> void:
 	_test_backend_winner_success(penutup)
 	_test_backend_winner_rejects_slot_signature(penutup)
 	_test_backend_winner_fallback_zero(penutup)
+	_test_manifest_default_cocok(penutup)
+	_test_config_dimanipulasi_manifest(penutup)
+	_test_config_version_99(penutup)
+	_test_fingerprint_roundtrip_json(penutup)
 	print("=== Hasil: %d lulus, %d gagal ===" % [_pass, _fail])
 	quit(1 if _fail > 0 else 0)
 
@@ -275,11 +292,11 @@ func _test_success(fixture: Dictionary) -> void:
 	var reporter_sig := BackendReporter.sign_result(
 		MATCH_ID_UJI, winner, manual_hash, config_version, KEY_UJI)
 	var result := MatchRecorder.verify_replay_text(
-		json, MATCH_ID_UJI, KEY_UJI, manual_sig)
+		json, MATCH_ID_UJI, KEY_UJI, manual_sig, winner)
 	var result_tanpa_sig := MatchRecorder.verify_replay_text(
-		json, MATCH_ID_UJI, KEY_UJI)
+		json, MATCH_ID_UJI, KEY_UJI, "", winner)
 	var result_huruf_besar := MatchRecorder.verify_replay_text(
-		json, MATCH_ID_UJI, KEY_UJI, manual_sig.to_upper())
+		json, MATCH_ID_UJI, KEY_UJI, manual_sig.to_upper(), winner)
 	_check("1 verifier sukses: rekaman penutup game-over lewat recorder -> verify ok (dengan signature manual, tanpa expected, dan expected huruf besar), bidang hasil cocok, dan formula sama dengan BackendReporter produksi",
 		bool(fixture.get("ok", false)) and json != ""
 			and winner == 1 and int(fixture.get("session_winner", 0)) == 1
@@ -315,7 +332,7 @@ func _test_wrong_winner_signature(fixture: Dictionary) -> void:
 	var sig_benar := _sign(KEY_UJI, MATCH_ID_UJI, winner, manual_hash, config_version)
 	var sig_winner_lain := _sign(KEY_UJI, MATCH_ID_UJI, 3 - winner, manual_hash, config_version)
 	var result := MatchRecorder.verify_replay_text(
-		json, MATCH_ID_UJI, KEY_UJI, sig_winner_lain)
+		json, MATCH_ID_UJI, KEY_UJI, sig_winner_lain, winner)
 	var reason := str(result.get("reason", "")).to_lower()
 	_check("2 verifier tanda tangan winner lain: signature untuk winner berbeda -> ok=false alasan tanda tangan tidak cocok, signature_expected tetap milik winner rekaman",
 		bool(fixture.get("ok", false)) and winner >= 1 and winner <= 2
@@ -358,7 +375,7 @@ func _test_corrupted_speed(fixture: Dictionary) -> void:
 		KEY_UJI, MATCH_ID_UJI, winner, hash_baru, config_version) \
 		if corrupted_ok else ""
 	var result := MatchRecorder.verify_replay_text(
-		corrupted_json, MATCH_ID_UJI, KEY_UJI, sig_lama) \
+		corrupted_json, MATCH_ID_UJI, KEY_UJI, sig_lama, winner) \
 		if corrupted_ok else {"ok": true, "reason": "setup korup gagal"}
 	var reason := str(result.get("reason", "")).to_lower()
 	_check("3 verifier speed dikorupsi: satu speed diubah pada teks -> hash berubah, signature_expected atas hash baru berbeda dari signature lama, dan verify dengan signature lama ok=false",
@@ -405,7 +422,7 @@ func _test_v1_rejected(fixture: Dictionary) -> void:
 	var replay_v1 := MatchRecorder.replay(v1_json) \
 		if v1_json != "" else {"ok": false, "reason": "setup v1 gagal"}
 	var result := MatchRecorder.verify_replay_text(
-		v1_json, MATCH_ID_UJI, KEY_UJI) \
+		v1_json, MATCH_ID_UJI, KEY_UJI, "", 1) \
 		if v1_json != "" else {"ok": true, "reason": "setup v1 gagal"}
 	var reason := str(result.get("reason", "")).to_lower()
 	_check("4 verifier menolak v1 untuk bukti: rekaman v1 manual yang masih ok di replay() -> verify ok=false alasan v1/version 2",
@@ -425,16 +442,16 @@ func _test_not_gameover(fixture: Dictionary) -> void:
 	var json := str(fixture.get("json", ""))
 	var config_version := int(fixture.get("config_version", -1))
 	var manual_hash := _sha256_hex(json)
-	var sig_winner0 := _sign(KEY_UJI, MATCH_ID_UJI, 0, manual_hash, config_version)
+	var sig_winner0 := _sign(KEY_UJI, MATCH_ID_UJI, 1, manual_hash, config_version)
 	var replay_mentah := MatchRecorder.replay(json) \
 		if json != "" else {"ok": false}
 	var result_tanpa_sig := MatchRecorder.verify_replay_text(
-		json, MATCH_ID_UJI, KEY_UJI)
+		json, MATCH_ID_UJI, KEY_UJI, "", 1)
 	var result_dengan_sig := MatchRecorder.verify_replay_text(
-		json, MATCH_ID_UJI, KEY_UJI, sig_winner0)
+		json, MATCH_ID_UJI, KEY_UJI, sig_winner0, 1)
 	var reason_tanpa := str(result_tanpa_sig.get("reason", "")).to_lower()
 	var reason_dengan := str(result_dengan_sig.get("reason", "")).to_lower()
-	_check("5 verifier belum game over: rekaman 1 break (winner=0) yang sah untuk replay -> verify ok=false alasan belum game over, dengan dan tanpa signature winner 0 yang benar",
+	_check("5 verifier belum game over: rekaman 1 break (winner=0) yang sah untuk replay -> verify ok=false alasan belum game over, dengan dan tanpa signature backend yang benar",
 		bool(fixture.get("ok", false)) and json != ""
 			and int(fixture.get("winner", -1)) == 0
 			and bool(replay_mentah.get("ok", false))
@@ -513,11 +530,10 @@ func _test_backend_winner_rejects_slot_signature(fixture: Dictionary) -> void:
 			% [sig_slot, sig_backend, str(result)])
 
 
-## 8. Fallback lama dikunci eksplisit: backend_winner_id=0 dengan
-## signature slot -> tetap ok (kompatibilitas lokal), dan pada
-## hasil sukses backend_winner_id efektifnya adalah slot itu
-## sendiri (1), slot_winner_id=1. Bila perilaku fallback ini
-## berubah diam-diam, kasus ini yang harus gagal lebih dulu.
+## 8. Tanpa backend_winner_id eksplisit -> verify DITOLAK (fallback
+## diam-diam ke winner slot dihapus pada integrasi pemimpin tim
+## sesuai audit arsitek; pemanggil bukti wajib meneruskan
+## player_id backend dari assignment).
 func _test_backend_winner_fallback_zero(fixture: Dictionary) -> void:
 	var json := str(fixture.get("json", ""))
 	var slot_winner := int(fixture.get("winner", -1))
@@ -527,14 +543,167 @@ func _test_backend_winner_fallback_zero(fixture: Dictionary) -> void:
 		KEY_UJI, MATCH_ID_UJI, slot_winner, manual_hash, config_version)
 	var result := MatchRecorder.verify_replay_text(
 		json, MATCH_ID_UJI, KEY_UJI, sig_slot, 0)
-	_check("8 verifier fallback backend_winner_id=0: signature slot tetap ok (kompatibilitas lokal), backend_winner_id efektif=slot=1 dan slot_winner_id=1",
+	var reason := str(result.get("reason", "")).to_lower()
+	_check("8 verifier tanpa backend_winner_id: ditolak eksplisit (fallback slot dihapus), alasan menyebut backend_winner_id wajib",
 		bool(fixture.get("ok", false)) and json != ""
 			and slot_winner == 1
 			and manual_hash != "" and sig_slot != ""
-			and bool(result.get("ok", false))
-			and int(result.get("backend_winner_id", -1)) == slot_winner
-			and int(result.get("slot_winner_id", -1)) == 1
+			and not bool(result.get("ok", true))
+			and reason.contains("backend_winner_id")
 			and int(result.get("winner_id", -1)) == 1
-			and str(result.get("signature_expected", "")) == sig_slot
 			and str(result.get("replay_hash", "")) == manual_hash,
 		"sig_slot=%s result=%s" % [sig_slot, str(result)])
+
+
+## 12. Sidik jari round-trip JSON: physics_config yang diparsing dari
+## teks rekaman lalu direkonstruksi harus menghasilkan sidik yang
+## sama dengan manifest[1] (menutup celah representasi kedua yang
+## dicatat audit arsitek untuk kasus default dalam satu build).
+func _test_fingerprint_roundtrip_json(fixture: Dictionary) -> void:
+	var json := str(fixture.get("json", ""))
+	var ok := false
+	var detail := "json kosong"
+	var parsed: Variant = JSON.parse_string(json)
+	if parsed is Dictionary:
+		var record: Dictionary = parsed
+		var conv := MatchRecorder._physics_config_from_data(
+			record.get("physics_config", null))
+		if bool(conv[0]):
+			var fp := MatchRecorder.config_fingerprint(conv[1])
+			var manifest := str(MatchRecorder.CONFIG_MANIFEST.get(1, ""))
+			ok = fp != "" and fp == manifest
+			detail = "fp_prefix=%s manifest_prefix=%s" % [fp.left(12), manifest.left(12)]
+		else:
+			detail = "konversi gagal field=%s" % str(conv[2])
+	_check("12 sidik jari round-trip JSON: config hasil parse teks rekaman == manifest[1]", ok, detail)
+
+
+## 9. Manifest config cocok default: sidik jari PhysicsConfig
+## default produksi harus sama dengan entri manifest yang
+## dibaktikan untuk config_version 1, dan hasil sukses verifier
+## harus memuat sidik jari yang sama itu. Kedua nilai dihitung di
+## tes dari kode produksi (bukan hardcode hex di tes), sehingga
+## mengubah default PhysicsConfig tanpa memperbarui manifest
+## (atau sebaliknya) langsung menggagalkan kasus ini.
+func _test_manifest_default_cocok(fixture: Dictionary) -> void:
+	var json := str(fixture.get("json", ""))
+	var config_version := int(fixture.get("config_version", -1))
+	var fingerprint_default := MatchRecorder.config_fingerprint(
+		PhysicsConfig.new())
+	var manifest_1 := str(MatchRecorder.CONFIG_MANIFEST.get(1, ""))
+	var result := MatchRecorder.verify_replay_text(
+		json, MATCH_ID_UJI, KEY_UJI, "", 1)
+	_check("9 manifest config cocok default: config_fingerprint(PhysicsConfig.new()) == CONFIG_MANIFEST[1] dan rekaman default terverifikasi ok dengan config_fingerprint itu pada hasil sukses",
+		bool(fixture.get("ok", false)) and json != ""
+			and config_version == 1 and MatchSession.CONFIG_VERSION == 1
+			and fingerprint_default != ""
+			and fingerprint_default.length() == 64
+			and manifest_1 != "" and manifest_1 == fingerprint_default
+			and bool(result.get("ok", false))
+			and str(result.get("config_fingerprint", "")) == fingerprint_default,
+		"fingerprint_default=%s manifest_1=%s result=%s"
+			% [fingerprint_default, manifest_1, str(result)])
+
+
+## 10. Config dimanipulasi tetapi signature dihitung ulang dengan
+## benar atas hash teks baru (tetap kunci uji): replay() sendiri
+## tetap ok atas teks manipulan, sehingga penolakan verifier hanya
+## dapat datang dari gerbang manifest -- bukan dari replay dan
+## bukan dari tanda tangan (signature_expected hasil harus sama
+## dengan signature benar yang diserahkan).
+## Pilihan field: contoh rolling_friction 0.01 -> 0.02 dicoba pada
+## fixture ini saat pengembangan dan mengubah final_state "balls"
+## pada replay, sehingga ia tidak dapat membuktikan pemisahan
+## gerbang itu. spin_decay 10 -> 20 adalah varian utama di sini:
+## replay atas teksnya tetap ok persis (ditegaskan di bawah),
+## sedangkan sidik jarinya berbeda dari manifest.
+func _test_config_dimanipulasi_manifest(fixture: Dictionary) -> void:
+	var json := str(fixture.get("json", ""))
+	var winner := int(fixture.get("winner", -1))
+	var config_version := int(fixture.get("config_version", -1))
+	var hash_asal := _sha256_hex(json)
+	var fingerprint_default := MatchRecorder.config_fingerprint(
+		PhysicsConfig.new())
+	var manifest_1 := str(MatchRecorder.CONFIG_MANIFEST.get(1, ""))
+	var manipulated_json := ""
+	var spin_asal := -1.0
+	var spin_baru := -1.0
+	var record_value: Variant = fixture.get("record", null)
+	if record_value is Dictionary:
+		var record: Dictionary = (record_value as Dictionary).duplicate(true)
+		var cfg_value: Variant = record.get("physics_config", null)
+		if cfg_value is Dictionary:
+			var cfg: Dictionary = (cfg_value as Dictionary).duplicate(true)
+			spin_asal = float(cfg.get("spin_decay", -1.0))
+			cfg["spin_decay"] = 20.0
+			spin_baru = float(cfg.get("spin_decay", -1.0))
+			record["physics_config"] = cfg
+			manipulated_json = JSON.stringify(record, "", true, true)
+	var hash_baru := _sha256_hex(manipulated_json) \
+		if manipulated_json != "" else ""
+	var sig_benar := ""
+	if manipulated_json != "" and hash_baru != "":
+		sig_benar = _sign(KEY_UJI, MATCH_ID_UJI, winner, hash_baru,
+			config_version)
+	var replay_result := MatchRecorder.replay(manipulated_json) \
+		if manipulated_json != "" else {"ok": false, "reason": "setup manipulasi gagal"}
+	var result := MatchRecorder.verify_replay_text(
+		manipulated_json, MATCH_ID_UJI, KEY_UJI, sig_benar, winner) \
+		if manipulated_json != "" else {"ok": true, "reason": "setup manipulasi gagal"}
+	var reason := str(result.get("reason", "")).to_lower()
+	var fingerprint_hasil := str(result.get("config_fingerprint", ""))
+	_check("10 config dimanipulasi ditolak manifest: spin_decay diubah dan signature dihitung ulang dengan benar -> replay() sendiri ok, verify GAGAL alasan tidak cocok manifest (sidik jari beda) dengan config_fingerprint hasil yang berbeda dari manifest/default",
+		bool(fixture.get("ok", false)) and json != ""
+			and manipulated_json != "" and manipulated_json != json
+			and spin_asal == 10.0 and spin_baru == 20.0
+			and hash_asal != "" and hash_baru != ""
+			and hash_baru != hash_asal
+			and sig_benar != ""
+			and manifest_1 == fingerprint_default and manifest_1 != ""
+			and bool(replay_result.get("ok", false))
+			and not bool(result.get("ok", true))
+			and reason.contains("tidak cocok manifest")
+			and reason.contains("sidik jari beda")
+			and str(result.get("signature_expected", "")) == sig_benar
+			and str(result.get("replay_hash", "")) == hash_baru
+			and fingerprint_hasil != ""
+			and fingerprint_hasil != manifest_1
+			and fingerprint_hasil != fingerprint_default,
+		"hash_asal=%s hash_baru=%s sig_benar=%s replay_ok=%s fingerprint_hasil=%s manifest=%s result=%s"
+			% [hash_asal, hash_baru, sig_benar,
+				str(bool(replay_result.get("ok", false))),
+				fingerprint_hasil, manifest_1, str(result)])
+
+
+## 11. config_version diubah ke 99 dengan signature yang dihitung
+## ulang untuk tuple 99 yang sama: penolakan harus datang dari
+## gerbang config_version yang sudah ada (sebelum gerbang
+## manifest), tanpa crash, dan config_fingerprint hasil tetap
+## kosong karena tahap manifest belum tercapai.
+func _test_config_version_99(fixture: Dictionary) -> void:
+	var json := str(fixture.get("json", ""))
+	var winner := int(fixture.get("winner", -1))
+	var json99 := ""
+	var record_value: Variant = fixture.get("record", null)
+	if record_value is Dictionary:
+		var record: Dictionary = (record_value as Dictionary).duplicate(true)
+		record["config_version"] = 99
+		json99 = JSON.stringify(record, "", true, true)
+	var hash_baru := _sha256_hex(json99) if json99 != "" else ""
+	var sig99 := ""
+	if json99 != "" and hash_baru != "":
+		sig99 = _sign(KEY_UJI, MATCH_ID_UJI, winner, hash_baru, 99)
+	var result := MatchRecorder.verify_replay_text(
+		json99, MATCH_ID_UJI, KEY_UJI, sig99, winner) \
+		if json99 != "" else {"ok": true, "reason": "setup config_version 99 gagal"}
+	var reason := str(result.get("reason", "")).to_lower()
+	_check("11 config_version 99: config_version diubah ke 99 dengan signature dihitung ulang untuk tuple itu -> verify GAGAL di gerbang config_version (bukan crash), config_fingerprint hasil kosong",
+		bool(fixture.get("ok", false)) and json != ""
+			and json99 != "" and json99 != json
+			and hash_baru != "" and sig99 != ""
+			and not bool(result.get("ok", true))
+			and reason.contains("config_version")
+			and reason.contains("tidak cocok")
+			and int(result.get("config_version", -1)) == 99
+			and str(result.get("config_fingerprint", "<tidak ada>")) == "",
+		"hash_baru=%s sig99=%s result=%s" % [hash_baru, sig99, str(result)])

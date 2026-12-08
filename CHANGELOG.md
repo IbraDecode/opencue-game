@@ -267,6 +267,23 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
   (bukan slot sesi), dengan fallback nol ke slot sebagai
   kompatibilitas lokal. Hasil verifikasi dinyatakan oleh pemimpin
   tim.
+- Gerbang verifikasi dua fase dan manifest config (sprint ini,
+  tim-verify-gate): hasil `dedicated_server` kini disimpan
+  sebagai `pending_verification` pada fase pertama dan status
+  `finished` beserta Elo/statistik hanya diterapkan pada fase
+  kedua sesudah atestasi verifier, dengan verifier memeriksa
+  manifest config (`config_version -> sidik jari(physics_config)`)
+  di samping putar ulang replay dan tanda tangan hasil; kolomnya
+  adalah `verification_status` dan `server_winner_id` pada
+  `matches`, endpoint atestasinya
+  `POST /internal/matches/{id}/verify` (body `verdict` +
+  `verifier_instance_id`), dan peserta biasa tidak dapat
+  menyelesaikan match yang sudah dilaporkan server selama
+  menunggu atestasi (lihat ADR 0003, `docs/06-MULTIPLAYER.md`,
+  `docs/07-BACKEND.md`, dan `docs/12-DATABASE.md`). Atestasi pada
+  sprint ini adalah self-attestation prototype oleh proses
+  server yang sama; verifier proses terpisah adalah gerbang
+  berikutnya. Hasil verifikasi dinyatakan oleh pemimpin tim.
 
 Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
 lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
@@ -303,4 +320,10 @@ sebelum hasil diterima (backend memverifikasi HMAC atas tuple hasil
 dan kini ikatan hash isi replay, bukan putar ulang bukti penuh),
 sehingga replay tetap belum menjadi bukti anti-cheat yang selesai.
 Pada sprint orkestrasi, tanda tangan per-instance/subkunci belum
-ada dan orkestrasi multi-match belum ada.
+ada dan orkestrasi multi-match belum ada. Sejak gerbang verifikasi
+sprint ini, penyelesaian dua fase (`pending_verification` lalu
+atestasi verifier, termasuk pemeriksaan manifest config)
+teramati di kode pada store, handler verify, recorder, dan
+producer atestasi Godot, sehingga pernyataan catatan ini
+tentang alur satu fase dibaca sebagai riwayat sebelum gerbang
+ini; hasil verifikasi dinyatakan oleh pemimpin tim.

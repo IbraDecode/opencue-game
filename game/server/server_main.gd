@@ -55,7 +55,15 @@ extends Node
 ## replay_signature HMAC, dan config_version ke
 ## endpoint internal backend saat game over (bila
 ## OPENCUE_BACKEND_MATCH_ID disetel); ia tidak mensimulasikan bola
-## dan backend tidak mensimulasikan di sini. Bila match_id itu
+## dan backend tidak mensimulasikan di sini. Bila
+## OPENCUE_VERIFY_AFTER_REPORT=1 dan laporan sukses pada mode
+## binding, server menjalankan verifikasi lokal atas replay_json
+## persis yang dilaporkan lalu mengatestasikan verdict-nya
+## ("verified"/"rejected") ke POST /internal/matches/{id}/verify
+## lewat BackendReporter.attest_verification_async(). Ini
+## self-attestation prototype oleh proses producer yang sama pada
+## sprint ini — bukan verifier proses terpisah (gerbang berikut).
+## Bila match_id itu
 ## disetel, server mengambil payload assignment backend dulu
 ## (GET /internal/matches/{id}/assignment): peer lalu wajib
 ## memverifikasi token gabung lewat client_hello — SHA-256 token
@@ -84,6 +92,20 @@ var _backend_report_skip_logged: bool = false
 var _pending_report_match_id: int = 0
 var _pending_report_hash: String = ""
 
+## Tangkapan sinkron replay_json dan pemetaan winner backend dari
+## _maybe_report_result saat laporan dikirim (string persis yang
+## dilaporkan, bukan to_json() kedua), untuk verifikasi lokal
+## pasca-laporan pada mode OPENCUE_VERIFY_AFTER_REPORT. Handler
+## report_completed menyalinnya ke lokal lalu membersihkannya.
+var _pending_replay_json: String = ""
+var _pending_backend_winner: int = 0
+
+## Atestasi yang sedang berjalan sesudah laporan (match_id dan
+## verdict yang dikirim), untuk log dan keputusan kode keluar di
+## _on_attestation_completed.
+var _pending_attestation_match_id: int = 0
+var _pending_attestation_verdict: String = ""
+
 ## Token server (env GODOT_SERVER_TOKEN) untuk header internal dan
 ## kunci replay_signature HMAC; reporter.configure() mendapat nilai
 ## yang sama. Tidak pernah dicetak.
@@ -97,10 +119,15 @@ var _replay_dir: String = "user://replays/server"
 ## Mode per-instance (satu proses server untuk satu match backend
 ## lewat env, diorkestrasi dari luar proses):
 ## - OPENCUE_EXIT_AFTER_REPORT=1: quit(0) sesudah laporan backend
-##   sukses (lihat _on_backend_report_completed()).
+##   sukses (lihat _on_backend_report_completed()); bila mode
+##   verify di bawah aktif, quit ditunda sampai atestasi selesai.
+## - OPENCUE_VERIFY_AFTER_REPORT=1: sesudah laporan sukses pada
+##   mode binding, verifikasi lokal replay lalu atestasi verdict
+##   ke backend; jalur keluarnya lewat _on_attestation_completed().
 ## - OPENCUE_MATCH_DEADLINE_SEC>0: quit(2) bila batas waktu sejak
 ##   _ready terlampaui sebelum pertandingan selesai (lihat _process()).
 var _exit_after_report: bool = false
+var _verify_after_report: bool = false
 var _match_deadline_sec: int = 0
 var _ready_msec: int = 0
 var _quit_requested: bool = false
@@ -153,6 +180,7 @@ func _ready() -> void:
 	_backend_match_id = _read_backend_match_id()
 	_replay_dir = _read_replay_dir()
 	_exit_after_report = _read_exit_after_report()
+	_verify_after_report = _read_verify_after_report()
 	_selfplay = _read_selfplay()
 	_match_deadline_sec = _read_match_deadline_sec()
 	_server_token = OS.get_environment("GODOT_SERVER_TOKEN").strip_edges()
@@ -160,6 +188,7 @@ func _ready() -> void:
 	add_child(_backend_reporter)
 	_backend_reporter.configure(_read_backend_url(), _server_token)
 	_backend_reporter.report_completed.connect(_on_backend_report_completed)
+	_backend_reporter.attestation_completed.connect(_on_attestation_completed)
 	_backend_reporter.assignment_fetched.connect(_on_assignment_fetched)
 	_port = _read_port()
 	if _backend_match_id > 0:
@@ -253,6 +282,24 @@ func _read_exit_after_report() -> bool:
 ## dengan _read_exit_after_report().
 func _read_selfplay() -> bool:
 	return OS.get_environment("OPENCUE_SELFPLAY").strip_edges() == "1"
+
+
+## Mode verifikasi pasca-laporan dari env
+## OPENCUE_VERIFY_AFTER_REPORT; hanya nilai persis "1" (setelah
+## strip tepi) yang mengaktifkan, pola yang sama dengan
+## _read_exit_after_report().
+func _read_verify_after_report() -> bool:
+	return OS.get_environment("OPENCUE_VERIFY_AFTER_REPORT").strip_edges() == "1"
+
+
+## Instance id verifier untuk atestasi dari env
+## OPENCUE_INSTANCE_ID (strip tepi, maks 64 karakter); kosong
+## menjadi default "server-self-verify-1".
+func _read_instance_id() -> String:
+	var raw := OS.get_environment("OPENCUE_INSTANCE_ID").strip_edges()
+	if raw == "":
+		return "server-self-verify-1"
+	return raw.left(64)
 
 
 ## Deadline pertandingan dari env OPENCUE_MATCH_DEADLINE_SEC
@@ -936,6 +983,12 @@ func _maybe_report_result(result: Dictionary, replay_json: String = "",
 		return
 	_pending_report_match_id = _backend_match_id
 	_pending_report_hash = replay_hash
+	# Tangkapan sinkron string persis yang dilaporkan: handler
+	# report_completed berjalan asinkron nanti, saat recorder dapat
+	# sudah berubah; verifikasi lokal pasca-laporan wajib memakai
+	# string ini, bukan to_json() kedua.
+	_pending_replay_json = replay_json
+	_pending_backend_winner = backend_winner
 	_backend_reporter.report_result_async(_backend_match_id, backend_winner,
 		replay_hash, signature, MatchSession.CONFIG_VERSION, replay_json)
 
@@ -1040,6 +1093,17 @@ func _persist_replay_server(replay_json: String, signature: String,
 ## HANYA bila laporan sukses dan _backend_match_id>0. Laporan
 ## gagal tidak pernah quit di sini (lihat komentar di badan
 ## fungsi); proses tetap hidup untuk timeout-kill orkestrator.
+##
+## Mode verifikasi OPENCUE_VERIFY_AFTER_REPORT=1 (persis "1"):
+## bila laporan sukses pada mode binding, handler TIDAK langsung
+## keluar walau OPENCUE_EXIT_AFTER_REPORT aktif. Ia menjalankan
+## verifikasi lokal atas _pending_replay_json (string persis yang
+## dilaporkan, ditangkap sinkron di _maybe_report_result) lewat
+## MatchRecorder.verify_replay_text(...), lalu mengatestasikan
+## verdict-nya lewat BackendReporter.attest_verification_async().
+## Keluar sesudah laporan hanya terjadi di
+## _on_attestation_completed, sesudah atestasi selesai. Tanpa env
+## verify ini, perilaku handler persis seperti sebelumnya.
 func _on_backend_report_completed(result: Dictionary) -> void:
 	var match_id := _pending_report_match_id
 	if match_id <= 0:
@@ -1057,8 +1121,23 @@ func _on_backend_report_completed(result: Dictionary) -> void:
 		print("SERVER_REPORT_OK match_id=%d status=%d hash_prefix=%s" % [match_id, int(result.get("status", 0)), hash_prefix])
 	else:
 		print("SERVER_REPORT_GAGAL match_id=%d status=%d error=%s hash_prefix=%s" % [match_id, int(result.get("status", 0)), str(result.get("error", "")), hash_prefix])
+	# Salin tangkapan sinkron laporan ke lokal SEBELUM dibersihkan:
+	# handler berjalan asinkron sesudah _maybe_report_result,
+	# sehingga replay_json hanya dapat dipakai dari salinan ini.
+	var pending_replay_json := _pending_replay_json
+	var pending_backend_winner := _pending_backend_winner
 	_pending_report_match_id = 0
 	_pending_report_hash = ""
+	_pending_replay_json = ""
+	_pending_backend_winner = 0
+	# Jalur verifikasi: hanya pada laporan SUKSES di mode binding.
+	# Cabang ini mendahului jalur exit-after-report lama di bawah:
+	# proses tidak keluar sesudah laporan, melainkan sesudah
+	# atestasi selesai (lihat _on_attestation_completed).
+	if report_ok and _verify_after_report and _backend_match_id > 0 and match_id > 0:
+		_verify_and_attest_after_report(match_id, pending_replay_json,
+			pending_backend_winner, hash_source, result)
+		return
 	# Keputusan mode per-instance: quit(0) HANYA pada laporan sukses
 	# bila OPENCUE_EXIT_AFTER_REPORT aktif dan match backend valid.
 	# Laporan gagal (termasuk gagal total) sengaja TIDAK quit: proses
@@ -1070,6 +1149,85 @@ func _on_backend_report_completed(result: Dictionary) -> void:
 	if report_ok and _exit_after_report and _backend_match_id > 0:
 		print("SERVER_REPORT_DONE match_id=%d status=%d hash_prefix=%s" % [match_id, int(result.get("status", 0)), hash_prefix])
 		_request_quit(0)
+
+
+## Verifikasi lokal pasca-laporan dan atestasi verdict-nya ke
+## backend. expected_signature adalah replay_signature dari data
+## respons laporan bila ada sebagai string non-kosong; selain itu
+## dihitung ulang dengan BackendReporter.sign_result() atas tuple
+## yang sama dengan laporan (match_id|backend_winner|hash|
+## config_version, kunci token server). hasil_verif =
+## MatchRecorder.verify_replay_text(replay_json persis yang
+## dilaporkan, match_id, token, expected_signature,
+## backend_winner); verdict "verified" hanya bila ok, selain itu
+## "rejected" — atestasi tetap dikirim pada penolakan agar backend
+## mencatatnya (tanpa penerapan Elo), bukan dibiarkan menggantung
+## di status pending_verification. Instance id dari env
+## OPENCUE_INSTANCE_ID lewat _read_instance_id().
+func _verify_and_attest_after_report(match_id: int, replay_json: String,
+		backend_winner: int, replay_hash: String,
+		report_result: Dictionary) -> void:
+	var expected_signature := ""
+	var data_variant: Variant = report_result.get("data", {})
+	if data_variant is Dictionary:
+		var sig_raw: Variant = (data_variant as Dictionary).get(
+			"replay_signature", null)
+		if sig_raw is String and str(sig_raw) != "":
+			expected_signature = str(sig_raw)
+	if expected_signature == "":
+		expected_signature = BackendReporter.sign_result(match_id,
+			backend_winner, replay_hash, MatchSession.CONFIG_VERSION,
+			_server_token)
+	var hasil_verif := MatchRecorder.verify_replay_text(replay_json,
+		match_id, _server_token, expected_signature, backend_winner)
+	var verif_ok := bool(hasil_verif.get("ok", false))
+	var verdict := "verified" if verif_ok else "rejected"
+	print("SERVER_VERIFY_LOCAL match_id=%d verdict=%s ok=%s shot_count=%d alasan=%s" % [match_id, verdict, str(verif_ok), int(hasil_verif.get("shot_count", 0)), str(hasil_verif.get("reason", ""))])
+	if _backend_reporter == null:
+		print("SERVER_ATTESTATION_GAGAL match_id=%d verdict=%s status=0 error=reporter_tidak_aktif" % [match_id, verdict])
+		if _exit_after_report and _backend_match_id > 0:
+			_request_quit(4)
+		return
+	_pending_attestation_match_id = match_id
+	_pending_attestation_verdict = verdict
+	_backend_reporter.attest_verification_async(match_id, verdict,
+		_read_instance_id())
+
+
+## Catat hasil atestasi verifikasi pasca-laporan: SERVER_ATTESTATION_OK
+## atau SERVER_ATTESTATION_GAGAL dengan match_id, verdict, dan status
+## HTTP (token dan hash penuh tidak pernah dicetak di sini).
+##
+## Keputusan terminal mode per-instance: HANYA bila
+## OPENCUE_EXIT_AFTER_REPORT aktif dan match backend valid,
+## handler ini meminta quit yang deferred — quit(0) bila atestasi
+## sukses transport/HTTP DAN verdict yang dikirim "verified";
+## quit(4) bila verdict "rejected" maupun atestasi gagal. Alasannya:
+## materialisasi "verified" dan materialisasi "rejected" keduanya
+## terminal untuk proses loopback per-instance ini (backend sudah
+## mencatat keputusan akhir; rejected tanpa penerapan Elo), dan
+## kode keluar membedakan keduanya untuk orkestrator. Tanpa
+## OPENCUE_EXIT_AFTER_REPORT proses tetap hidup seperti prinsip
+## lama (orkestrator luar proses yang membunuh); tanpa
+## OPENCUE_VERIFY_AFTER_REPORT handler ini tidak pernah terpicu
+## karena tidak ada atestasi yang dikirim, sehingga perilaku
+## loopback lama persis tidak berubah.
+func _on_attestation_completed(result: Dictionary) -> void:
+	var match_id := _pending_attestation_match_id
+	if match_id <= 0:
+		match_id = _backend_match_id
+	var verdict := _pending_attestation_verdict
+	var attestation_ok := bool(result.get("ok", false))
+	var status := int(result.get("status", 0))
+	if attestation_ok:
+		print("SERVER_ATTESTATION_OK match_id=%d verdict=%s status=%d" % [match_id, verdict, status])
+	else:
+		print("SERVER_ATTESTATION_GAGAL match_id=%d verdict=%s status=%d error=%s" % [match_id, verdict, status, str(result.get("error", ""))])
+	_pending_attestation_match_id = 0
+	_pending_attestation_verdict = ""
+	if _exit_after_report and _backend_match_id > 0 and match_id > 0:
+		var exit_code := 0 if attestation_ok and verdict == "verified" else 4
+		_request_quit(exit_code)
 
 
 @rpc("any_peer", "reliable")

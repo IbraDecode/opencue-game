@@ -68,6 +68,11 @@ extends RefCounted
 ##      diberikan, dan menghitung HMAC-SHA256 tuple
 ##      "%d|%d|%s|%d" % [match_id, winner, replay_hash,
 ##      config_version] -- tuple persis BackendReporter.sign_result().
+##      Selain itu ia menerapkan gerbang manifest config: physics_config
+##      rekaman yang lengkap+finite+dalam rentang wajib menghasilkan
+##      sidik jari (config_fingerprint) yang sama dengan
+##      CONFIG_MANIFEST[config_version]; tidak cocok adalah penolakan
+##      tersendiri, terpisah dari keberhasilan replay().
 ##
 ## Kompatibilitas versi 1: replay() juga menerima rekaman lama
 ## {"version": 1, "shots": [canonical_shot, ...]} tanpa
@@ -99,6 +104,24 @@ const PHYSICS_CONFIG_FIELDS: Array = [
 	"side_pocket_mouth", "corner_jaw_angle_deg", "side_jaw_angle_deg",
 	"jaw_length",
 ]
+
+## Manifest config manual: config_version -> sidik jari PhysicsConfig
+## default build ini (config_fingerprint). Kunci 1 adalah
+## MatchSession.CONFIG_VERSION kini. Nilai hex-nya dihitung dari
+## PhysicsConfig.new() pada build yang sama lewat representasi
+## str(value) GDScript. Cara menghitung ulang / memperbarui:
+## jalankan skrip SceneTree headless sementara di luar repo
+## (mis. /tmp) dengan --path game/ yang mencetak
+## MatchRecorder.config_fingerprint(PhysicsConfig.new()), lalu
+## baktikan hex hasilnya sebagai nilai kunci yang sesuai.
+## BATAS: manifest hanya berlaku dalam satu build (ADR 0002) --
+## representasi str(float) tidak dijamin stabil lintas build,
+## platform, atau versi engine. Setiap perubahan default
+## PhysicsConfig (beserta pengujian regresinya) atau perubahan
+## build yang mengubah representasi itu wajib menghitung ulang
+## nilai ini pada build yang sama; kegagalan mencocokkan adalah
+## fail-closed di gerbang manifest verify_replay_text().
+const CONFIG_MANIFEST: Dictionary = {1: "9268f7e2115f5b4b5c0de8c2651fd6bd9f21a6f8ba22ed342ebb35df1cb63d4e"}
 
 var _session: MatchSession = null
 var _begun: bool = false
@@ -401,6 +424,30 @@ static func sha256_hex(text: String) -> String:
 		return ""
 	return ctx.finish().hex_encode().to_lower()
 
+## Sidik jari kanonik satu PhysicsConfig: string "field=value;"
+## untuk semua field PHYSICS_CONFIG_FIELDS terurut alfabetis nama
+## field, nilai diformat dengan str(value) GDScript apa adanya,
+## lalu SHA-256 hex (sha256_hex di atas). Daftar field diambil
+## dari konstanta PHYSICS_CONFIG_FIELDS yang sama dengan daftar
+## kelengkapan rekaman v2, agar daftar sidik jari ini tidak drift
+## dari daftar field rekaman. cfg null diperlakukan sebagai
+## PhysicsConfig.new() default.
+## BATAS: representasi str(value) hanya stabil dalam satu build
+## yang sama (ADR 0002), jadi sidik jari ini dan CONFIG_MANIFEST
+## hanya berlaku untuk build yang menghitungnya; kesamaan lintas
+## build/platform BELUM TERVERIFIKASI sama.
+static func config_fingerprint(cfg: PhysicsConfig) -> String:
+	var cfg_safe := cfg if cfg != null else PhysicsConfig.new()
+	var fields: Array = []
+	for field_variant in PHYSICS_CONFIG_FIELDS:
+		fields.append(str(field_variant))
+	fields.sort()
+	var kanonik := ""
+	for field_variant in fields:
+		var field := str(field_variant)
+		kanonik += "%s=%s;" % [field, str(cfg_safe.get(field))]
+	return sha256_hex(kanonik)
+
 
 ## HMAC-SHA256 hex lowercase atas message dengan kunci key (keduanya
 ## byte UTF-8). Meniru BackendReporter.sign_result(): kunci kosong
@@ -435,7 +482,7 @@ static func _signature_equal_lowercase(left: String, right: String) -> bool:
 
 static func _verify_result(ok: bool, reason: String, replay_hash: String,
 		signature_expected: String, winner_id: int, config_version: int,
-		shot_count: int) -> Dictionary:
+		shot_count: int, config_fingerprint: String = "") -> Dictionary:
 	return {
 		"ok": ok,
 		"reason": reason,
@@ -444,6 +491,7 @@ static func _verify_result(ok: bool, reason: String, replay_hash: String,
 		"winner_id": winner_id,
 		"config_version": config_version,
 		"shot_count": shot_count,
+		"config_fingerprint": config_fingerprint,
 	}
 
 
@@ -488,13 +536,23 @@ static func _verify_result(ok: bool, reason: String, replay_hash: String,
 ## Mengembalikan Dictionary berbentuk selalu sama:
 ##   {"ok": bool, "reason": String, "replay_hash": String,
 ##    "signature_expected": String, "winner_id": int,
-##    "config_version": int, "shot_count": int}
+##    "config_version": int, "shot_count": int,
+##    "config_fingerprint": String}
 ## Bidang diisi sebaik mungkin mengikuti tahap yang tercapai:
 ## replay_hash terisi setelah batas ukuran lolos; config_version
 ## adalah nilai rekaman bila bilangan bulat yang sah (walau gagal di
 ## tahap versi/config); winner_id/shot_count/signature_expected
 ## terisi setelah versi 2 + config cocok dan winner final_state sah
 ## 0..2 terbaca. shot_count adalah jumlah entri actions rekaman.
+## config_fingerprint terisi setelah physics_config rekaman lolos
+## validasi lengkap+finite+rentang (helper _physics_config_from_data)
+## dan sidik jarinya dihitung untuk gerbang manifest; ia ikut pada
+## hasil sukses dan pada kegagalan sesudah tahap itu, dan kosong
+## bila tahap itu belum tercapai. Gerbang manifest menolak
+## (ok=false, alasan "physics_config rekaman tidak cocok manifest
+## config_version <n> (sidik jari beda)") bila sidik jari rekaman
+## tidak sama dengan CONFIG_MANIFEST[config_version]; manifest
+## yang hilang untuk suatu config_version juga fail-closed.
 ## Kegagalan berhenti tanpa crash dengan alasan Bahasa Indonesia.
 static func verify_replay_text(replay_json: String, match_id: int,
 		key: String, expected_signature: String = "",
@@ -568,16 +626,42 @@ static func verify_replay_text(replay_json: String, match_id: int,
 			replay_hash, "", 0, config_version, shot_count)
 	var winner := int(winner_conv[1])
 	# Domain tanda tangan adalah player_id BACKEND (yang diverifikasi
-	# server backend), bukan slot sesi. Pemanggil bukti meneruskan
-	# backend_winner_id dari assignment; bila 0, dipakai winner slot
-	# final_state sebagai fallback kompatibilitas lokal.
-	var effective_winner := backend_winner_id if backend_winner_id > 0 else winner
+	# server backend), bukan slot sesi. Pemanggil bukti WAJIB
+	# meneruskan backend_winner_id dari assignment; fallback diam-diam
+	# ke winner slot dihapus (audit arsitek) karena dapat menyamarkan
+	# pemetaan slot->peserta yang salah.
+	if backend_winner_id <= 0:
+		return _verify_result(false,
+			"backend_winner_id wajib diteruskan pemanggil bukti (player_id backend dari assignment); fallback winner slot tidak diterima untuk bukti.",
+			replay_hash, "", winner, config_version, shot_count)
+	var effective_winner := backend_winner_id
 	var signature_expected := _hmac_sha256_hex(key,
 		"%d|%d|%s|%d" % [match_id, effective_winner, replay_hash, config_version])
 	var signature_mismatch := false
 	if expected_signature != "":
 		signature_mismatch = not _signature_equal_lowercase(
 			expected_signature, signature_expected)
+	# Gerbang manifest config (terpisah dari replay()): physics_config
+	# rekaman wajib lolos validasi lengkap+finite+rentang lewat helper
+	# yang sama dengan replay(), lalu sidik jarinya wajib sama dengan
+	# CONFIG_MANIFEST[config_version]. Bila config tidak valid, sidik
+	# jari tetap "" dan replay() di bawah yang gagal dengan alasan
+	# kelengkapan/rentang seperti sebelumnya; bila valid tetapi beda
+	# manifest, ditolak di sini walau signature benar untuk teksnya
+	# dan walau replay() sendiri lolos.
+	var sidik_jari_config := ""
+	var cfg_manifest_conv := _physics_config_from_data(
+		record.get("physics_config", null))
+	if bool(cfg_manifest_conv[0]):
+		var cfg_rekaman: PhysicsConfig = cfg_manifest_conv[1]
+		sidik_jari_config = config_fingerprint(cfg_rekaman)
+		var manifest_expected := str(CONFIG_MANIFEST.get(config_version, ""))
+		if manifest_expected == "" or sidik_jari_config != manifest_expected:
+			return _verify_result(false,
+				"physics_config rekaman tidak cocok manifest config_version %d (sidik jari beda)."
+					% config_version,
+				replay_hash, signature_expected, winner, config_version,
+				shot_count, sidik_jari_config)
 	var replay_result := replay(replay_json)
 	if not bool(replay_result.get("ok", false)):
 		var replay_reason := "Replay ulang gagal: %s" % str(
@@ -586,23 +670,26 @@ static func verify_replay_text(replay_json: String, match_id: int,
 		if signature_mismatch:
 			replay_reason += " Tanda tangan juga tidak cocok untuk hash replay ini."
 		return _verify_result(false, replay_reason, replay_hash,
-			signature_expected, winner, config_version, shot_count)
+			signature_expected, winner, config_version, shot_count,
+			sidik_jari_config)
 	if winner == 0 and not allow_in_progress:
 		var belum_reason := "rekaman belum game over: winner=0 pada final_state replay (bukti game-over memerlukan winner 1 atau 2)."
 		if signature_mismatch:
 			belum_reason += " Tanda tangan juga tidak cocok untuk hash replay ini."
 		return _verify_result(false, belum_reason, replay_hash,
-			signature_expected, winner, config_version, shot_count)
+			signature_expected, winner, config_version, shot_count,
+			sidik_jari_config)
 	if signature_mismatch:
 		return _verify_result(false,
 			"Tanda tangan tidak cocok: expected_signature bukan HMAC-SHA256 tuple match_id|winner|replay_hash|config_version dengan kunci yang diberikan.",
 			replay_hash, signature_expected, winner, config_version,
-			shot_count)
+			shot_count, sidik_jari_config)
 	var alasan_sukses := "Verifikasi replay berhasil: putar ulang sama dengan final_state, winner game-over terkonfirmasi, dan tanda tangan cocok bila diberikan."
 	if winner == 0:
 		alasan_sukses = "Verifikasi replay in-progress berhasil: putar ulang sama dengan final_state; rekaman belum game over (diterima pemanggil via allow_in_progress)."
 	var sukses := _verify_result(true, alasan_sukses,
-		replay_hash, signature_expected, winner, config_version, shot_count)
+		replay_hash, signature_expected, winner, config_version, shot_count,
+		sidik_jari_config)
 	sukses["backend_winner_id"] = effective_winner
 	sukses["slot_winner_id"] = winner
 	return sukses

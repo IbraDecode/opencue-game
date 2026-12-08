@@ -16,11 +16,30 @@ extends Node
 ## replay_json) dan await sinyalnya. Backend kini menyimpan
 ## replay_json itu; probe hanya mencetak panjangnya (replay_len),
 ## tidak pernah isi rekaman maupun token.
-## Sukses mensyaratkan: ok == true, data.result_source ==
-## "dedicated_server", dan data.replay_hash == hash yang dihitung
-## probe. Sukses mencetak "PROBE_REPORTER_OK match_id=.. hash_prefix=..
-## replay_len=.." (hash hanya 12 karakter pertama; token tidak pernah
-## dicetak) lalu quit(0); kegagalan apa pun quit(1) dengan alasan.
+##
+## Backend kini adalah gerbang dua fase: respons report yang sukses
+## hanya merekam hasil (ok == true, data.status ==
+## "pending_verification", data.replay_hash == hash probe; Elo
+## backend belum diterapkan). Probe lalu menjalankan verifikasi
+## lokal MatchRecorder.verify_replay_text atas replay_json
+## lokalnya (backend_winner_id = env OPENCUE_WINNER_ID,
+## expected_signature = signature yang sama dengan laporan) dan
+## mengatestasikan verdict-nya lewat
+## attest_verification_async(match_id, verdict="verified"/"rejected",
+## "probe-reporter-1"). Replay probe hanya satu break yang BELUM
+## game over (winner sesi 0), jadi verifikasi lokal probe memakai
+## allow_in_progress=true — yang terbukti adalah rantai
+## reporter -> rekam -> verifikasi -> atestasi, bukan hasil
+## pertandingan sungguhan (karakter probe lama tetap).
+## Sukses akhir mensyaratkan atestasi ok DAN data respons atestasi
+## berstatus "finished" atau verification_status "verified"
+## (bentuk Match backend: status dan verification_status adalah
+## field level atas). Bila verifikasi lokal gagal, probe
+## mengatestasikan "rejected" lalu gagal dengan alasan itu.
+## Sukses mencetak "PROBE_REPORTER_OK match_id=.. hash_prefix=..
+## replay_len=.. verdict=.. attest_status=.." (hash hanya 12
+## karakter pertama; token tidak pernah dicetak) lalu quit(0);
+## kegagalan apa pun quit(1) dengan alasan.
 ##
 ## Env wajib:
 ##   OPENCUE_BACKEND_MATCH_ID  match backend yang akan diselesaikan
@@ -131,10 +150,13 @@ func _run() -> void:
 			% [str(res.get("status", "?")), str(res.get("error", "")),
 				str(data.get("result_source", "<tidak_ada>")), str(data.keys())])
 		return
-	var result_source := str(data.get("result_source", ""))
-	if result_source != "dedicated_server":
-		_fail("data.result_source harus 'dedicated_server', diterima '%s' (kunci_data=%s)"
-			% [result_source, str(data.keys())])
+	# Gerbang dua fase: report sukses kini hanya MEREKAM hasil di
+	# backend (status pending_verification, Elo belum diterapkan);
+	# penyelesaian terjadi lewat atestasi verify di bawah.
+	var response_status := str(data.get("status", ""))
+	if response_status != "pending_verification":
+		_fail("data.status harus 'pending_verification' sesudah report, diterima '%s' (kunci_data=%s)"
+			% [response_status, str(data.keys())])
 		return
 	var response_hash_raw: Variant = data.get("replay_hash", null)
 	var response_hash := str(response_hash_raw) if response_hash_raw != null else ""
@@ -149,10 +171,52 @@ func _run() -> void:
 	if stored_replay is String:
 		print("PROBE_REPORTER_STORED_REPLAY replay_len=%d" % str(stored_replay).length())
 
-	_stage = "selesai"
-	_succeed("PROBE_REPORTER_OK match_id=%d hash_prefix=%s replay_len=%d"
-		% [match_id, replay_hash.left(12), replay_json.length()])
+	_stage = "verify_replay_lokal"
+	# Replay probe adalah satu break yang belum game over (winner
+	# sesi 0), jadi allow_in_progress=true: yang diverifikasi di
+	# sini adalah putar ulang + signature + manifest atas replay
+	# lokal itu sendiri sebagai bukti rantai, bukan klaim hasil
+	# pertandingan sungguhan. backend_winner_id adalah winner_id
+	# env probe (domain player_id backend, sama dengan laporan).
+	var verif: Dictionary = MatchRecorder.verify_replay_text(
+		replay_json, match_id, token, signature, winner_id, true)
+	var verif_ok := bool(verif.get("ok", false))
+	var verdict := "verified" if verif_ok else "rejected"
+	print("PROBE_REPORTER_VERIFY_LOCAL verdict=%s ok=%s shot_count=%d alasan=%s"
+		% [verdict, str(verif_ok), int(verif.get("shot_count", 0)),
+			str(verif.get("reason", ""))])
 
+	_stage = "attest_verification_async"
+	_reporter.attest_verification_async(match_id, verdict, "probe-reporter-1")
+	var attest_res: Dictionary = await _reporter.attestation_completed
+	if _finished:
+		return
+
+	_stage = "validasi_respons_atestasi"
+	var attest_data := _data_dict(attest_res)
+	if not verif_ok:
+		_fail("verify lokal gagal: %s (atestasi '%s' terkirim: ok=%s status=%s error=%s)"
+			% [str(verif.get("reason", "penolakan tanpa pesan")), verdict,
+				str(bool(attest_res.get("ok", false))),
+				str(attest_res.get("status", "?")),
+				str(attest_res.get("error", ""))])
+		return
+	if not bool(attest_res.get("ok", false)):
+		_fail("attest_verification_async gagal: status=%s error=%s kunci_data=%s"
+			% [str(attest_res.get("status", "?")),
+				str(attest_res.get("error", "")), str(attest_data.keys())])
+		return
+	var attest_status := str(attest_data.get("status", ""))
+	var attest_verif_status := str(attest_data.get("verification_status", ""))
+	if attest_status != "finished" and attest_verif_status != "verified":
+		_fail("data respons atestasi harus berstatus 'finished' atau verification_status 'verified', diterima status='%s' verification_status='%s' (kunci_data=%s)"
+			% [attest_status, attest_verif_status, str(attest_data.keys())])
+		return
+
+	_stage = "selesai"
+	_succeed("PROBE_REPORTER_OK match_id=%d hash_prefix=%s replay_len=%d verdict=%s attest_status=%s verification_status=%s"
+		% [match_id, replay_hash.left(12), replay_json.length(), verdict,
+			attest_status, attest_verif_status])
 
 ## Ambil `data` dari hasil reporter; {} bila bentuknya tak terduga.
 func _data_dict(res: Dictionary) -> Dictionary:

@@ -60,15 +60,17 @@ Data satu pertandingan ranked/casual dan hasilnya.
 | `mode` | `TEXT NOT NULL` | Mode pertandingan: `ranked` atau `casual` |
 | `player1_id` | `BIGINT NOT NULL REFERENCES players(id)` | Pemain pertama |
 | `player2_id` | `BIGINT NOT NULL REFERENCES players(id)` | Pemain kedua |
-| `status` | `TEXT NOT NULL DEFAULT 'pending'` | `pending` atau `finished` |
-| `winner_id` | `BIGINT REFERENCES players(id)`, boleh `NULL` | Pemenang; `NULL` bila masih `pending` atau hasil seri |
+| `status` | `TEXT NOT NULL DEFAULT 'pending'` | `pending` (dibuat, belum ada hasil), `pending_verification` (hasil dedicated server sudah direkam fase pertama, Elo belum diterapkan), `rejected_verification` (hasil server ditolak verifikator, Elo tidak pernah diterapkan), atau `finished` |
+| `winner_id` | `BIGINT REFERENCES players(id)`, boleh `NULL` | Pemenang publik; `NULL` bila belum ada pemenang (masih `pending`) atau hasil seri. Pada fase perekaman hasil server, kolom ini sudah terisi untuk pemenang non-seri selama `pending_verification` (seri tetap `NULL`; pemenang seri tersimpan sebagai `0` di `server_winner_id`) |
 | `reported_winner_id` | `BIGINT REFERENCES players(id)`, boleh `NULL` | Laporan hasil peserta pertama (0 pada input seri disimpan sebagai nilai laporan peserta; `NULL` = belum ada laporan) |
 | `reported_by_id` | `BIGINT REFERENCES players(id)`, boleh `NULL` | Peserta yang mengirim laporan pertama |
 | `result_source` | `TEXT NOT NULL DEFAULT 'participants'` | Asal penyelesaian hasil: `participants` (jalur laporan peserta biasa) atau `dedicated_server` (jalur internal dedicated server, lihat `docs/07-BACKEND.md`) |
 | `replay_hash` | `TEXT`, boleh `NULL` | Hash replay yang dikirim dedicated server pada jalur internal; `NULL` pada jalur peserta biasa atau bila hash kosong |
 | `replay_signature` | `TEXT`, boleh `NULL` | Tanda tangan HMAC atas tuple `(match_id\|winner\|replay_hash\|config_version)` dari dedicated server pada jalur internal sprint binding assignment; `NULL` pada jalur peserta biasa (rincian di `docs/07-BACKEND.md` dan ADR 0003) |
 | `config_version` | `INT`, boleh `NULL` | `config_version` sesi dari body hasil internal jalur dedicated server sprint per-instance (tidak diserialisasi pada respons match biasa); `NULL` pada jalur peserta biasa |
-| `replay_json` | `TEXT`, boleh `NULL` | String `replay_json` format v2 yang dikirim dedicated server pada hasil internal per-instance dan disimpan backend pada penyelesaian hasil itu; hanya dibaca endpoint internal replay (tidak diserialisasi pada respons match biasa) |
+| `replay_json` | `TEXT`, boleh `NULL` | String `replay_json` format v2 yang dikirim dedicated server pada hasil internal per-instance dan disimpan backend pada fase perekaman hasil server (dipertahankan apa adanya sampai fase kedua selesai); hanya dibaca endpoint internal replay (tidak diserialisasi pada respons match biasa) |
+| `verification_status` | `TEXT DEFAULT 'unverified'` | Keadaan verifikasi hasil (terpisah dari `status`, diserialisasi pada respons match): `unverified` untuk match baru/jalur peserta yang belum selesai, `pending_verification` selama hasil dedicated server menunggu verifikasi, `verified` sesudah fase kedua menerapkan hasil server, `rejected` sesudah verifikator menolak hasil server, dan `participant_confirmed` untuk penyelesaian lewat jalur peserta (lihat paragraf gerbang verifikasi di bawah) |
+| `server_winner_id` | `BIGINT`, boleh `NULL` (tanpa `REFERENCES` pada DDL startup yang teramati; nilai `0` adalah seri yang valid, bukan `NULL`) | Pemenang versi dedicated server (`winnerID` laporan internal, `0` untuk seri) khusus jalur internal; `NULL` bila belum ada laporan server. Tidak diserialisasi pada respons match (`json:"-"`): winner publik selalu dari `winner_id` (yang `NULL` untuk seri), sedangkan kolom ini dipakai store pada fase kedua untuk membedakan seri tersimpan dari belum ada pemenang. Jalur peserta biasa menyimpannya `NULL` |
 | `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | Waktu pertandingan dibuat |
 | `finished_at` | `TIMESTAMPTZ`, boleh `NULL` | Waktu pertandingan selesai |
 
@@ -124,6 +126,41 @@ satu-satunya respons yang memuat `replay_json`). Jalur peserta biasa tetap menyi
 tetap memakai shared secret yang sama dengan token server, dan
 backend tetap hanya memverifikasi HMAC atas tuple hasil — bukan isi
 `replay_json` — pada keputusan ini.
+
+**Semantik gerbang verifikasi dua fase (kolom teramati di DDL
+dan store pada pembacaan terakhir; menggantikan penyelesaian
+langsung jalur internal pada paragraf-paragraf di atas):** kedua
+kolom dibuat lewat `CREATE TABLE` baru dan
+`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` pada basis data lama,
+dengan `verification_status TEXT DEFAULT 'unverified'`. Fase
+pertama jalur server (`FinishMatchFromServer`, hanya dari
+`status = 'pending'`) merekam laporan dalam satu transaksi tanpa
+Elo/statistik/`ranking_history`: `status` dan
+`verification_status` menjadi `pending_verification`,
+`result_source = 'dedicated_server'`, `server_winner_id` menyimpan
+winner versi server termasuk `0` untuk seri, `winner_id` publik
+terisi untuk pemenang non-seri dan tetap `NULL` untuk seri, bukti
+replay (`replay_hash`/`replay_signature`/`replay_json`/
+`config_version`) disimpan apa adanya, `finished_at` tetap `NULL`,
+dan `elo_changes` respons selalu `null` pada fase ini. Fase kedua
+(`ApplyServerVerification`, hanya dari `pending_verification`)
+menerapkan atestasi verifier: penolakan mengubah `status` menjadi
+`rejected_verification` dan `verification_status` menjadi
+`rejected` tanpa pernah menerapkan Elo; penerimaan menyelesaikan
+match persis seperti penyelesaian lama (Elo `K=32` dan dua baris
+`ranking_history` untuk ranked, statistik W/L/D) memakai winner
+dari `server_winner_id` (nilai `0` dibaca sebagai seri, dengan
+fallback `winner_id` hanya untuk baris lama tanpa
+`server_winner_id`), lalu menandai `status = 'finished'` dan
+`verification_status = 'verified'` dengan bukti replay tersimpan
+dipertahankan apa adanya. Jalur peserta di store menandai
+penyelesaian mereka `participant_confirmed`, match baru berstatus
+`unverified`, dan laporan peserta atas match berstatus
+`pending_verification`/`rejected_verification` ditolak store
+(`ErrVerificationPending`) sehingga peserta biasa tidak dapat
+menyelesaikan atau menimpa match yang sudah dilaporkan server.
+Status handler/routing backend untuk endpoint atestasi verify
+itu sendiri dicatat di `docs/07-BACKEND.md`.
 
 ### `match_assignments`
 
