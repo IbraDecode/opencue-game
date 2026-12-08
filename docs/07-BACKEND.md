@@ -124,26 +124,39 @@ POST /internal/matches/{id}/result
   internal ini **dinonaktifkan** dan membalas `503` — layanan
   tidak menerima penyelesaian hasil lewat jalur internal itu
   sama sekali. Body-nya memakai `winner_id` (0 berarti seri,
-  seperti jalur peserta) dan `replay_hash` opsional (maksimum
-  128 karakter, disimpan apa adanya).
+  seperti jalur peserta) dan `replay_hash` yang **wajib berformat
+  SHA-256 hex lowercase 64 karakter** (tepat 64 karakter
+  heksadesimal `[0-9a-f]{64}`, bentuk yang dihasilkan
+  `BackendReporter.sha256_hex()` di sisi Godot) — sprint rantai
+  bukti menggantikan aturan lama yang memperlakukan hash sebagai
+  string bebas. Hash yang tidak memenuhi format itu ditolak dan
+  match tidak diselesaikan lewat jalur internal.
 - Berbeda dari `POST /api/v1/matches/{id}/result` yang mencatat
   laporan peserta dan menunggu konfirmasi dua pihak, jalur
   internal menyelesaikan match secara langsung dengan semantik
   penyelesaian yang sama (Elo `K=32` dan `ranking_history` untuk
   ranked, statistik W/L/D, status `finished`). Dalam penyelesaian
   yang sama backend menyimpan `result_source = 'dedicated_server'`
-  dan `replay_hash` yang dikirim pemanggil (hash kosong disimpan
-  `NULL`); jalur peserta biasa tetap `result_source =
-  'participants'` dengan `replay_hash = NULL` (rincian kolom di
-  `docs/12-DATABASE.md`).
+  dan `replay_hash` terformat yang dikirim pemanggil. Diskusi
+  konsistensi `result_source` yang perlu dijaga: label
+  `dedicated_server` pada jalur internal kini **selalu** disertai
+  `replay_hash` berformat SHA-256 hex 64 karakter — tidak ada lagi
+  kasus hash kosong yang disimpan `NULL` pada jalur ini; jalur
+  peserta biasa tetap `result_source = 'participants'` dengan
+  `replay_hash = NULL` (rincian kolom di `docs/12-DATABASE.md`).
+  Dengan kata lain, pasangan nilai (`dedicated_server` + hash) dan
+  (`participants` + `NULL`) adalah dua semantik penyelesaian yang
+  berbeda dan tidak boleh dicampur dalam dokumentasi.
 - Jalur ini adalah **jalur integritas hasil target**: hasil resmi
   ditujukan untuk berasal dari server pertandingan yang
   authoritative, bukan dari laporan sepihak peserta.
   Batas jujurnya harus dibaca bersama `docs/06-MULTIPLAYER.md`:
   backend Go tetap tidak mensimulasikan bola dan pada sprint ini
   tidak membuktikan bahwa `replay_hash` yang diterima cocok
-  dengan replay yang benar-benar dimainkan, dan replay recorder
-  sendiri belum ditandatangani. Jadi endpoint ini menyediakan
+  dengan replay yang benar-benar dimainkan — kewajiban format
+  SHA-256 hex 64 karakter hanyalah validasi bentuk, bukan
+  verifikasi isi terhadap rekaman, dan replay recorder sendiri
+  belum ditandatangani. Jadi endpoint ini menyediakan
   sisi backend dari jalur tersebut, bukan klaim anti-cheat yang
   sudah selesai.
 
@@ -189,13 +202,28 @@ backend Go) kini pada format `opencue-replay` versi 2:
   multiplayer loopback menjaga `replay_json` terakhir dan
   menyimpannya ke `user://replays/last_match.json` saat
   pertandingan selesai (rincian di `docs/06-MULTIPLAYER.md`).
+- Producer Godot untuk endpoint internal kini ada (sprint rantai
+  bukti): `BackendReporter` terhubung dari `server_main` saat
+  *game over* dan, bila `match_id` backend terkonfigurasi lewat env
+  `OPENCUE_BACKEND_MATCH_ID`, mengirim hasil beserta hash SHA-256
+  atas `replay_json` kanonik recorder server — string yang sama
+  persis yang dihasilkan recorder untuk rekaman itu — ke endpoint
+  internal di atas. Bila env itu tidak terkonfigurasi, tidak ada
+  laporan ke backend dan perilaku lama tetap berlaku. Binding lewat
+  env itu masih prototype loopback, bukan pengikatan sesi-akun,
+  dan uji rantai bukti sprint ini memakai probe reporter dengan
+  rekaman sesi lokalnya sendiri — belum ada pertandingan sungguhan
+  yang dibuktikan laporannya oleh uji itu (rincian di
+  `docs/06-MULTIPLAYER.md` dan ADR 0003).
 - Recorder playable lokal **belum terintegrasi**; integrasi sprint
   ini adalah jalur server loopback dan klien multiplayer-nya.
 - Replay **belum ditandatangani** (siapa pun dapat memfabrikasi
   JSON yang konsisten), sehingga belum menjadi bukti anti-cheat —
   batasan yang sama berlaku bagi `replay_hash` pada endpoint
-  internal di atas. Bagian ini tidak mengklaim hasil pengujian
-  apa pun; verifikasi dinyatakan oleh pemimpin tim.
+  internal di atas: kewajiban format SHA-256 hex 64 karakter
+  memvalidasi bentuk hash, bukan membuktikan isinya cocok dengan
+  rekaman pertandingan tertentu. Bagian ini tidak mengklaim hasil
+  pengujian apa pun; verifikasi dinyatakan oleh pemimpin tim.
 
 ## Peringatan jujur sprint ini
 

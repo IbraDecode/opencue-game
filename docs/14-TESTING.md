@@ -132,6 +132,27 @@
   teman — sebagai pelengkap Go tests di atas. Dokumen ini tidak
   mencantumkan angka jumlah pemeriksaan atau nilai hasil untuk
   bullet ini.
+- **Harness bukti server** (`tools/run-server-proof-test.sh`):
+  **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
+  Harness ini menjalankan rantai bukti reporter Godot (`BackendReporter`)
+  -> endpoint internal backend -> hasil tersimpan. Probe reporter
+  (`tests/server/probe_reporter.gd`) yang dipakai harness ini memakai
+  **rekaman sesi lokalnya sendiri**, sehingga yang dibuktikan adalah
+  keterhubungan rantai tersebut — bukan laporan dari pertandingan
+  sungguhan (lihat `docs/06-MULTIPLAYER.md` dan ADR 0003). Hasil
+  verifikasi pemimpin tim 8 Des 2026: exit 0 — match tersimpan
+  `result_source=dedicated_server` dengan `replay_hash` 64-hex;
+  tanpa token ditolak 503 (token kosong di compose harness).
+- **Suite fullgame recorder**
+  (`tests/core/run_recorder_fullgame_tests.gd`): **ditambahkan sprint
+  ini, hasil diverifikasi pemimpin tim**. Suite ini membuktikan
+  recorder menangani aksi `place` dan `physics_config` penuh pada
+  pertandingan penuh: rekaman pertandingan penuh dapat diputar ulang
+  sampai `final_state` sama (lihat `docs/06-MULTIPLAYER.md` dan ADR
+  0003). Hasil verifikasi pemimpin tim 8 Des 2026: pertandingan
+  deterministik selesai 22 tembakan + 1 place sampai game over
+  (winner Pemain 2) dan `replay()` mereproduksi `final_state`
+  persis. Suite ini alat manual di luar CI (±4 menit).
 
 ## Target performa (target engineering — BUKAN hasil terukur)
 

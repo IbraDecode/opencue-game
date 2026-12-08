@@ -42,6 +42,18 @@ permainan lokal abadi.
   (*game over*). Rincian dan batas kejujurannya ada di bagian
   "Recorder replay server (prototype)" di bawah. Recorder playable
   lokal **belum terintegrasi**.
+- **Sudah dibangun sprint rantai bukti (producer Godot):**
+  `BackendReporter` yang terhubung dari `server_main` saat *game over*
+  — bila `match_id` backend terkonfigurasi lewat env
+  `OPENCUE_BACKEND_MATCH_ID`, hash SHA-256 atas `replay_json` kanonik
+  recorder server dikirim ke endpoint internal backend (lihat
+  `docs/07-BACKEND.md`); bila tidak terkonfigurasi, perilaku lama
+  tetap berlaku. Binding lewat env itu masih prototype loopback,
+  bukan pengikatan sesi Godot ke match/peserta akun backend untuk
+  pertandingan sungguhan. Winner sesi adalah nomor slot; server
+  memetakannya ke `player_id` backend lewat env
+  `OPENCUE_BACKEND_PLAYER1_ID`/`OPENCUE_BACKEND_PLAYER2_ID` dan
+  melewati pelaporan bila pemetaan itu belum lengkap.
 - **Belum ada:** lobby publik, matchmaking, dan ranking backend,
   spectator/late-join penuh, multiplayer internet-ready (prototype ini
   loopback/LAN saja), serta enkripsi dan autentikasi. Dengan kata
@@ -215,6 +227,27 @@ kompetitif internet.
   rekaman. Ketidakcocokan dilaporkan dengan nama kunci pertama
   yang berbeda; keberhasilan hanya berarti kedua state akhir itu
   sama setelah putaran, dalam satu build/proses yang sama.
+- **Reporter backend saat *game over* (sprint rantai bukti).**
+  `server_main` kini menghubungkan `BackendReporter`: saat
+  pertandingan selesai, bila `match_id` backend terkonfigurasi
+  lewat env `OPENCUE_BACKEND_MATCH_ID`, hash SHA-256 dihitung dari
+  `replay_json` recorder server — string kanonik yang sama persis
+  yang dihasilkan recorder untuk rekaman itu — dan dikirim bersama
+  hasil pertandingan ke endpoint internal backend
+  (`POST /internal/matches/{id}/result`, rincian di
+  `docs/07-BACKEND.md`). Bila env itu tidak terkonfigurasi, tidak
+  ada laporan ke backend dan perilaku lama tetap berlaku:
+  broadcast `replay_json` pada jalur loopback serta penyimpanan
+  `user://replays/last_match.json` oleh klien seperti di atas.
+  Binding `match_id` lewat env ini adalah prototype loopback —
+  bukan pengikatan sesi Godot ke match/peserta akun backend untuk
+  pertandingan sungguhan.
+- **Batas jujur soal bukti rantai ini:** uji rantai bukti sprint ini
+  memakai probe reporter (`tests/server/probe_reporter.gd`) yang
+  memakai **rekaman sesi lokalnya sendiri**. Jadi keterhubungan
+  reporter -> endpoint -> tersimpan terbukti sebagai rantai, tetapi
+  **belum ada pertandingan sungguhan yang dibuktikan laporannya
+  oleh uji ini**.
 
 ### Batas jujur: replay belum menjadi bukti anti-cheat
 
@@ -232,6 +265,15 @@ kompetitif internet.
   server menyampaikan hasil resmi dan hash replay yang tercatat
   ke backend — dirancang terpisah di `docs/07-BACKEND.md` dan
   tidak boleh dibaca sebagai sudah menutup celah ini.
+- Pengiriman hash oleh `BackendReporter` sejak sprint rantai bukti
+  **tidak mengubah batas itu**: backend kini mewajibkan
+  `replay_hash` berformat SHA-256 hex 64 karakter, tetapi backend
+  tetap tidak mensimulasikan bola dan tidak membuktikan bahwa hash
+  yang diterima cocok dengan isi rekaman pertandingan tertentu.
+  Rekaman server juga masih hanya hidup di memori proses (belum ada
+  salinan server persisten), dan binding `match_id` lewat env
+  `OPENCUE_BACKEND_MATCH_ID` masih prototype loopback. Lihat
+  subseksi "Status setelah sprint rantai bukti" di ADR 0003.
 - **Recorder playable lokal belum terintegrasi.** Permainan lokal
   playable belum merekam atau memutar replay lewat recorder;
   integrasi sprint ini adalah jalur dedicated server loopback dan
