@@ -241,6 +241,32 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
   env -> klien join token -> persist replay -> lapor bertanda
   tangan -> verifier). Hasil verifikasi dinyatakan oleh pemimpin
   tim.
+- Mode per-instance/orkestrasi dan selfplay (sprint ini,
+  tim-orchestrated-proof): satu proses server per match
+  diluncurkan orkestrator/harness eksternal dengan env assignment
+  (binding prototype per-instance), dengan mode selfplay — server
+  memainkan pertandingan penuh dari kedua sisi dengan planner
+  sebagai bukti rantai, bukan pertandingan dua pemain jaringan
+  (env `OPENCUE_SELFPLAY` pada `server_main`). Harness
+  `tools/run-orchestrated-match-test.sh` menjalankan rantai itu
+  end-to-end sampai verifier CLI sebagai tahap terpisah. Hasil
+  verifikasi dinyatakan oleh pemimpin tim (lihat ADR 0003).
+- Verifikasi isi replay di backend (sprint ini): `replay_json`
+  pada internal result kini wajib non-kosong untuk hasil
+  `dedicated_server` dan backend memverifikasi
+  `SHA-256(replay_json persis) == replay_hash` sesudah HMAC
+  sebelum menyelesaikan match (kosong atau tidak cocok ditolak).
+  Pemeriksaan itu taraf hash saja — backend tetap tidak memutar
+  ulang replay (lihat `docs/07-BACKEND.md` dan ADR 0003).
+- Verifier winner backend (sprint ini): cakupan winner-backend
+  pada suite verifier (`tests/core/run_verifier_tests.gd` via
+  `tools/run-verifier-tests.sh`, beserta CLI
+  `tests/server/run_verifier_cli.gd` env `VERIFY_WINNER_ID`)
+  dicatat eksplisit — tanda tangan replay diverifikasi dengan
+  domain `player_id` backend bila `backend_winner_id` diteruskan
+  (bukan slot sesi), dengan fallback nol ke slot sebagai
+  kompatibilitas lokal. Hasil verifikasi dinyatakan oleh pemimpin
+  tim.
 
 Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
 lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
@@ -273,6 +299,8 @@ terhadap isi** (tanda tangan HMAC sprint binding assignment hanya
 mengikat tuple hasil), sehingga replay belum menjadi bukti
 anti-cheat yang selesai. Pada mode per-instance, verifier mandiri
 adalah pemeriksaan bukti tersendiri dan bukan syarat wajib backend
-sebelum hasil diterima (backend hanya memverifikasi HMAC atas tuple
-hasil, bukan isi replay), sehingga replay tetap belum menjadi bukti
-anti-cheat yang selesai.
+sebelum hasil diterima (backend memverifikasi HMAC atas tuple hasil
+dan kini ikatan hash isi replay, bukan putar ulang bukti penuh),
+sehingga replay tetap belum menjadi bukti anti-cheat yang selesai.
+Pada sprint orkestrasi, tanda tangan per-instance/subkunci belum
+ada dan orkestrasi multi-match belum ada.

@@ -7,16 +7,18 @@
 // POST /internal/matches/{id}/result menerima hasil dari dedicated
 // server Godot (diverifikasi header X-Server-Token dan tanda tangan
 // HMAC-SHA256 replay, lihat InternalResult) beserta replay_hash,
-// config_version, dan replay_json opsional (maks. 1.000.000 karakter)
+// config_version, dan replay_json wajib (maks. 1.000.000 karakter)
 // yang disimpan apa adanya dalam transaksi penyelesaian yang sama;
 // GET /internal/matches/{id}/replay mengembalikan replay_json yang
 // tersimpan itu khusus kepada pemegang token server. Handler assignment mengelola token join
 // pengikatan sesi Godot per peserta (POST/GET assignment) dan bacaan
 // hash-nya untuk server internal. Backend domain ini tetap TIDAK
-// mensimulasikan bola/tembakan dan TIDAK memverifikasi isi replay —
-// simulasi server-authoritative adalah domain dedicated server Godot
-// (lihat docs/06-MULTIPLAYER.md), terpisah dari backend Go sesuai
-// pemisahan tanggung jawab AGENTS.md.
+// mensimulasikan bola/tembakan dan TIDAK memutar ulang replay — ia
+// hanya mengikat replay_hash ke isi replay_json dengan memeriksa
+// SHA-256 atas string replay_json persis sama dengan replay_hash
+// yang ditandatangani. Simulasi server-authoritative adalah domain
+// dedicated server Godot (lihat docs/06-MULTIPLAYER.md), terpisah
+// dari backend Go sesuai pemisahan tanggung jawab AGENTS.md.
 package matches
 
 import (
@@ -76,10 +78,14 @@ type resultRequest struct {
 // recorder server; replay_signature (wajib, 64-hex lowercase) adalah
 // HMAC-SHA256 dengan kunci byte GODOT_SERVER_TOKEN atas pesan
 // "<matchID>|<winnerID>|<replayHash>|<configVersion>" yang diverifikasi
-// handler sebelum hasil diterapkan. replay_json opsional: string
-// kosong (atau field hilang) disimpan sebagai NULL; isinya tidak ikut
-// dalam pesan HMAC dan tidak diverifikasi handler terhadap
-// replay_hash — handler hanya menyimpannya apa adanya.
+// handler sebelum hasil diterapkan. replay_json wajib disertakan
+// non-kosong untuk hasil dedicated_server: sesudah HMAC lolos,
+// handler menghitung SHA-256 atas string replay_json persis apa
+// adanya dan wajib sama dengan replay_hash yang ditandatangani
+// (kosong atau tidak cocok -> 400, match tidak diselesaikan).
+// Isinya tidak ikut dalam pesan HMAC; handler hanya mengikat hash
+// ke isi itu, lalu menyimpannya apa adanya — bukan memutar ulang
+// replay.
 type internalResultRequest struct {
 	WinnerID        *int64 `json:"winner_id"`
 	ReplayHash      string `json:"replay_hash"`
@@ -477,16 +483,20 @@ func (h *Handler) InternalAssignment(w http.ResponseWriter, r *http.Request) {
 // sumbernya server pertandingan) dengan result_source
 // "dedicated_server" dan replay_hash/replay_signature/config_version/
 // replay_json tersimpan dalam transaksi yang sama. Backend tidak
-// mensimulasikan atau memverifikasi isi replay (termasuk tidak
-// memeriksa bahwa replay_hash adalah hash dari replay_json) — ia
-// hanya menyimpannya agar dapat dibaca/verifikasi kemudian lewat
+// mensimulasikan atau memutar ulang isi replay; sesudah HMAC lolos
+// ia mengikat isi ke hash yang ditandatangani dengan memeriksa
+// bahwa SHA-256 atas string replay_json persis sama dengan
+// replay_hash (replay_json wajib non-kosong), lalu menyimpannya
+// agar dapat dibaca/verifikasi kemudian lewat
 // GET /internal/matches/{id}/replay.
 //
 // Urutan validasi: token header -> parse body (batas baca khusus
 // endpoint ini) -> winner nil (400) -> replay_hash format 64-hex
 // (400) -> config_version/signature format (400) -> panjang
-// replay_json (400) -> verifikasi HMAC-SHA256 (401 generik) -> store
-// finish. Verifikasi HMAC TIDAK berubah: pesannya tetap persis
+// replay_json (400) -> verifikasi HMAC-SHA256 (401 generik) ->
+// cocok isi replay_json terhadap replay_hash (400 bila kosong
+// atau hash tidak sama) -> store finish. Verifikasi HMAC TIDAK
+// berubah: pesannya tetap persis
 // "<matchID>|<winnerID>|<replayHash>|<configVersion>" dan
 // replay_json tidak ikut di dalamnya.
 // Kunci HMAC adalah byte token server lingkungan dan pesannya
@@ -551,6 +561,19 @@ func (h *Handler) InternalResult(w http.ResponseWriter, r *http.Request) {
 	}
 	if !hmac.Equal(tandaDiberikan, mac.Sum(nil)) {
 		httputil.WriteError(w, http.StatusUnauthorized, "unauthorized", "Tanda tangan hasil tidak valid.")
+		return
+	}
+	// Ikat isi replay ke hash yang ditandatangani: replay_json wajib
+	// disertakan non-kosong, dan SHA-256 atas string persis apa adanya
+	// harus sama dengan replay_hash. Backend tetap tidak memutar
+	// ulang replay — hanya mengikat hash ke isi.
+	if req.ReplayJSON == "" {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_json wajib disertakan untuk hasil dedicated_server.")
+		return
+	}
+	sum := sha256.Sum256([]byte(req.ReplayJSON))
+	if hex.EncodeToString(sum[:]) != req.ReplayHash {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_hash tidak cocok dengan isi replay_json.")
 		return
 	}
 	hasil, err := h.Store.FinishMatchFromServer(r.Context(), matchID, *req.WinnerID, req.ReplayHash, req.ReplaySignature, req.ReplayJSON, *req.ConfigVersion)

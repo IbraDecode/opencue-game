@@ -84,8 +84,23 @@ permainan lokal abadi.
   pembacaan terakhir dokumentasi ini. Fondasi sebelumnya adalah
   pengambilan assignment, verifikasi token gabung saat hello, dan
   laporan hasil internal bertanda tangan HMAC (lihat subseksi
-  per-instance di bawah dan ADR 0003). Backend hanya memverifikasi
-  HMAC, bukan isi replay.
+  per-instance di bawah dan ADR 0003). Pada keputusan per-instance
+  itu backend hanya memverifikasi HMAC, bukan isi replay.
+- **Sprint orkestrasi (tim-orchestrated-proof):** alur per-instance
+  di bawah kini juga mencakup peluncuran satu proses server per
+  match oleh orkestrator/harness eksternal dengan env assignment
+  dan mode selfplay sebagai alternatif bukti rantai (server
+  memainkan pertandingan penuh dari kedua sisi dengan planner —
+  bukan pertandingan dua pemain jaringan). Pada pembacaan terakhir
+  dokumentasi ini mode selfplay **sudah teramati di kode** (env
+  `OPENCUE_SELFPLAY` persis "1" pada `server_main.gd`), dan
+  verifikasi hash isi replay di backend (`SHA-256(replay_json) ==
+  replay_hash` sesudah HMAC, `replay_json` kosong ditolak untuk
+  hasil dedicated server) **juga sudah teramati** di handler
+  backend, dan harness orkestrasi
+  `tools/run-orchestrated-match-test.sh` (peluncur satu proses per
+  match dengan selfplay) sudah teramati ada — lihat subseksi alur
+  per-instance di bawah dan ADR 0003.
 - **Belum ada:** lobby publik, matchmaking, dan ranking backend,
   spectator/late-join penuh, multiplayer internet-ready (prototype ini
   loopback/LAN saja), serta enkripsi dan autentikasi. Dengan kata
@@ -287,15 +302,22 @@ env per-instance pada `server_main`, persistensi replay server tiap
 tembakan sukses, reporter yang membawa `replay_json`, kolom
 `replay_json` pada store backend, handler hasil internal, route
 `GET /internal/matches/{id}/replay`, verifier mandiri, dan laporan
-hasil internal bertanda tangan HMAC. Ringkasan alurnya:
+hasil internal bertanda tangan HMAC. Sprint orkestrasi
+(tim-orchestrated-proof) menambahkan peluncuran oleh
+orkestrator/harness (`tools/run-orchestrated-match-test.sh`) dan
+mode selfplay sebagai alternatif bukti rantai; keduanya sudah
+teramati di kode pada pembacaan terakhir (lihat langkah 2–3 dan
+ADR 0003). Ringkasan alurnya:
 
 1. **Backend membuat match + assignment.** Match backend dibuat
    lebih dulu dan assignment record-nya memuat kedua peserta, mode,
    token gabung per pemain, dan *expiry* (lihat subseksi binding
    assignment di atas).
-2. **Launch server per-instance lewat env.** Satu proses dedicated
-   server diluncurkan untuk satu match dengan binding prototype
-   per-instance yang disuntikkan saat launch: `match_id`
+2. **Launch server per-instance lewat env oleh orkestrator.** Satu
+   proses dedicated server diluncurkan orkestrator/harness
+   eksternal untuk satu match dengan binding prototype
+   per-instance (env assignment) yang disuntikkan saat launch:
+   `match_id`
    (`OPENCUE_BACKEND_MATCH_ID`), token server (`GODOT_SERVER_TOKEN`),
    dan direktori replay (`OPENCUE_REPLAY_DIR`). Env per-instance
    lain mode ini adalah `OPENCUE_EXIT_AFTER_REPORT` (persis "1":
@@ -304,10 +326,21 @@ hasil internal bertanda tangan HMAC. Ringkasan alurnya:
    timeout bila batas sejak start terlampaui sebelum pertandingan
    selesai) — keduanya sudah ada sebagai pembacaan env pada
    `server_main` saat pembacaan terakhir.
-3. **Klien join dengan token.** Masing-masing peserta menyajikan
-   join token miliknya saat hello; server memverifikasi SHA-256
-   token terhadap hash assignment sehingga slot ditentukan token,
-   bukan urutan connect.
+3. **Dua sisi dimainkan: selfplay ATAU klien join token.** Pada
+   jalur klien join token, masing-masing peserta menyajikan join
+   token miliknya saat hello; server memverifikasi SHA-256 token
+   terhadap hash assignment sehingga slot ditentukan token, bukan
+   urutan connect. Pada mode selfplay sprint orkestrasi (env
+   `OPENCUE_SELFPLAY` persis "1", sudah teramati pada `server_main`
+   saat pembacaan terakhir), proses server memulai pertandingan
+   tanpa menunggu klien sesudah bind lalu memainkan pertandingan
+   penuh dari kedua sisi dengan planner lewat jalur recorder
+   kanonik yang sama dengan jalur RPC. Mode selfplay itu dinyatakan
+   **sebagai bukti rantai, bukan pertandingan dua pemain
+   jaringan** — kedua sisi digerakkan satu proses server yang sama
+   dan tidak ada dua klien jaringan yang bergabung. Keberhasilan
+   selfplay karenanya tidak membuktikan jalur klien join token di
+   atas; kedua jalur adalah alternatif yang berbeda.
 4. **Persist replay server.** Setiap tembakan sukses menuliskan
    salinan replay persisten server ke direktori replay disertai
    berkas `.sig`, sesudah broadcast `shot_result` — kode yang
@@ -317,24 +350,36 @@ hasil internal bertanda tangan HMAC. Ringkasan alurnya:
    internal dilaporkan ke endpoint internal backend bertanda
    tangan HMAC atas `(match_id|winner|replay_hash|config_version)`;
    laporan per-instance juga membawa isi `replay_json` (string
-   persis yang di-hash), yang ditujukan disimpan backend pada kolom
+   persis yang di-hash), yang disimpan backend pada kolom
    `matches.replay_json` dan disediakan lewat
    `GET /internal/matches/{id}/replay` (lihat `docs/07-BACKEND.md`).
+   Sprint orkestrasi juga sudah teramati di handler backend:
+   sesudah HMAC lolos, backend menolak `replay_json` kosong untuk
+   hasil `dedicated_server` dan memverifikasi
+   `SHA-256(replay_json persis) == replay_hash` sebelum
+   menyelesaikan match (kosong atau tidak cocok ditolak, match
+   tidak diselesaikan). Pemeriksaan itu taraf hash saja — backend
+   tetap tidak memutar ulang replay.
 6. **Verifier mandiri.** Verifier tersendiri
    (`MatchRecorder.verify_replay_text`, dengan CLI berkas
    `tests/server/run_verifier_cli.gd`) memeriksa bukti di luar
-   backend: format v2 saja yang diterima sebagai bukti, hash
-   SHA-256 atas string `replay_json` persis dibandingkan dengan
-   `replay_hash`, putar ulang harus mereproduksi `final_state`,
-   winner harus game over (1/2, bukan 0), dan `replay_signature`
-   diverifikasi.
+   backend dan tetap merupakan gerbang bukti terpisah: format v2
+   saja yang diterima sebagai bukti, hash SHA-256 atas string
+   `replay_json` persis dibandingkan dengan `replay_hash`, putar
+   ulang harus mereproduksi `final_state`, winner harus game over
+   (1/2, bukan 0), dan `replay_signature` diverifikasi — dengan
+   domain winner tanda tangan adalah `player_id` backend bila
+   pemanggil meneruskan `backend_winner_id` (bukan slot sesi).
 
 Batas terbuka alur ini dinyatakan eksplisit: belum ada orchestrator
 multi-match yang meluncurkan banyak proses server per match, tanda
-tangan memakai shared secret yang sama dengan token server
-(`GODOT_SERVER_TOKEN`/`X-Server-Token`), dan verifier belum menjadi
-syarat wajib sebelum hasil diterima backend — backend hanya
-memverifikasi HMAC, bukan isi replay.
+tangan per-instance/subkunci belum ada (masih memakai shared secret
+yang sama dengan token server `GODOT_SERVER_TOKEN`/`X-Server-Token`),
+salinan replay server di backend hanya terverifikasi isinya oleh
+verifier terpisah, dan verifier belum menjadi syarat wajib sebelum
+hasil diterima backend — backend memverifikasi HMAC dan ikatan
+hash isi replay (langkah 5), tetapi bukan putar ulang/verifikasi
+bukti penuh verifier, dan tidak mensimulasikan bola.
 
 ## Recorder replay server (prototype)
 
@@ -439,6 +484,15 @@ kompetitif internet.
   `match_id` lewat env tanpa mode assignment masih prototype
   loopback seperti sebelumnya. Lihat subseksi "Status setelah
   sprint rantai bukti" dan subseksi binding assignment di ADR 0003.
+  Sprint orkestrasi (ADR 0003) memperketat batas itu pada taraf
+  hash: handler backend kini menolak `replay_json` kosong untuk
+  hasil `dedicated_server` dan memeriksa
+  `SHA-256(replay_json) == replay_hash` sesudah HMAC. Itu mengikat
+  hash yang ditandatangani ke isi yang diterima, tetapi batas di
+  atas tetap berlaku untuk verifikasi bukti penuh: backend tetap
+  tidak memutar ulang replay dan tidak membuktikan isi itu
+  direproduksi dari pertandingan tertentu — itu pekerjaan verifier
+  Godot terpisah.
 - **Recorder playable lokal belum terintegrasi.** Permainan lokal
   playable belum merekam atau memutar replay lewat recorder;
   integrasi sprint ini adalah jalur dedicated server loopback dan

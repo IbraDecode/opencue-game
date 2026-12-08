@@ -2,9 +2,11 @@
 // POST /internal/matches/{id}/result dengan replay_json tersimpan
 // lalu GET /internal/matches/{id}/replay mengembalikan string yang
 // identik beserta replay_hash/replay_signature/config_version yang
-// cocok; replay_json melebihi 1.000.000 karakter ditolak 400; GET
-// replay tanpa token server ditolak 401; match yang selesai lewat
-// jalur peserta (replay_json NULL) membalas 404.
+// cocok; replay_json melebihi 1.000.000 karakter ditolak 400;
+// replay_json kosong dan replay_hash yang tidak cocok dengan isi
+// replay_json ditolak 400 (match tetap pending); GET replay tanpa
+// token server ditolak 401; match yang selesai lewat jalur
+// peserta (replay_json NULL) membalas 404.
 package main
 
 import (
@@ -89,6 +91,51 @@ func TestInternalReplayTersimpan(t *testing.T) {
 	}
 	if errRes := decodeJSON[errorJSON](t, raw); errRes.Error.Message != "Replay belum tersimpan untuk pertandingan ini." {
 		t.Fatalf("GET replay sebelum selesai: pesan = %q body %s", errRes.Error.Message, raw)
+	}
+
+	// replay_json kosong -> 400 pesan wajib, sesudah HMAC yang valid
+	// (sigBenar ditandatangani atas replayHash/configVersion yang sama).
+	code, raw = doReqServerToken(t, h, http.MethodPost, pathResult, map[string]any{
+		"winner_id":        b.Player.ID,
+		"replay_hash":      replayHash,
+		"config_version":   configVersion,
+		"replay_signature": sigBenar,
+		"replay_json":      "",
+	}, tokenServer)
+	if code != http.StatusBadRequest {
+		t.Fatalf("internal replay_json kosong: status %d body %s, ingin 400", code, raw)
+	}
+	if errRes := decodeJSON[errorJSON](t, raw); errRes.Error.Message != "replay_json wajib disertakan untuk hasil dedicated_server." {
+		t.Fatalf("internal replay_json kosong: pesan = %q body %s", errRes.Error.Message, raw)
+	}
+
+	// replay_json terisi tetapi SHA-256 isinya != replay_hash yang
+	// ditandatangani -> 400 pesan tidak cocok; HMAC atas replayHash
+	// tetap valid (sigBenar) agar penolakan benar-benar dari ikatan
+	// hash-isi, dan match TIDAK selesai oleh percobaan itu.
+	replayJSONLain := `{"config_version":3,"actions":[{"type":"shot","power":0.25}],"final_state":"selesai"}`
+	code, raw = doReqServerToken(t, h, http.MethodPost, pathResult, map[string]any{
+		"winner_id":        b.Player.ID,
+		"replay_hash":      replayHash,
+		"config_version":   configVersion,
+		"replay_signature": sigBenar,
+		"replay_json":      replayJSONLain,
+	}, tokenServer)
+	if code != http.StatusBadRequest {
+		t.Fatalf("internal replay_json hash beda: status %d body %s, ingin 400", code, raw)
+	}
+	if errRes := decodeJSON[errorJSON](t, raw); errRes.Error.Message != "replay_hash tidak cocok dengan isi replay_json." {
+		t.Fatalf("internal replay_json hash beda: pesan = %q body %s", errRes.Error.Message, raw)
+	}
+
+	// Match masih pending sesudah kedua penolakan di atas: GET replay
+	// membalas 404 replay belum tersimpan.
+	code, raw = doReqServerToken(t, h, http.MethodGet, pathReplay, nil, tokenServer)
+	if code != http.StatusNotFound {
+		t.Fatalf("GET replay sesudah hash beda: status %d body %s, ingin 404", code, raw)
+	}
+	if errRes := decodeJSON[errorJSON](t, raw); errRes.Error.Message != "Replay belum tersimpan untuk pertandingan ini." {
+		t.Fatalf("GET replay sesudah hash beda: pesan = %q body %s", errRes.Error.Message, raw)
 	}
 
 	// Hasil internal dengan replay_json -> 200, dan replay_json TIDAK

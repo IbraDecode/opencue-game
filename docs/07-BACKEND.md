@@ -218,13 +218,18 @@ sama persis dengan handler hasil internal).
   memenuhi format itu juga ditolak dan match tidak diselesaikan
   lewat jalur internal. Pada sprint per-instance, body hasil
   internal juga membawa `replay_json` — string rekaman format v2 yang
-  di-hash untuk `replay_hash` itu (reporter Godot mengirimnya
-  sebagai field opsional bila non-kosong; handler menerima field
-  itu secara opsional dengan batas ukuran, dan store menyimpannya
-  pada kolom `matches.replay_json` — string kosong disimpan
-  `NULL` — dalam penyelesaian yang sama. `replay_json` tidak ikut
-  dalam pesan HMAC dan backend tetap tidak memeriksa bahwa
-  `replay_hash` adalah hash dari isinya).
+  di-hash untuk `replay_hash` itu — dan store menyimpannya pada
+  kolom `matches.replay_json` dalam penyelesaian yang sama.
+  Sprint orkestrasi (tim-orchestrated-proof, ADR 0003) kini
+  memperketatnya: `replay_json` pada internal result untuk hasil
+  `dedicated_server` **wajib non-kosong** (bukan lagi opsional;
+  kosong ditolak 400 dan match tidak diselesaikan), dan sesudah
+  HMAC lolos backend memverifikasi isi replay pada taraf hash —
+  `SHA-256(replay_json persis) == replay_hash` — sebelum
+  menyelesaikan match (hash tidak cocok juga ditolak 400).
+  `replay_json` tetap tidak ikut dalam pesan HMAC, dan backend
+  tetap tidak memutar ulang replay; pemeriksaan itu hanya mengikat
+  hash yang ditandatangani ke isi string yang diterima.
 - Berbeda dari `POST /api/v1/matches/{id}/result` yang mencatat
   laporan peserta dan menunggu konfirmasi dua pihak, jalur
   internal menyelesaikan match secara langsung dengan semantik
@@ -252,22 +257,30 @@ sama persis dengan handler hasil internal).
   authoritative, bukan dari laporan sepihak peserta.
   Batas jujurnya harus dibaca bersama `docs/06-MULTIPLAYER.md`:
   backend Go tetap tidak mensimulasikan bola dan pada sprint ini
-  tidak membuktikan bahwa `replay_hash` yang diterima cocok
-  dengan replay yang benar-benar dimainkan — kewajiban format
-  SHA-256 hex 64 karakter hanyalah validasi bentuk, bukan
-  verifikasi isi terhadap rekaman. Sejak sprint binding
-  assignment, `replay_signature` memang ditandatangani dan
-  diverifikasi backend atas tuple hasil, tetapi tanda tangan itu
-  hanya mengikat tuple yang dikirimkan — backend tetap tidak
-  membaca berkas replay server dan tidak membuktikan bahwa hash
-  yang diterima cocok dengan isi rekaman pertandingan tertentu.
+  tidak membuktikan bahwa isi yang diterima adalah replay yang
+  benar-benar dimainkan. Sejak sprint binding assignment,
+  `replay_signature` memang ditandatangani dan diverifikasi
+  backend atas tuple hasil, tetapi tanda tangan itu hanya
+  mengikat tuple yang dikirimkan. Sprint orkestrasi menambahkan
+  ikatan taraf hash: backend memeriksa bahwa hash yang diterima
+  cocok dengan string `replay_json` yang diterima — backend tetap
+  tidak membaca berkas replay server, tidak memutar ulang replay,
+  dan tidak membuktikan bahwa string itu adalah rekaman
+  pertandingan tertentu.
   Jadi endpoint ini menyediakan sisi backend dari jalur tersebut,
   bukan klaim anti-cheat yang sudah selesai. Verifier replay
   mandiri sprint per-instance (format v2 saja,
   hash atas string `replay_json` persis, tanda tangan diverifikasi)
   juga bukan syarat wajib sebelum hasil diterima backend pada
-  keputusan ini — backend hanya memverifikasi HMAC, bukan isi
-  replay.
+  keputusan ini — backend memverifikasi HMAC dan ikatan hash isi
+  replay, bukan putar ulang/verifikasi bukti penuh. Pada sprint
+  orkestrasi verifier Godot tetap merupakan
+  gerbang bukti terpisah: salinan replay server yang disimpan di
+  backend (`matches.replay_json`) hanya terverifikasi isinya oleh
+  verifier terpisah itu (dengan domain winner backend untuk
+  tanda tangan bila `backend_winner_id` diteruskan), dan batas
+  tanda tangan per-instance/subkunci tetap terbuka — tanda tangan
+  masih memakai shared secret yang sama dengan token server.
 
 Kelompok rancangan berikut **BELUM diimplementasikan**:
 
@@ -350,14 +363,25 @@ backend Go) kini pada format `opencue-replay` versi 2:
   yang sama dengan token server, belum ada orchestrator multi-match,
   dan verifier mandiri belum menjadi syarat wajib penerimaan backend
   (lihat ADR 0003).
-- Isi replay **belum terverifikasi backend** (siapa pun dapat
-  memfabrikasi JSON yang konsisten), sehingga belum menjadi bukti
-  anti-cheat — batasan yang sama berlaku bagi `replay_hash` dan
-  `replay_signature` pada endpoint internal di atas: format hash
-  memvalidasi bentuknya dan tanda tangan hanya mengikat tuple
-  hasil, bukan membuktikan isinya cocok dengan rekaman
-  pertandingan tertentu. Bagian ini tidak mengklaim hasil
-  pengujian apa pun; verifikasi dinyatakan oleh pemimpin tim.
+- Pada sprint orkestrasi (tim-orchestrated-proof), `replay_json`
+  kini **wajib non-kosong** untuk hasil `dedicated_server` dan
+  handler hasil internal memverifikasi
+  `SHA-256(replay_json persis) == replay_hash` sesudah HMAC
+  (kosong atau tidak cocok ditolak, match tidak diselesaikan;
+  lihat ADR 0003). Batasnya tetap: tanda tangan per-instance/
+  subkunci belum ada, orkestrasi multi-match belum ada, dan isi
+  salinan replay di backend hanya terverifikasi penuh oleh
+  verifier Godot terpisah.
+- Isi replay **belum terverifikasi penuh backend** (siapa pun
+  dapat memfabrikasi JSON yang konsisten), sehingga belum menjadi
+  bukti anti-cheat — batasan yang sama berlaku bagi `replay_hash`
+  dan `replay_signature` pada endpoint internal di atas:
+  pemeriksaan hash mengikat hash yang ditandatangani ke string
+  `replay_json` yang diterima dan tanda tangan hanya mengikat
+  tuple hasil, tetapi keduanya tidak membuktikan bahwa string itu
+  adalah rekaman pertandingan tertentu dan bukan putar ulang
+  replay. Bagian ini tidak mengklaim hasil pengujian apa pun;
+  verifikasi dinyatakan oleh pemimpin tim.
 
 ## Peringatan jujur sprint ini
 

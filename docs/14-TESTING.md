@@ -208,7 +208,8 @@
   `final_state`, winner harus game over, dan `replay_signature`
   diverifikasi terhadap tuple hasil. Verifier ini adalah
   pemeriksaan tersendiri, bukan syarat wajib backend sebelum hasil
-  diterima (backend hanya memverifikasi HMAC, bukan isi replay).
+  diterima (backend memverifikasi HMAC dan ikatan hash isi replay,
+  bukan putar ulang bukti penuh).
   Dokumen ini tidak mencantumkan angka jumlah pemeriksaan untuk
   bullet ini.
 - **Harness instance proof** (`tools/run-instance-proof-test.sh`):
@@ -216,8 +217,39 @@
   Harness ini menjalankan rantai per-instance end-to-end: backend
   match+assignment -> launch server env (satu proses per match) ->
   klien join token -> persist replay -> lapor bertanda tangan ->
-  verifier. Dokumen ini tidak mencantumkan angka jumlah
-  pemeriksaan atau nilai hasil untuk bullet ini.
+  verifier. Hasil verifikasi pemimpin tim 8 Des 2026: exit 0 —
+  assignment terambil server, kedua klien ber-token di slot yang
+  benar, bad bertoken salah ditolak, berkas replay persisten
+  terverifikasi CLI (mode in-progress).
+- **Harness orkestrasi** (`tools/run-orchestrated-match-test.sh`):
+  **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
+  Harness ini menjalankan rantai orkestrasi satu pertandingan:
+  backend match+assignment -> launch server env (satu proses per
+  match oleh orkestrator, termasuk mode selfplay dua sisi) ->
+  persist replay -> lapor bertanda tangan -> baca hasil backend ->
+  verifier CLI sebagai tahap terpisah (dengan winner backend dari
+  backend). Mode selfplay pada harness ini dinyatakan sebagai
+  bukti rantai, bukan pertandingan dua pemain jaringan dan bukan
+  bukti jalur join token/RPC klien. Hasil verifikasi pemimpin tim
+  8 Des 2026: exit 0 — selfplay 22 tembakan sampai game over,
+  server melaporkan hasil bertanda tangan, backend menyimpan
+  winner + replay_hash + replay_json, dan verifier CLI memvalidasi
+  berkas persisten server dengan winner backend cocok.
+- **Suite verifier winner-backend**
+  (`tests/core/run_verifier_tests.gd` via
+  `tools/run-verifier-tests.sh`, beserta CLI berkas
+  `tests/server/run_verifier_cli.gd` env `VERIFY_WINNER_ID`):
+  **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
+  Cakupannya adalah domain winner backend pada
+  `MatchRecorder.verify_replay_text`: bila pemanggil meneruskan
+  `backend_winner_id`, tanda tangan diverifikasi atas tuple dengan
+  `player_id` backend itu (bukan slot sesi 1/2); tanda tangan yang
+  dihitung memakai slot ditolak bila diverifikasi dengan winner
+  backend, dan fallback `backend_winner_id=0` ke winner slot tetap
+  dikunci sebagai kompatibilitas lokal. Verifier ini tetap
+  pemeriksaan bukti terpisah di luar backend dan di luar proses
+  server yang memainkan pertandingan. Dokumen ini tidak
+  mencantumkan angka jumlah pemeriksaan untuk bullet ini.
 
 ## Target performa (target engineering — BUKAN hasil terukur)
 

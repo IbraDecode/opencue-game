@@ -221,6 +221,111 @@ disertai berkas `.sig`). Keputusan sprint ini:
   mandiri, serta berkas harness
   `tools/run-instance-proof-test.sh`.
 
+## Keputusan orkestrasi sprint ini (tim-orchestrated-proof)
+
+Subseksi ini mencatat keputusan sprint orkestrasi. Ia melengkapi
+subseksi per-instance di atas untuk satu pertandingan yang
+diluncurkan orkestrator/harness eksternal proses. **Status
+implementasi pada pembacaan terakhir dokumentasi ini dicatat
+eksplisit per butir**: env per-instance pada `server_main`
+(`OPENCUE_BACKEND_MATCH_ID`, `GODOT_SERVER_TOKEN`,
+`OPENCUE_REPLAY_DIR`, `OPENCUE_EXIT_AFTER_REPORT`, dan
+`OPENCUE_MATCH_DEADLINE_SEC`), mode selfplay (`OPENCUE_SELFPLAY`),
+verifikasi hash isi replay di backend, dan harness orkestrasi
+`tools/run-orchestrated-match-test.sh` sudah teramati di kode
+(rincian status ada di akhir subseksi ini). Keputusan sprint ini:
+
+1. **Satu proses server per match diluncurkan orkestrator dengan
+   env assignment (binding prototype per-instance).** Peluncuran
+   dedicated server ditujukan satu proses untuk satu match, dengan
+   binding prototype per-instance yang disuntikkan orkestrator atau
+   harness peluncur saat launch: `match_id` (env
+   `OPENCUE_BACKEND_MATCH_ID`), token server (`GODOT_SERVER_TOKEN`,
+   juga kunci HMAC hasil dan header `X-Server-Token`), direktori
+   replay (`OPENCUE_REPLAY_DIR`), `OPENCUE_EXIT_AFTER_REPORT`, dan
+   `OPENCUE_MATCH_DEADLINE_SEC`. Ini tetap binding prototype
+   per-instance, bukan orkestrasi multi-match dan bukan pengikatan
+   sesi-akun produksi.
+2. **Mode selfplay server memainkan pertandingan penuh dari kedua
+   sisi dengan planner.** Pada mode ini (env `OPENCUE_SELFPLAY`
+   persis "1") proses server sendiri memulai pertandingan tanpa
+   menunggu klien sesudah bind (assignment backend sudah termuat
+   pada mode binding, atau langsung pada mode loopback), lalu
+   memainkan pertandingan penuh dari kedua sisi: planner memilih
+   tembakan pada giliran masing-masing dan tembakan/penempatan
+   dijalankan lewat recorder kanonik yang sama dengan jalur RPC,
+   sehingga replay persisten dan laporan hasil mengikuti jalur
+   yang ada (selesai normal lewat laporan backend; proses keluar
+   sendiri hanya bila `OPENCUE_EXIT_AFTER_REPORT` disetel). Mode
+   ini dinyatakan **jelas sebagai bukti rantai, bukan pertandingan
+   dua pemain jaringan**: kedua sisi digerakkan satu proses server
+   yang sama, tidak ada dua klien jaringan yang bergabung dengan
+   token masing-masing, dan keberhasilannya tidak membuktikan
+   jalur dua pemain jaringan — jalur jaringan yang ada tetap klien
+   join token seperti pada alur per-instance di atas.
+3. **Backend memverifikasi isi replay pada taraf hash.** Untuk
+   hasil `dedicated_server`, `replay_json` pada internal result
+   **wajib non-kosong** dan backend memverifikasi isi replay pada
+   taraf hash: `SHA-256(replay_json persis) == replay_hash`.
+   `replay_json` kosong atau hash yang tidak cocok ditolak (400)
+   dan match tidak diselesaikan lewat jalur internal — bukan
+   disimpan sebagai `NULL`. Pemeriksaan ini berjalan sesudah
+   verifikasi HMAC lolos; `replay_json` tetap tidak ikut dalam
+   pesan HMAC. Verifikasi ini hanya taraf hash atas string yang
+   diterima; ia bukan simulasi bola oleh backend, bukan putar
+   ulang replay, dan bukan verifikasi bukti replay penuh.
+4. **Verifier Godot tetap gerbang bukti terpisah.** Pemeriksaan
+   bukti penuh tetap dilakukan verifier mandiri di luar backend
+   dan di luar proses server yang memainkan pertandingan
+   (`MatchRecorder.verify_replay_text` beserta CLI berkasnya;
+   format v2 saja sebagai bukti, hash atas string `replay_json`
+   persis, putar ulang harus mereproduksi `final_state`, winner
+   harus game over, dan `replay_signature` diverifikasi terhadap
+   tuple hasil — dengan domain winner tanda tangan adalah
+   `player_id` backend bila pemanggil meneruskan
+   `backend_winner_id`, bukan slot sesi). Penerimaan hasil oleh
+   backend tidak dinyatakan sebagai verifikasi bukti verifier.
+
+### Batas terbuka orkestrasi
+
+- **Tanda tangan per-instance/subkunci belum ada.** HMAC
+  `replay_signature` sprint ini masih memakai shared secret yang
+  sama dengan token server (`GODOT_SERVER_TOKEN`/`X-Server-Token`),
+  bukan kunci per pertandingan atau subkunci per-instance.
+- **Salinan replay server di backend terverifikasi isinya oleh
+  verifier terpisah.** Isi `matches.replay_json` yang disimpan
+  backend dan disediakan lewat `GET /internal/matches/{id}/replay`
+  hanya dapat dinyatakan terverifikasi isinya bila verifier
+  terpisah memeriksanya; penerimaan backend atas tuple hasil dan
+  pemeriksaan hash taraf backend (butir 3) bukan pengganti
+  verifikasi bukti verifier itu.
+- **Orkestrasi multi-match belum ada.** Peluncuran satu proses
+  server untuk satu match oleh orkestrator/harness bukan
+  orkestrator multi-match: belum ada komponen yang meluncurkan,
+  mengawasi, dan memanen banyak proses server per match secara
+  terorkestrasi.
+
+### Status implementasi orkestrasi pada pembacaan terakhir
+
+- Sudah teramati di kode: env per-instance pada `server_main`
+  (`OPENCUE_BACKEND_MATCH_ID`, `GODOT_SERVER_TOKEN`,
+  `OPENCUE_REPLAY_DIR`, `OPENCUE_EXIT_AFTER_REPORT`, dan
+  `OPENCUE_MATCH_DEADLINE_SEC`), mode selfplay `OPENCUE_SELFPLAY`
+  pada `server_main` (planner dari kedua sisi lewat jalur recorder
+  kanonik yang sama), persistensi replay server tiap tembakan
+  sukses, reporter yang membawa `replay_json`, handler hasil
+  internal — kini dengan `replay_json` wajib non-kosong dan
+  pemeriksaan `SHA-256(replay_json) == replay_hash` sesudah HMAC —
+  beserta route `GET /internal/matches/{id}/replay`, verifier
+  mandiri termasuk domain winner backend (`backend_winner_id`),
+  dan harness orkestrasi `tools/run-orchestrated-match-test.sh`
+  (meluncurkan satu proses server per match dengan env assignment
+  termasuk `OPENCUE_SELFPLAY=1`, lalu membaca hasil backend dan
+  menjalankan verifier CLI sebagai tahap terpisah).
+  Peluncuran satu proses per match oleh orkestrator/harness pada
+  sprint ini tetap keputusan/binding per-instance lewat env di
+  atas, bukan orkestrasi multi-match.
+
 ## Konsekuensi
 
 - Recorder menangani aksi `place` (penempatan bola saat

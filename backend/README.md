@@ -86,6 +86,12 @@ dalamnya. Body endpoint ini dibaca dengan batas khusus 8 MiB (bukan
 batas umum 1 MiB) agar `replay_json` yang sah sampai 1.000.000
 karakter tetap terbaca dalam bentuk JSON ter-escape-nya; token
 server sudah diverifikasi sebelum body dibaca.
+`replay_json` wajib disertakan non-kosong untuk hasil
+`dedicated_server` dan SHA-256 hex atas string `replay_json` persis
+harus sama dengan `replay_hash` yang ditandatangani (kosong atau
+tidak cocok → 400 `validation_error` dengan match tetap `pending`),
+diperiksa sesudah verifikasi HMAC dan sebelum store finish — backend
+tetap tidak memutar ulang replay, hanya mengikat hash ke isi.
 Hasil diterapkan langsung lewat `FinishMatchFromServer` — melewati
 konfirmasi dua pihak karena sumbernya server pertandingan — dengan
 Elo ranked/statistik/riwayat yang sama persis seperti `FinishMatch`,

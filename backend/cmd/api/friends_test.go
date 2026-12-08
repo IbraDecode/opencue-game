@@ -280,8 +280,10 @@ func TestFriendsDeclineMemblokirRequestUlang(t *testing.T) {
 }
 
 func TestInternalResultServer(t *testing.T) {
-	// Hash valid untuk jalur sukses: SHA-256 hex lowercase 64 karakter.
-	hashValid := strings.Repeat("a", 64)
+	// Hash valid untuk jalur sukses: SHA-256 hex lowercase 64 karakter
+	// dari replay_json contoh (hash harus sama dengan isi replay).
+	replayJSON := `{"config_version":2,"actions":[{"type":"shot","power":0.5}],"final_state":"selesai"}`
+	hashValid := hashSHA256Hex(replayJSON)
 
 	// Server terpisah dengan token server KOSONG secara eksplisit:
 	// endpoint internal harus nonaktif 503 disabled.
@@ -335,6 +337,7 @@ func TestInternalResultServer(t *testing.T) {
 			"winner_id": c.Player.ID, "replay_hash": hashValid,
 			"config_version":   2,
 			"replay_signature": tandaTanganHasil("token-server-rahasia-uji", match.ID, c.Player.ID, hashValid, 2),
+			"replay_json":      replayJSON,
 		}, "token-server-rahasia-uji")
 	if code != http.StatusBadRequest {
 		t.Fatalf("internal winner bukan peserta: status %d body %s, ingin 400", code, raw)
@@ -376,6 +379,7 @@ func TestInternalResultServer(t *testing.T) {
 		map[string]any{
 			"winner_id": b.Player.ID, "replay_hash": hashValid,
 			"config_version": 2, "replay_signature": sigBenar,
+			"replay_json": replayJSON,
 		}, "token-server-rahasia-uji")
 	if code != http.StatusOK {
 		t.Fatalf("internal token benar: status %d body %s, ingin 200", code, raw)
@@ -400,6 +404,7 @@ func TestInternalResultServer(t *testing.T) {
 			"winner_id": a.Player.ID, "replay_hash": hashValid,
 			"config_version":   2,
 			"replay_signature": tandaTanganHasil("token-server-rahasia-uji", match.ID, a.Player.ID, hashValid, 2),
+			"replay_json":      replayJSON,
 		}, "token-server-rahasia-uji")
 	if code != http.StatusConflict {
 		t.Fatalf("internal replay kedua: status %d body %s, ingin 409", code, raw)

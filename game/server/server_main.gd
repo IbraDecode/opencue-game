@@ -105,6 +105,23 @@ var _match_deadline_sec: int = 0
 var _ready_msec: int = 0
 var _quit_requested: bool = false
 
+## Mode self-play per-instance (env OPENCUE_SELFPLAY=1): sesudah
+## _bind_server() server memulai pertandingan sendiri tanpa
+## menunggu klien (assignment backend sudah termuat pada mode
+## binding, atau langsung pada mode loopback match_id=0), lalu
+## _process menjalankan satu langkah per frame via ShotPlanner
+## level 6 dan recorder yang sama dengan jalur RPC. Selesai normal
+## hanya lewat jalur laporan yang ada: tembakan penutup memanggil
+## _maybe_report_result() seperti jalur RPC, dan proses keluar
+## hanya bila OPENCUE_EXIT_AFTER_REPORT disetel (quit(0) sesudah
+## laporan backend sukses). Tanpa exit-after-report server tetap
+## hidup sesudah game over dan orkestrator luar proses yang
+## membunuhnya. _selfplay_shot_count hanya menghitung tembakan
+## sukses self-play (penempatan ball-in-hand tidak dihitung).
+const SELFPLAY_MAX_SHOTS: int = 300
+var _selfplay: bool = false
+var _selfplay_shot_count: int = 0
+
 ## Payload assignment backend yang sudah lolos validasi server_main
 ## ({} = mode lama tanpa assignment). Field int sudah dinormalisasi
 ## ke int dan hash token ke lowercase di _validate_assignment().
@@ -136,6 +153,7 @@ func _ready() -> void:
 	_backend_match_id = _read_backend_match_id()
 	_replay_dir = _read_replay_dir()
 	_exit_after_report = _read_exit_after_report()
+	_selfplay = _read_selfplay()
 	_match_deadline_sec = _read_match_deadline_sec()
 	_server_token = OS.get_environment("GODOT_SERVER_TOKEN").strip_edges()
 	_backend_reporter = BackendReporter.new()
@@ -173,6 +191,8 @@ func _bind_server() -> void:
 	multiplayer.peer_connected.connect(_on_peer_connected)
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 	print("SERVER_READY port=%d" % _port)
+	# Mode self-play: mulai pertandingan tanpa menunggu klien.
+	_maybe_start_selfplay()
 
 
 ## Port dari env OPENCUE_PORT; default 7000. Nilai yang bukan
@@ -228,6 +248,13 @@ func _read_exit_after_report() -> bool:
 	return OS.get_environment("OPENCUE_EXIT_AFTER_REPORT").strip_edges() == "1"
 
 
+## Mode self-play dari env OPENCUE_SELFPLAY; hanya nilai persis
+## "1" (setelah strip tepi) yang mengaktifkan, pola yang sama
+## dengan _read_exit_after_report().
+func _read_selfplay() -> bool:
+	return OS.get_environment("OPENCUE_SELFPLAY").strip_edges() == "1"
+
+
 ## Deadline pertandingan dari env OPENCUE_MATCH_DEADLINE_SEC
 ## (detik, int). Kosong/tidak sah/<=0 menjadi 0 (tanpa deadline).
 ## Ini konfigurasi operator server, bukan masukan klien.
@@ -245,7 +272,13 @@ func _read_match_deadline_sec() -> int:
 ## bila pertandingan belum selesai menurut sesi. Pertandingan yang
 ## sudah game_over tetapi laporannya belum selesai tidak pernah
 ## di-timeout di sini; proses menunggu laporan selesai lebih dulu.
+## Mode self-play: satu langkah dimainkan di awal _process()
+## (lihat _selfplay_step()) sebelum penegakan deadline di bawah;
+## tanpa self-play perilaku fungsi ini persis seperti sebelumnya.
 func _process(_delta: float) -> void:
+	if _quit_requested:
+		return
+	_selfplay_step()
 	if _quit_requested or _match_deadline_sec <= 0:
 		return
 	if session != null and session.is_game_over():
@@ -426,20 +459,191 @@ func _on_peer_connected(peer_id: int) -> void:
 
 
 ## Mulai pertandingan bila kedua slot lobby terisi dan pertandingan
-## belum berjalan: reset sesi, recorder baru, flag laporan backend
-## direset, lalu broadcast match_started. Dipakai jalur mode lama
-## saat peer_connected dan jalur mode assignment saat slot kedua
+## belum berjalan: mulai sesi lewat _start_match_session(), lalu
+## broadcast match_started. Dipakai jalur mode lama saat
+## peer_connected dan jalur mode assignment saat slot kedua
 ## terverifikasi lewat client_hello.
 func _maybe_start_match() -> void:
 	if lobby == null or session == null or _started:
 		return
 	if not lobby.both_connected():
 		return
+	if _start_match_session():
+		rpc("match_started", _snapshot_json())
+
+
+## Mulai sesi pertandingan baru: reset sesi, recorder baru lewat
+## _begin_recorder() (wajib sesudah reset_match() agar
+## initial_state recorder adalah state awal pertandingan ini),
+## flag skip laporan backend direset, dan flag _started
+## dihidupkan. Dipakai kedua jalur awal: jalur lobby (broadcast
+## match_started dilakukan pemanggil sesudah helper ini berhasil)
+## dan jalur self-play (tanpa broadcast karena tidak ada klien
+## yang menunggu). Mengembalikan true hanya bila pertandingan
+## benar-benar dimulai oleh panggilan ini.
+func _start_match_session() -> bool:
+	if session == null or _started:
+		return false
 	session.reset_match()
 	_begin_recorder()
 	_backend_report_skip_logged = false
 	_started = true
-	rpc("match_started", _snapshot_json())
+	return true
+
+
+## Mulai pertandingan self-play tanpa menunggu klien. Dipanggil
+## dari _bind_server() bila OPENCUE_SELFPLAY=1: sesudah assignment
+## backend termuat pada mode binding (jalur fetch assignment lalu
+## bind), atau langsung pada mode loopback tanpa backend
+## (match_id=0). Reset sesi dan recorder begin dilakukan
+## _start_match_session() seperti jalur lobby.
+func _maybe_start_selfplay() -> void:
+	if not _selfplay or session == null or _started:
+		return
+	_selfplay_shot_count = 0
+	_start_match_session()
+
+
+## Satu langkah permainan mandiri mode self-play, dipanggil sekali
+## per _process bila OPENCUE_SELFPLAY=1 (tanpa self-play langsung
+## kembali). Hanya berjalan bila sesi ada, pertandingan sudah
+## dimulai (_started), tidak ada tembakan aktif menurut field sesi
+## _shot_active yang sudah ada (dipakai juga match_recorder.gd;
+## jalur submit_shot kanonik berjalan sinkron sampai settled, jadi
+## guard ini pengaman tetap), dan pertandingan belum game_over.
+## Bila bola di tangan masih tertunda, cue ditempatkan lewat
+## recorder.place_and_record() dengan kandidat berurutan dari
+## _selfplay_place_pos() dan langkah frame ini selesai sesudah
+## penempatan diterima; tembakan berikutnya pada frame berikutnya.
+## Selain itu satu tembakan dipilih ShotPlanner level 6 dengan
+## seed = shot_index sesi saat ini dan dijalankan lewat
+## recorder.submit_and_record() — jalur kanonik submit_shot yang
+## sama dengan RPC klien (validasi-tolak, advance_steps bilangan
+## bulat). Sesudah submit sukses, replay_json ditangkap dari
+## recorder dengan cara yang sama seperti jalur RPC (satu string
+## yang sama untuk persist dan hash laporan; di jalur self-play
+## tidak ada broadcast, jadi tangkapan sesudah submit dipakai
+## persist+report) dan _maybe_report_result() dipanggil persis
+## seperti jalur RPC: salinan replay server ditulis pada tembakan
+## sukses ini dan, hanya bila hasil rules game_over, hasil
+## dilaporkan ke backend pada tembakan penutup itu. Kegagalan
+## recorder tidak aktif, penempatan, atau tembakan ditolak, serta
+## melewati batas SELFPLAY_MAX_SHOTS tembakan sukses, mencatat
+## SERVER_SELFPLAY_GAGAL lalu meminta quit(4) lewat _request_quit()
+## yang ada. Selesai normal tidak pernah quit dari sini: proses
+## keluar hanya lewat jalur laporan yang ada bila
+## OPENCUE_EXIT_AFTER_REPORT disetel; tanpa itu server tetap hidup
+## sesudah game over dan orkestrator luar proses yang membunuhnya.
+func _selfplay_step() -> void:
+	if not _selfplay:
+		return
+	if session == null or not _started:
+		return
+	if session.is_game_over():
+		return
+	if session._shot_active:
+		return
+	if _recorder == null:
+		print("SERVER_SELFPLAY_GAGAL error=recorder_tidak_aktif")
+		_request_quit(4)
+		return
+	if _selfplay_shot_count >= SELFPLAY_MAX_SHOTS:
+		print("SERVER_SELFPLAY_GAGAL error=putaran_melebihi_batas shot_count=%d batas=%d" % [_selfplay_shot_count, SELFPLAY_MAX_SHOTS])
+		_request_quit(4)
+		return
+	if session.has_ball_in_hand_pending():
+		var placed := false
+		for pos_value in _selfplay_place_pos():
+			var pos: Vector2 = pos_value
+			var place_result: Dictionary = _recorder.place_and_record(pos)
+			if bool(place_result.get("ok", false)):
+				placed = true
+				break
+		if not placed:
+			print("SERVER_SELFPLAY_GAGAL error=penempatan_cue_gagal shot_count=%d" % _selfplay_shot_count)
+			_request_quit(4)
+		return
+	var snapshot := session.snapshot_balls()
+	var shot_seed := int(session.snapshot_state_data().get("shot_index", 0))
+	var shot: Dictionary = ShotPlanner.new().choose_shot(snapshot, session.legal_targets(), 6, shot_seed)
+	var shot_params := {
+		"direction": shot.get("direction", Vector2.RIGHT),
+		"speed": float(shot.get("speed", 0.0)),
+		"strike_offset": shot.get("strike_offset", Vector2.ZERO),
+	}
+	var result: Dictionary = _recorder.submit_and_record(shot_params)
+	if not bool(result.get("ok", false)):
+		print("SERVER_SELFPLAY_GAGAL error=tembakan_ditolak shot_seed=%d alasan=%s" % [shot_seed, str(result.get("error", "Tembakan ditolak."))])
+		_request_quit(4)
+		return
+	_selfplay_shot_count += 1
+	var replay_json := _recorder.to_json()
+	var shot_index := int(session.snapshot_state_data().get("shot_index", 0))
+	_maybe_report_result(result, replay_json, shot_index)
+
+
+## Kandidat posisi penempatan cue untuk langkah self-play saat
+## bola di tangan tertunda, dalam urutan percobaan. Target dipilih
+## dari target legal aktif terdekat ke posisi cue saat ini;
+## snapshot bola cue dipakai sebagai titik ukur walau cue sedang
+## tidak aktif sesudah scratch. Kandidat berada pada garis dari
+## target menjauhi pocket terdekat target, pada jarak mulai
+## 0,35 m lalu menurun 0,015 m per percobaan hingga 20 percobaan,
+## masing-masing di-clamp dengan margin satu jari-jari bola di
+## dalam meja (session.config). Validasi akhir tetap milik sesi
+## lewat place_and_record(): pemanggil mencoba kandidat berurutan
+## dan memakai kandidat pertama yang diterima sesi. Daftar kosong
+## bila tidak ada target legal aktif atau sesi/config/bola cue
+## tidak tersedia.
+func _selfplay_place_pos() -> Array:
+	var candidates: Array = []
+	if session == null or session.config == null:
+		return candidates
+	var balls := session.snapshot_balls()
+	var cue_pos := Vector2.ZERO
+	var cue_found := false
+	for ball_value in balls:
+		var ball: BallState = ball_value
+		if ball != null and ball.id == 0:
+			cue_pos = ball.position
+			cue_found = true
+			break
+	if not cue_found:
+		return candidates
+	var target: BallState = null
+	var target_distance := INF
+	for legal_value in session.legal_targets():
+		var legal_id := int(legal_value)
+		for ball_value in balls:
+			var candidate_ball: BallState = ball_value
+			if candidate_ball != null and candidate_ball.id == legal_id:
+				if candidate_ball.active and not candidate_ball.pocketed:
+					var distance := cue_pos.distance_to(candidate_ball.position)
+					if distance < target_distance:
+						target_distance = distance
+						target = candidate_ball
+				break
+	if target == null:
+		return candidates
+	var nearest_pocket := Vector2.ZERO
+	var pocket_distance := INF
+	for pocket_value in session.config.pocket_positions():
+		var pocket_pos: Vector2 = pocket_value
+		var distance_to_pocket := target.position.distance_to(pocket_pos)
+		if distance_to_pocket < pocket_distance:
+			pocket_distance = distance_to_pocket
+			nearest_pocket = pocket_pos
+	var away_from_pocket := target.position - nearest_pocket
+	if away_from_pocket.length() < 0.000001:
+		return candidates
+	var away_dir := away_from_pocket.normalized()
+	var r := session.config.ball_radius
+	for attempt in range(20):
+		var candidate_pos := target.position + away_dir * (0.35 - 0.015 * float(attempt))
+		candidate_pos.x = clampf(candidate_pos.x, r, session.config.table_width - r)
+		candidate_pos.y = clampf(candidate_pos.y, r, session.config.table_height - r)
+		candidates.append(candidate_pos)
+	return candidates
 
 
 func _on_peer_disconnected(peer_id: int) -> void:

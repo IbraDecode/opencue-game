@@ -148,3 +148,9 @@ jobs:
         run: |
           chmod +x tools/run-instance-proof-test.sh
           ./tools/run-instance-proof-test.sh
+      - name: Uji orkestrasi pertandingan penuh (selfplay server)
+        env:
+          GODOT_BIN: /tmp/godot/Godot_v4.7.2-stable_linux.x86_64
+        run: |
+          chmod +x tools/run-orchestrated-match-test.sh
+          ./tools/run-orchestrated-match-test.sh
