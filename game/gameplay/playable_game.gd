@@ -23,7 +23,8 @@ extends Node3D
 ## MultiplayerClient (game/server/multiplayer_client.gd): proses
 ## server otoritatif yang mensimulasikan dan memutuskan rules;
 ## sesi lokal di mode itu hanya mirror presentasi dari snapshot
-## server (load_snapshot_data), tanpa complete_shot lokal.
+## server (load_snapshot_data, dan load_state_data dari
+## match_state saat sinkronisasi ulang), tanpa complete_shot lokal.
 
 enum Phase { AIMING, ROLLING, BALL_IN_HAND, GAME_OVER, AI_THINKING }
 
@@ -92,9 +93,11 @@ var _shot_planner: RefCounted
 ## load_snapshot_data(). _mp_my_player adalah slot dari server
 ## (1/2); _mp_my_turn dan _mp_waiting dikelola HANYA dari event
 ## server (match_started berarti Pemain 1 mulai; shot_resolved
-## membawa next_player rules di dalam amplop result server), bukan
-## dari rules sesi lokal yang
-## selalu mulai di Pemain 1. _mp_pending_action menandai aksi yang
+## membawa next_player rules di dalam amplop result server;
+## match_state memuat rules sesi lokal dari state server
+## sehingga status sesi hasil muatan itu boleh dibaca), bukan
+## dari rules sesi lokal hasil reset yang selalu mulai di
+## Pemain 1. _mp_pending_action menandai aksi yang
 ## sedang menunggu jawaban server ("shot"/"place") agar error
 ## server bisa memulihkan keadaan tunggu yang benar.
 var _mode_mp: bool = false
@@ -121,6 +124,10 @@ const AI_THINK_DELAY := 0.7
 ## Durasi animasi node bola multiplayer menuju posisi snapshot
 ## hasil tembakan server (detik).
 const MP_ANIM_DURATION := 0.45
+## Berkas ConfigFile lokal untuk token reconnect multiplayer
+## (section "multiplayer", key "token"); hanya di user:// lokal
+## perangkat ini, bukan kredensial akun.
+const MP_CONFIG_PATH := "user://opencue_mp.cfg"
 
 const SOLID_COLORS: Array[Color] = [
 	Color(0.95, 0.80, 0.15), Color(0.15, 0.30, 0.85), Color(0.85, 0.15, 0.15),
@@ -1328,6 +1335,31 @@ func _mp_input_blocked() -> bool:
 	return false
 
 
+## Muat token reconnect multiplayer yang tersimpan di
+## ConfigFile lokal user://opencue_mp.cfg (section "multiplayer",
+## key "token"). Mengembalikan "" bila berkas/kunci belum ada
+## atau tidak terbaca; token kosong sah untuk koneksi pertama.
+func _load_mp_token() -> String:
+	var cfg := ConfigFile.new()
+	if cfg.load(MP_CONFIG_PATH) != OK:
+		return ""
+	return str(cfg.get_value("multiplayer", "token", ""))
+
+
+## Simpan token reconnect multiplayer ke ConfigFile lokal agar
+## sesi berikutnya dapat mengirimnya lewat client_hello. Token
+## kosong tidak disimpan (tidak menimpa token lama).
+func _save_mp_token(token: String) -> void:
+	if token == "":
+		return
+	var cfg := ConfigFile.new()
+	if cfg.load(MP_CONFIG_PATH) != OK:
+		cfg = ConfigFile.new()
+	cfg.set_value("multiplayer", "token", token)
+	if cfg.save(MP_CONFIG_PATH) != OK:
+		_message = "Token reconnect multiplayer gagal disimpan di perangkat ini."
+
+
 ## Matikan mode MP: putuskan klien, bebaskan node klien, dan
 ## nolkan seluruh keadaan MP. Dipakai _open_menu (Esc) dan awal
 ## _on_mp_pressed (pembersihan sesi MP sebelumnya bila ada).
@@ -1362,14 +1394,18 @@ func _on_mp_pressed() -> void:
 	_charge = 0.0
 	_mp_client = MultiplayerClient.new()
 	add_child(_mp_client)
+	# Token reconnect tersimpan dimuat sebelum connect agar
+	# client_hello pertama pada koneksi ini sudah membawanya.
+	_mp_client.reconnect_token = _load_mp_token()
 	_mp_client.connected_to_server.connect(_on_mp_connected)
 	_mp_client.disconnected_from_server.connect(_on_mp_disconnected)
-	# slot_assigned dan match_started adalah user signal di
-	# MultiplayerClient (namanya sama dengan fungsi penerima RPC,
-	# lihat header multiplayer_client.gd), jadi dihubungkan dengan
-	# bentuk string, bukan properti .connect().
+	# slot_assigned, match_started, dan match_state adalah user
+	# signal di MultiplayerClient (namanya sama dengan fungsi
+	# penerima RPC, lihat header multiplayer_client.gd), jadi
+	# dihubungkan dengan bentuk string, bukan properti .connect().
 	_mp_client.connect("slot_assigned", _on_mp_slot_assigned)
 	_mp_client.connect("match_started", _on_mp_match_started)
+	_mp_client.connect("match_state", _on_mp_match_state)
 	_mp_client.shot_resolved.connect(_on_mp_shot_resolved)
 	_mp_client.place_resolved.connect(_on_mp_place_resolved)
 	_mp_client.opponent_gone.connect(_on_mp_opponent_gone)
@@ -1412,6 +1448,10 @@ func _on_mp_slot_assigned(player: int) -> void:
 	_mp_my_player = player
 	if _mode_mp:
 		_message = "Slot Pemain %d diterima. Menunggu pertandingan dimulai..." % player
+		# Sinyal slot_assigned tetap satu argumen (player); token
+		# reconnect dibaca dari klien dan disimpan lokal bila ada.
+		if _mp_client != null and _mp_client.reconnect_token != "":
+			_save_mp_token(_mp_client.reconnect_token)
 
 
 func _on_mp_match_started(snapshot: Array) -> void:
@@ -1446,6 +1486,59 @@ func _on_mp_match_started(snapshot: Array) -> void:
 		_message = "Pertandingan dimulai. Break adalah giliranmu."
 	else:
 		_message = "Pertandingan dimulai. Lawan (Pemain 1) break; kamu menunggu."
+
+
+## Sinkronisasi ulang dari state v2 server (match_state, mis.
+## sesudah reconnect berhasil): sesi lokal di-reset dulu agar
+## sim/rules segar, lalu state server dimuat atomik lewat
+## load_state_data(). Bila muat gagal, pemain tetap menunggu
+## (tanpa crash). Bila berhasil, fase/giliran diturunkan dari
+## STATE sesi yang dimuat: game_over -> GAME_OVER; bola di
+## tangan untuk saya -> BALL_IN_HAND dengan pratinjau seperti
+## alur biasa (klik mengirim place ke server); giliran saya ->
+## AIMING; selain itu menunggu lawan.
+func _on_mp_match_state(state: Dictionary) -> void:
+	if not _mode_mp:
+		return
+	if _session == null:
+		_message = "Sinkronisasi ulang dari server ditolak: sesi lokal belum tersedia."
+		_mp_waiting = true
+		return
+	_session.reset_match()
+	_sim = _session.sim
+	var loaded := _session.load_state_data(state)
+	if not loaded:
+		_message = "Sinkronisasi ulang dari server ditolak: state tidak sah."
+		_mp_waiting = true
+		return
+	_mp_server_error_seen = false
+	_mp_animating = false
+	_mp_pending_action = ""
+	_mp_pending_result = {}
+	_charging = false
+	_charge = 0.0
+	_strike_offset = Vector2.ZERO
+	_sync_nodes()
+	if _session.is_game_over():
+		_phase = Phase.GAME_OVER
+		_mp_my_turn = false
+		_mp_waiting = false
+	elif _session.has_ball_in_hand_pending() \
+			and _session.current_player_id() == _mp_my_player:
+		_phase = Phase.BALL_IN_HAND
+		_mp_my_turn = true
+		_mp_waiting = false
+		_begin_cue_preview()
+	elif _session.current_player_id() == _mp_my_player:
+		_phase = Phase.AIMING
+		_mp_my_turn = true
+		_mp_waiting = false
+	else:
+		_phase = Phase.AIMING
+		_mp_my_turn = false
+		_mp_waiting = true
+	_message = "Sinkronisasi ulang dari server (shot #%d)." \
+		% int(state.get("shot_index", 0))
 
 
 ## Kirim tembakan MP ke server. Mengembalikan true bila tembakan
@@ -1549,6 +1642,19 @@ func _on_mp_shot_resolved(snapshot: Array, result: Dictionary,
 	var msg := str(rules_res.get("message", ""))
 	_message = msg if msg != "" \
 		else "Hasil tembakan dari server diterima (oleh Pemain %d)." % shooter
+	# Debug satu baris bila payload server membawa tembakan
+	# kanonik (canonical_shot, bersama config_version). Kunci
+	# tambahan ini tidak dipakai untuk keputusan apa pun: handler
+	# tetap jalan persis seperti sebelumnya bila kunci absen/rusak.
+	var canon_raw: Variant = result.get("canonical_shot",
+		rules_res.get("canonical_shot", null))
+	if canon_raw is Dictionary:
+		var canon: Dictionary = canon_raw
+		var canon_speed: Variant = canon.get("speed", null)
+		if canon_speed == null and canon.get("params") is Dictionary:
+			canon_speed = (canon["params"] as Dictionary).get("speed", null)
+		if canon_speed != null:
+			_message += "\nTembakan server: speed=%s" % str(canon_speed)
 
 
 ## Satu langkah animasi menuju snapshot server, dipanggil dari

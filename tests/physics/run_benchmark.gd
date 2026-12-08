@@ -41,6 +41,7 @@ func _init() -> void:
 	_run_scenario_check("break_rack", _break_rack_data(), _expected("break_rack"))
 	_run_scenario_check("draw_shot", _draw_shot_data(), _expected("draw_shot"))
 	_run_scenario_check("cut_shot_throw", _cut_shot_data(), _expected("cut_shot_throw"))
+	_run_break_reversed_check()
 	print("=== Hasil: %d lulus, %d gagal ===" % [_pass, _fail])
 	quit(1 if _fail > 0 else 0)
 
@@ -190,6 +191,31 @@ func _run_scenario_check(check_name: String, data: Dictionary, expected: Diction
 	var problems := _compare_expected(first, expected)
 	_check(check_name + ": cocok nilai harapan regresi",
 		problems.is_empty(), _join_problems(problems))
+
+
+## Invarian urutan input (ADR 0002): skenario break yang sama, tetapi
+## dengan urutan entri bola dibalik secara deterministik (id 16 dulu,
+## id 1 terakhir), harus menghasilkan posisi akhir tiap bola, jumlah
+## event, dan waktu simulasi yang IDENTIK persis dengan urutan normal.
+## Ini menguji kanonisasi urutan bola menurut id naik di PhysicsScenario:
+## tanpa kanonisasi itu, resolusi tabrakan sekuensial per urutan array
+## di BilliardsSimulation membuat hasil bergantung urutan sisipan.
+func _run_break_reversed_check() -> void:
+	var normal := PhysicsScenario.new(_break_rack_data()).run()
+	var reversed_data := _break_rack_data()
+	var reversed_balls: Array = []
+	reversed_balls.assign(reversed_data.get("balls", []))
+	reversed_balls.reverse()
+	reversed_data["balls"] = reversed_balls
+	var reversed_result := PhysicsScenario.new(reversed_data).run()
+	print("INFO: break_rack urutan entri dibalik settled=%s waktu=%.4f tembakan=%d event=%s total_event=%d" % [
+		str(reversed_result.get("settled", false)),
+		float(reversed_result.get("simulation_time", 0.0)), int(reversed_result.get("shots_applied", 0)),
+		str(reversed_result.get("event_counts", {})), int(reversed_result.get("total_events", 0)),
+	])
+	_check("break_rack: urutan entri bola dibalik identik dengan urutan normal",
+		_results_identical(normal, reversed_result),
+		"posisi akhir/jumlah event/waktu simulasi berbeda antara urutan normal dan terbalik")
 
 
 func _compare_expected(result: Dictionary, expected: Dictionary) -> Array:

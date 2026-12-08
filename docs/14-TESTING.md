@@ -57,7 +57,14 @@
   rules lokal setelah migrasi sprint ini, dan bukan server dedicated
   Phase 5. Hasil verifikasi pemimpin tim 7 Des 2026:
   14 lulus, 0 gagal (termasuk penolakan submit saat ball-in-hand
-  pending yang ditambahkan pada integrasi).
+  pending yang ditambahkan pada integrasi). Pada sprint hardening
+  ini cakupan suite MatchSession diperluas ke snapshot state v2
+  (`snapshot_state_data`: keadaan kompetisi lengkap, `balls`,
+  `config_version`, dan `shot_index`), kuantisasi parameter tembakan
+  ke grid (direction 1e-4; speed/offset 0,01) beserta `canonical_shot`
+  pada hasil tembakan, dan token reconnect per slot dengan semantik
+  prototype (slot diklaim ulang dan state terkini diterima setelah
+  sesi di-reset — bukan resume pertandingan yang sama).
 - **Suite integrasi sesi** (`tests/core/run_session_integration_tests.gd`,
   5 pengujian): ekuivalensi jalur submit vs begin/step/complete,
   penolakan complete dini & double-begin, planner tidak memutasi
@@ -82,6 +89,14 @@
   (P1 aktif mengirim break, P2 pasif) pada jalur loopback Phase 5 —
   kedua klien menerima snapshot akhir yang identik dari server.
   Hasil verifikasi pemimpin tim 7 Des 2026: lulus (exit 0 kedua probe).
+- **Uji wire negatif loopback** (probe bad + tembakan salah giliran
+  p2): **ditambahkan sprint ini, hasil diverifikasi pemimpin tim**.
+  Probe bad mengirim data/parameter buruk melalui wire dan tembakan
+  salah giliran p2 menembak di luar gilirannya; jalur-jalur negatif ini
+  menguji penolakan oleh server. Tidak ada angka jumlah pemeriksaan
+  yang dicantumkan untuk bullet ini. Uji negatif yang sama juga dapat
+  dilakukan manual oleh penguji manusia lewat checklist loopback di
+  `docs/PLAYTEST.md`.
 
 ## Target performa (target engineering — BUKAN hasil terukur)
 

@@ -41,7 +41,7 @@
 Sudah dikerjakan: `MatchSession` menjadi jalur tunggal playable
 (manusia + AI) dan jalur otoritatif server loopback Phase 5;
 `config_version` hadir di sesi dan wire snapshot/hasil; kuantisasi
-grid parameter **belum** dikerjakan (parameter di luar batas
-ditolak, grid tetap menyusul); recorder replay belum ada dan klaim
-lintas-platform tetap terbuka (lihat `docs/RESEARCH.md` untuk
-pola pencatatan bukti).
+grid parameter sudah dikerjakan (direction 1e-4, speed/offset 0,01)
+dengan `canonical_shot` tercatat di hasil; recorder replay
+persisten belum ada dan klaim lintas-platform tetap terbuka
+(lihat `docs/RESEARCH.md` untuk pola pencatatan bukti).

@@ -18,6 +18,9 @@ func _init() -> void:
 	_test_begin_second_while_active_rejected()
 	_test_config_version_and_frozen_config()
 	_test_step_frame_path()
+	_test_snapshot_state_v2()
+	_test_canonical_quantization()
+	_test_load_state_rejected_while_active()
 	print("=== Hasil: %d lulus, %d gagal ===" % [_pass, _fail])
 	quit(1 if _fail > 0 else 0)
 
@@ -410,3 +413,96 @@ func _test_step_frame_path() -> void:
 			and bool(completed.get("ok", false)) and diff == "",
 		"ref_done=%s settled=%s completed=%s diff=%s" \
 			% [str(ref_done.get("ok")), str(settled), str(completed.get("ok")), diff])
+
+
+## Hardening Phase 5: snapshot_state_data() v2 harus round-trip
+## persis sebagai Dictionary (state baru dari break yang sama),
+## dan load_state_data() harus menolak config_version yang salah
+## dan rules_pocketed yang kurang kunci tanpa mutasi snapshot.
+func _test_snapshot_state_v2() -> void:
+	var source := MatchSession.new()
+	var shot := source.submit_shot({
+		"direction": Vector2.RIGHT, "speed": 6.0,
+		"strike_offset": Vector2.ZERO,
+	})
+	var state: Dictionary = source.snapshot_state_data()
+	var shape_ok := bool(shot.get("ok", false)) and shot.has("canonical_shot") \
+		and state.size() == 12 and int(state.get("version", -1)) == 2 \
+		and int(state.get("config_version", -1)) == MatchSession.CONFIG_VERSION \
+		and int(state.get("shot_index", -1)) == 1 \
+		and (state.get("group_of", {}) as Dictionary).size() == 2 \
+		and (state.get("rules_pocketed", {}) as Dictionary).size() == 15 \
+		and (state.get("balls", []) as Array).size() == 16
+	var target := MatchSession.new()
+	var loaded := target.load_state_data(state)
+	var second: Dictionary = target.snapshot_state_data()
+	_check("snapshot_state_data v2 round-trip: submit break -> snapshot -> sesi baru load -> snapshot kedua sama persis sebagai Dictionary",
+		shape_ok and loaded and second == state,
+		"loaded=%s shape_ok=%s" % [str(loaded), str(shape_ok)])
+
+	var before: Dictionary = target.snapshot_state_data()
+	var bad_config: Dictionary = state.duplicate(true)
+	bad_config["config_version"] = MatchSession.CONFIG_VERSION + 999
+	var bad_pocketed: Dictionary = state.duplicate(true)
+	var bad_rp: Dictionary = bad_pocketed["rules_pocketed"]
+	bad_rp.erase("15")
+	var rejected_config := not target.load_state_data(bad_config)
+	var rejected_pocketed := not target.load_state_data(bad_pocketed)
+	_check("load_state_data menolak config_version salah dan rules_pocketed kurang kunci tanpa mutasi snapshot",
+		rejected_config and rejected_pocketed \
+			and target.snapshot_state_data() == before,
+		"rejected_config=%s rejected_pocketed=%s" \
+			% [str(rejected_config), str(rejected_pocketed)])
+
+
+## Hardening Phase 5: parameter tembakan dikuantisasi ke grid tetap
+## di begin_shot (speed 6,0049 -> 6,0; komponen offset 0,734 ->
+## 0,73), nilai terkuantisasi itulah yang dipukul, dan hasil
+## begin_shot maupun complete_shot membawa canonical_shot yang sama.
+func _test_canonical_quantization() -> void:
+	var session := MatchSession.new()
+	var begun := session.begin_shot({
+		"direction": Vector2.RIGHT, "speed": 6.0049,
+		"strike_offset": Vector2(0.734, 0.0),
+	})
+	var stepped := false
+	if bool(begun.get("ok", false)):
+		stepped = _step_once_until_settled(session)
+	var completed: Dictionary = session.complete_shot() \
+		if stepped else {"ok": false}
+	var canonical_begin: Dictionary = begun.get("canonical_shot", {})
+	var canonical_done: Dictionary = completed.get("canonical_shot", {})
+	var begin_dir: Array = canonical_begin.get("direction", [])
+	var begin_off: Array = canonical_begin.get("strike_offset", [])
+	var done_off: Array = canonical_done.get("strike_offset", [])
+	var values_ok := begin_dir.size() == 2 and begin_off.size() == 2 \
+		and done_off.size() == 2 \
+		and float(canonical_begin.get("speed", -1.0)) == 6.0 \
+		and float(begin_dir[0]) == 1.0 and float(begin_dir[1]) == 0.0 \
+		and float(begin_off[0]) == 0.73 and float(begin_off[1]) == 0.0 \
+		and float(canonical_done.get("speed", -1.0)) == 6.0 \
+		and float(done_off[0]) == 0.73 and float(done_off[1]) == 0.0
+	_check("kuantisasi kanonik: speed 6,0049 -> 6,0 dan offset 0,734 -> 0,73 sama di begin_shot dan complete_shot",
+		bool(begun.get("ok", false)) and stepped \
+			and bool(completed.get("ok", false)) and values_ok,
+		"begun=%s completed_ok=%s" \
+			% [str(begun.get("canonical_shot")), str(completed.get("ok"))])
+
+
+## Hardening Phase 5: load_state_data() di tengah tembakan aktif
+## harus ditolak tanpa mengubah snapshot sesi yang sedang menembak.
+func _test_load_state_rejected_while_active() -> void:
+	var session := MatchSession.new()
+	var begun := session.begin_shot({
+		"direction": Vector2.RIGHT, "speed": 6.0,
+		"strike_offset": Vector2.ZERO,
+	})
+	var active_state: Dictionary = session.snapshot_state_data()
+	var other := MatchSession.new()
+	var fresh_state: Dictionary = other.snapshot_state_data()
+	var rejected := not session.load_state_data(fresh_state)
+	_check("load_state_data saat tembakan aktif ditolak tanpa mutasi snapshot sesi",
+		bool(begun.get("ok", false)) and rejected \
+			and session.snapshot_state_data() == active_state,
+		"begun_ok=%s rejected=%s" \
+			% [str(begun.get("ok")), str(rejected)])

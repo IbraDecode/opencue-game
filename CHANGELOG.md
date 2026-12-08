@@ -68,8 +68,8 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
   dedicated server Phase 5 **belum diimplementasikan**.
 - `config_version` pada `MatchSession`: konfigurasi pertandingan
   ditandai versinya agar replay lama dapat terdeteksi tidak
-  kompatibel. Kuantisasi parameter tembakan ke grid tetap
-  **belum** dikerjakan.
+  kompatibel. Kuantisasi parameter tembakan ke grid kini dikerjakan
+  pada sprint hardening (lihat bullet snapshot state v2 di bawah).
 - Cache pocket untuk rollout AI: `ShotPlanner` memakai cache pocket
   pada evaluasi rollout kandidat tembakan.
 - Mode **Lawan AI** (prototype): tombol di menu utama beserta
@@ -88,6 +88,19 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
 - Serialisasi snapshot (sprint ini): `BallState` dapat
   diserialisasikan menjadi snapshot JSON dari sesi otoritatif server
   yang disiarkan ke klien pada jalur loopback di atas.
+- Snapshot state v2 (sprint hardening): `snapshot_state_data()` membawa
+  keadaan kompetisi lengkap + `balls` + `config_version` +
+  `shot_index` dari sesi server ke klien pemain pada jalur loopback.
+- Kuantisasi kanonik (sprint hardening): parameter tembakan dikuantisasi
+  ke grid tetap (direction 1e-4; speed/offset 0,01), parameter di luar
+  batas tetap ditolak, dan hasil tembakan memuat `canonical_shot`.
+- Token reconnect prototype (sprint hardening): token per slot disimpan
+  klien lokal di `user://`; menyajikan token mengklaim ulang slot dan
+  menerima state terkini. Semantik prototype: sesi di-reset saat lawan
+  putus, jadi ini **bukan** resume pertandingan yang sama.
+- Semantik settled: bola dinyatakan settled bila translasi dan slip
+  titik kontaknya berhenti; sidespin yang tersisa tidak menahan status
+  settled dan `spin.z` dinolkan saat settle.
 
 Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
 lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
@@ -95,6 +108,8 @@ terverifikasi headless); AI kini ada sebagai **prototype Phase 4
 sprint ini, belum produksi**, `MatchSession` kini dipakai playable
 sebagai pemilik tunggal simulasi + rules lokal (bukan server
 Phase 5), dan prototype multiplayer loopback di atas adalah
-loopback/LAN saja — multiplayer internet, lobby publik/matchmaking,
-ranking backend, reconnect, spectator, enkripsi, autentikasi, dan
-domain backend **belum diimplementasikan**.
+loopback/LAN saja — reconnect kini ada sebagai prototype token per
+slot dengan semantik sesi di-reset (bukan resume pertandingan), tetapi
+multiplayer internet, lobby publik/matchmaking, ranking backend,
+spectator/late-join penuh, enkripsi, autentikasi, isolation
+per-pertandingan, dan domain backend **belum diimplementasikan**.

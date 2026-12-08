@@ -15,6 +15,8 @@ func _init() -> void:
 	_test_player_peer_lookup()
 	_test_reset()
 	_test_snapshot_data_roundtrip_and_rejection()
+	_test_token_issue_reserve_reclaim()
+	_test_token_join_newcomer_clears_reservation()
 	print("=== Hasil: %d lulus, %d gagal ===" % [_pass, _fail])
 	quit(1 if _fail > 0 else 0)
 
@@ -188,3 +190,85 @@ func _test_snapshot_data_roundtrip_and_rejection() -> void:
 			and not target.load_snapshot_data(missing_key)
 			and JSON.stringify(target.snapshot_balls_data()) == before,
 		"sesi berubah sesudah penolakan")
+
+
+## Hardening Phase 5: token reconnect lobby — issue_token membuat
+## token "slot<slot>-<counter>" yang unik dan tersimpan per slot
+## dan per peer, reserve_disconnect mencadangkan token lama saat
+## peer pergi, matches_reserved_token hanya cocok untuk token
+## cadangan slot yang benar, dan clear_reserved menutup reservasi
+## setelah reclaim. leave() tetap tanpa reservasi.
+func _test_token_issue_reserve_reclaim() -> void:
+	var lobby := Lobby.new()
+	lobby.join(101)
+	lobby.join(202)
+	var token1 := lobby.issue_token(101)
+	var token2 := lobby.issue_token(202)
+	_check("issue_token: format slot<slot>-<counter>, unik per penerbitan, tersimpan per slot dan per peer",
+		token1.begins_with("slot1-") and token2.begins_with("slot2-") \
+			and token1 != "" and token2 != "" and token1 != token2 \
+			and str(lobby.token_by_slot.get(1, "")) == token1 \
+			and str(lobby.token_by_slot.get(2, "")) == token2 \
+			and str(lobby.token_by_peer.get(101, "")) == token1 \
+			and str(lobby.token_by_peer.get(202, "")) == token2,
+		"token1=%s token2=%s" % [token1, token2])
+	_check("issue_token peer tak terdaftar mengembalikan kosong tanpa menerbitkan token",
+		lobby.issue_token(999) == "" and lobby.player_of(999) == 0
+			and str(lobby.token_by_slot.get(1, "")) == token1,
+		"token_peer999=%s" % lobby.issue_token(999))
+
+	lobby.reserve_disconnect(101)
+	_check("reserve_disconnect: peer lama terlepas dari slot, slot cadangan menyimpan token lama",
+		lobby.player_of(101) == 0 and lobby.peer_of(1) == 0 \
+			and lobby.player_of(202) == 2 and not lobby.is_full() \
+			and lobby.matches_reserved_token(1, token1) \
+			and not lobby.matches_reserved_token(1, token2) \
+			and not lobby.matches_reserved_token(2, token1) \
+			and not lobby.matches_reserved_token(1, "") \
+			and not lobby.matches_reserved_token(0, token1),
+		"player101=%d peer1=%d peer2=%d" \
+			% [lobby.player_of(101), lobby.peer_of(1), lobby.peer_of(2)])
+
+	lobby.clear_reserved(1)
+	var rejoined := lobby.join(303)
+	_check("clear_reserved sesudah reclaim menutup reservasi; peer berikutnya menempati slot yang sama",
+		not lobby.matches_reserved_token(1, token1) and rejoined == 1 \
+			and lobby.player_of(303) == 1 and lobby.peer_of(1) == 303,
+		"rejoined=%d player303=%d" % [rejoined, lobby.player_of(303)])
+
+	var lobby_leave := Lobby.new()
+	lobby_leave.join(55)
+	var leave_token := lobby_leave.issue_token(55)
+	lobby_leave.leave(55)
+	_check("leave tetap membebaskan slot sepenuhnya tanpa reservasi token",
+		not lobby_leave.matches_reserved_token(1, leave_token) \
+			and lobby_leave.player_of(55) == 0 and lobby_leave.peer_of(1) == 0,
+		"leave_token=%s" % leave_token)
+
+
+## Hardening Phase 5: pendatang baru yang join() mengambil slot
+## yang dicadangkan menghapus reservasi token lamanya; token
+## kandidat barunya diterbitkan server via issue_token dan dapat
+## dicadangkan sendiri bila ia kemudian putus di tengah laga.
+func _test_token_join_newcomer_clears_reservation() -> void:
+	var lobby := Lobby.new()
+	lobby.join(11)
+	lobby.join(22)
+	var old_token := lobby.issue_token(11)
+	lobby.reserve_disconnect(11)
+	var matched_before := lobby.matches_reserved_token(1, old_token)
+	var newcomer := lobby.join(33)
+	var new_token := lobby.issue_token(33)
+	_check("join pendatang baru pada slot cadangan menghapus reservasi; token lama tidak lagi cocok",
+		matched_before and newcomer == 1 \
+			and not lobby.matches_reserved_token(1, old_token) \
+			and lobby.player_of(33) == 1 and lobby.peer_of(1) == 33 \
+			and new_token.begins_with("slot1-") and new_token != old_token \
+			and not lobby.matches_reserved_token(1, new_token),
+		"old=%s new=%s newcomer=%d" % [old_token, new_token, newcomer])
+	lobby.reserve_disconnect(33)
+	_check("token kandidat pendatang baru dapat dicadangkan sendiri sesudah ia putus",
+		lobby.player_of(33) == 0 and lobby.peer_of(1) == 0 \
+			and lobby.matches_reserved_token(1, new_token) \
+			and not lobby.matches_reserved_token(1, old_token),
+		"player33=%d peer1=%d" % [lobby.player_of(33), lobby.peer_of(1)])

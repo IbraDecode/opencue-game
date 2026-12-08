@@ -12,29 +12,48 @@ extends Node
 ## lewat error_notice() ke pengirim saja.
 ##
 ## Protokol RPC final (dikunci bersama sisi klien):
-##   C->S reliable: client_hello(),
+##   C->S reliable: client_hello(token = ""),
 ##     submit_shot_rpc(dir_x, dir_y, speed, off_x, off_y),
 ##     place_cue_rpc(x, y)
-##   S->C reliable: slot_assigned(player)  # 0 = lobby penuh/ditolak
+##   S->C reliable: slot_assigned(player, token)
+##     # player 0 = lobby penuh/ditolak (token "" saat itu); token
+##     # adalah token reconnect slot yang harus disimpan klien
 ##     match_started(snapshot_json),
+##     match_state(state_json)  # reclaim token: state sesi terkini
 ##     shot_result(snapshot_json, result_json, shooter),
+##     # result_json = hasil rules + config_version + canonical_shot
 ##     place_result(ok, error, snapshot_json), opponent_left(),
 ##     error_notice(message)  # tambahan: semua penolakan pra-sesi
-## Snapshot JSON adalah JSON.stringify(session.snapshot_balls_data()).
+## Snapshot JSON adalah JSON.stringify(session.snapshot_balls_data());
+## state_json adalah JSON.stringify(session.snapshot_state_data()).
 ##
 ## Keterbatasan yang disengaja: satu MatchSession global untuk satu
-## pertandingan saja (tanpa antrean/matchmaking/reconnect/pemisahan
-## banyak ruangan), dan penolakan peer berlebih memakai
-## disconnect_peer segera setelah slot_assigned(0) dikirim, sehingga
-## pesan itu best-effort (bisa tidak sempat terkirim sebelum peer
-## diputus). Backend Go tidak terlibat di sini dan tidak boleh
-## mensimulasikan bola; simulasi hanya di proses server ini.
+## pertandingan saja (tanpa antrean/matchmaking/pemisahan banyak
+## ruangan). Reconnect yang ada adalah prototype token: saat peer
+## ber-slot putus di tengah pertandingan, sesi di-reset seperti
+## perilaku lama, slotnya dicadangkan (reserve_disconnect), dan
+## token hanya dipakai untuk mengklaim ulang slot itu lalu menerima
+## snapshot_state_data() sesi terkini lewat match_state — state
+## pertandingan sebelum putus TIDAK dipulihkan. Penolakan peer
+## berlebih memakai disconnect_peer segera setelah
+## slot_assigned(0, "") dikirim, sehingga pesan itu best-effort
+## (bisa tidak sempat terkirim sebelum peer diputus). Backend Go
+## tidak terlibat di sini dan tidak boleh mensimulasikan bola;
+## simulasi hanya di proses server ini.
 
 var lobby: Lobby
 var session: MatchSession
 
 var _started: bool = false
 var _port: int = 7000
+
+## Token cadangan lama per peer yang baru terhubung pada slot yang
+## sebelumnya dicadangkan. join() lobby menghapus reservasi slot itu
+## saat slot diambil peer baru, sedangkan client_hello(token lama)
+## dari peer yang sama tiba SETELAH peer_connected; kandidat token
+## lama sebelum join disimpan di sini agar client_hello tetap dapat
+## memverifikasinya. Dihapus saat reclaim berhasil atau peer putus.
+var _pending_reclaim_token_by_peer: Dictionary = {}
 
 
 func _ready() -> void:
@@ -72,15 +91,30 @@ func _snapshot_json() -> String:
 	return JSON.stringify(session.snapshot_balls_data())
 
 
+## Peer terhubung: daftarkan ke slot bebas terendah, terbitkan
+## token reconnect kandidat baru untuk slot itu, dan kirim bersama
+## slot_assigned. Reservasi token slot yang diambil join()
+## dihapus di lobby (pendatang menggantikan pemilik lama); token
+## cadangannya sebelum join disimpan per peer di
+## _pending_reclaim_token_by_peer agar client_hello(token lama)
+## peer ini tetap dapat diverifikasi setelah peer_connected.
 func _on_peer_connected(peer_id: int) -> void:
+	var reserved_before: Dictionary = {}
+	if lobby != null:
+		reserved_before = lobby.reserved_token_by_slot.duplicate()
 	var slot := lobby.join(peer_id)
 	if slot == 0:
-		rpc_id(peer_id, "slot_assigned", 0)
+		rpc_id(peer_id, "slot_assigned", 0, "")
 		# Keterbatasan: disconnect segera setelah rpc di atas,
-		# jadi slot_assigned(0) bersifat best-effort.
+		# jadi slot_assigned(0, "") bersifat best-effort.
 		multiplayer.multiplayer_peer.disconnect_peer(peer_id)
 		return
-	rpc_id(peer_id, "slot_assigned", slot)
+	if reserved_before.has(slot):
+		var stale_token := str(reserved_before[slot])
+		if stale_token != "":
+			_pending_reclaim_token_by_peer[peer_id] = stale_token
+	var token := lobby.issue_token(peer_id)
+	rpc_id(peer_id, "slot_assigned", slot, token)
 	if lobby.both_connected() and not _started:
 		session.reset_match()
 		_started = true
@@ -89,7 +123,14 @@ func _on_peer_connected(peer_id: int) -> void:
 
 func _on_peer_disconnected(peer_id: int) -> void:
 	var slot_before := lobby.player_of(peer_id)
-	lobby.leave(peer_id)
+	_pending_reclaim_token_by_peer.erase(peer_id)
+	if slot_before != 0 and _started:
+		# Putus di tengah pertandingan terhubung: slot + token peer
+		# dicadangkan (bukan dilepas) agar dapat diklaim ulang
+		# lewat client_hello(token) oleh pemilik token lama.
+		lobby.reserve_disconnect(peer_id)
+	else:
+		lobby.leave(peer_id)
 	# Peer yang ditolak lobby (tanpa slot) tidak mengganggu
 	# pertandingan yang sedang berjalan saat ia diputus.
 	if slot_before == 0 or not _started:
@@ -97,18 +138,36 @@ func _on_peer_disconnected(peer_id: int) -> void:
 	_started = false
 	rpc("opponent_left")
 	session.reset_match()
-	# Slot pemain yang tersisa dipertahankan; pertandingan baru
-	# dimulai lagi (reset + match_started) begitu lawan baru join
-	# dan lobby penuh kembali.
+	# Slot pemain yang tersisa (dan slot yang dicadangkan)
+	# dipertahankan; pertandingan baru dimulai lagi (reset +
+	# match_started) begitu lawan/pemilik token lama join dan
+	# lobby penuh kembali.
 
 
 ## --- RPC C->S (client memanggil server) ---
 
 @rpc("any_peer", "reliable")
-func client_hello() -> void:
-	# Slot sudah ditentukan saat peer_connected; hello tidak wajib
-	# mengubah state apa pun di lobby loopback ini.
-	pass
+func client_hello(token: String = "") -> void:
+	# Slot sudah ditentukan saat peer_connected. Bila klien
+	# menyerahkan token non-empty yang cocok dengan token cadangan
+	# slot pengirim (reservasi lobby masih ada, atau kandidat token
+	# lama yang disimpan server saat peer_connected mengambil slot
+	# cadangan itu), reservasi dibersihkan dan pengirim menerima
+	# match_state berisi snapshot_state_data() sesi terkini.
+	# Selain itu hello adalah no-op.
+	var sender_id := multiplayer.get_remote_sender_id()
+	if token == "" or lobby == null or session == null:
+		return
+	var slot := lobby.player_of(sender_id)
+	if slot == 0:
+		return
+	var pending_token := str(_pending_reclaim_token_by_peer.get(sender_id, ""))
+	if lobby.matches_reserved_token(slot, token) \
+			or (pending_token != "" and token == pending_token):
+		lobby.clear_reserved(slot)
+		_pending_reclaim_token_by_peer.erase(sender_id)
+		rpc_id(sender_id, "match_state",
+			JSON.stringify(session.snapshot_state_data()))
 
 
 @rpc("any_peer", "reliable")
@@ -127,12 +186,16 @@ func submit_shot_rpc(dir_x: float, dir_y: float, speed: float,
 	})
 	if bool(result.get("ok", false)):
 		# Kontrak klien: result_json adalah hasil rules (bukan amplop
-		# sesi) ditambah config_version sesi untuk record replay.
+		# sesi) ditambah config_version sesi untuk record replay dan
+		# canonical_shot dari amplop sesi (parameter terkuantisasi
+		# yang benar-benar dipukul).
 		var rules_result: Variant = result.get("result", result)
 		var payload: Dictionary = {}
 		if rules_result is Dictionary:
 			payload = (rules_result as Dictionary).duplicate()
 		payload["config_version"] = MatchSession.CONFIG_VERSION
+		payload["canonical_shot"] = result.get("canonical_shot")
+		payload["shot_index"] = int(session.snapshot_state_data().get("shot_index", 0))
 		rpc("shot_result", _snapshot_json(), JSON.stringify(payload),
 			shooter_slot)
 	else:
@@ -185,12 +248,17 @@ func _check_can_act(sender_id: int) -> Dictionary:
 ## dilarang memanggilnya karena mode "authority") ---
 
 @rpc("authority", "reliable")
-func slot_assigned(player: int) -> void:
+func slot_assigned(player: int, token: String) -> void:
 	pass
 
 
 @rpc("authority", "reliable")
 func match_started(snapshot_json: String) -> void:
+	pass
+
+
+@rpc("authority", "reliable")
+func match_state(state_json: String) -> void:
 	pass
 
 

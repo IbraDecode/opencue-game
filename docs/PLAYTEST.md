@@ -23,8 +23,12 @@ bidikan, power, spin, kamera, dan penempatan bola di tangan.
 >   "Multiplayer loopback (2 proses)" di bawah): dedicated server
 >   headless + dua klien di mesin yang sama/jaringan lokal. Itu
 >   **bukan** multiplayer internet — matchmaking, ranking backend,
->   reconnect, spectator, enkripsi, dan autentikasi **belum ada** —
->   dan panduan ini tidak menyatakan hasil uji lulus sprint tersebut.
+>   spectator/late-join penuh, enkripsi, dan autentikasi **belum ada**.
+>   Reconnect kini ada sebagai **prototype token per slot loopback**
+>   dengan semantik sesi di-reset saat lawan putus — token mengklaim
+>   ulang slot dan menerima state terkini, **bukan** resume
+>   pertandingan yang sama (detailnya pada bagian loopback). Panduan
+>   ini tidak menyatakan hasil uji lulus sprint tersebut.
 > - Interaksi mouse belum terverifikasi secara headless; sesi
 >   playtest manusia justru cara untuk memeriksanya secara nyata.
 >   Laporkan apa yang benar-benar Anda amati, bukan apa yang
@@ -219,12 +223,37 @@ setiap kali:
    bola putih dari jendela pemain yang berhak. Catat apakah penempatan
    hanya dapat dilakukan di jendela itu, dan apakah jendela lawan
    menerima posisi bola putih yang sama setelahnya.
-4. **Cabut jendela lawan:** tutup satu jendela klien di tengah
-   pertandingan, lalu amati jendela yang tersisa dan terminal server.
-   Reconnect **belum ada** pada prototype ini, jadi yang dicatat adalah
-   perilaku jujurnya: apakah permainan berhenti menunggu, menampilkan
-   kesalahan, atau server tetap berjalan — laporkan apa adanya, jangan
-   mengasumsikan lawan harus bisa menyambung lagi.
+4. **Putus lalu reconnect prototype:** tutup jendela klien kedua di
+   tengah pertandingan, lalu amati jendela yang tersisa dan terminal
+   server. Pada semantik prototype, sesi server di-reset saat lawan
+   putus — catat perilaku jujurnya apa adanya (pesan di jendela
+   tersisa, keadaan meja yang terlihat sesudahnya, pesan server).
+   Lalu buka lagi instance klien kedua dan bergabunglah ke server
+   loopback yang sama melalui menu **Multiplayer Loopback**. Token
+   reconnect per slot tersimpan lokal di `user://`, jadi klien yang
+   sama seharusnya menyajikan token itu untuk mengklaim ulang
+   slotnya. Catat pesan sinkronisasi yang benar-benar muncul
+   (redaksi persisnya bila terlihat, slot yang diterima, dan apakah
+   state yang diterima adalah susunan reset awal) — dan ingat: yang
+   diterima adalah state terkini dari sesi yang sudah di-reset,
+   **bukan** kelanjutan posisi bola sebelum jendela ditutup. Bila
+   token tidak ditemukan, slot berbeda, atau pesan sinkronisasi tidak
+   muncul, catat itu sebagai temuan.
+5. **Uji negatif manual:**
+   - **Klien ketiga ditolak:** bukalah instance game ketiga dan coba
+     bergabung ke server yang sama selagi lobby sudah terisi dua
+     pemain. Catat penolakan apa adanya (pesan lobby penuh/slot
+     ditolak di jendela ketiga dan terminal server) dan pastikan
+     pertandingan dua pemain yang sedang berjalan tidak berubah
+     karenanya.
+   - **Tembak di luar giliran ditolak server:** dari jendela pemain
+     yang bukan gilirannya, cobalah melakukan tembakan. Catat
+     penolakan server apa adanya (pesan error di jendela tersebut
+     dan/atau terminal server) dan bahwa keadaan di kedua jendela
+     tidak berubah karenanya. Bila UI sama sekali tidak memungkinkan
+     percobaan itu dari jendela yang bukan gilirannya, catat hal itu
+     apa adanya — jalur wire untuk kasus ini dicakup probe otomatis
+     (lihat `docs/14-TESTING.md`).
 
 ### Checklist lapor multiplayer loopback
 
@@ -240,7 +269,10 @@ Godot: [versi], OS: [os/perangkat], port server (OPENCUE_PORT): [7000/format lai
 - [ ] Host break dilakukan dan susunan/gerak bola teramati di kedua jendela
 - [ ] Giliran berganti teramati dan indikator giliran kedua jendela sepakat
 - [ ] Ball-in-hand dicoba bila muncul: penempatan hanya dari jendela yang berhak, posisi sama di jendela lawan (atau dicatat bila tidak muncul)
-- [ ] Jendela lawan ditutup di tengah pertandingan; perilaku jendela tersisa dan terminal server dicatat apa adanya
+- [ ] Jendela klien kedua ditutup di tengah pertandingan; perilaku jendela tersisa dan terminal server dicatat apa adanya, termasuk sesi yang di-reset pada semantik prototype (bukan resume)
+- [ ] Instance klien kedua dibuka lagi dan bergabung kembali: token reconnect tersimpan lokal (user://) dipakai untuk mengklaim ulang slot yang sama, dan pesan sinkronisasi/state terkini dari server dicatat (redaksi pesan aktual, slot diterima, susunan bola terlihat)
+- [ ] Instance game ketiga mencoba bergabung saat lobby penuh dan penolakannya dicatat; pertandingan dua pemain tidak berubah karenanya
+- [ ] Tembakan dicoba dari jendela yang bukan gilirannya dan penolakan server dicatat (atau dicatat bila UI tidak memungkinkan percobaan itu)
 - [ ] Pesan/error terminal server dan kedua klien dicatat (atau tidak ada)
 - [ ] Perbedaan tampilan antarjendela dicatat sebagai temuan (atau tidak teramati)
 ```
@@ -386,9 +418,13 @@ Apa yang terjadi pada masukan Anda setelah terkumpul:
   diimplementasikan** (Phase 5–6). Prototype multiplayer loopback
   sprint ini (server headless + dua klien, loopback/LAN saja) sudah
   ada dan diuji lewat bagian "Multiplayer loopback (2 proses)" di
-  atas, tetapi lobby publik/matchmaking/ranking backend, reconnect,
-  spectator, enkripsi, dan autentikasi **belum ada** (lihat
-  `docs/06-MULTIPLAYER.md`). Lawan AI bukan multiplayer: ia adalah
+  atas, tetapi lobby publik/matchmaking/ranking backend,
+  spectator/late-join penuh, enkripsi, dan autentikasi **belum ada**
+  (lihat `docs/06-MULTIPLAYER.md`). Reconnect kini ada sebagai
+  prototype loopback token per slot: sesi di-reset saat lawan putus,
+  token mengklaim ulang slot dan menerima state terkini — bukan
+  resume pertandingan yang sama (langkah ujinya ada pada bagian
+  loopback di atas). Lawan AI bukan multiplayer: ia adalah
   prototype Phase 4 lokal sprint ini (lihat `docs/08-AI-SYSTEM.md`
   untuk keterbatasannya, termasuk belum ada kurva masse lanjutan dan
   evaluasi satu tembakan greedy).
