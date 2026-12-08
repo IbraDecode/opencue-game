@@ -43,7 +43,11 @@ extends Node
 ## slot_assigned(0, "") dikirim, sehingga pesan itu best-effort
 ## (bisa tidak sempat terkirim sebelum peer diputus). Backend Go
 ## tidak terlibat di sini dan tidak boleh mensimulasikan bola;
-## simulasi hanya di proses server ini.
+## simulasi hanya di proses server ini. Reporter hasil ke backend
+## (game/server/backend_reporter.gd) hanya mengirim winner_id sesi
+## ditambah hash recorder ke endpoint internal backend saat game
+## over (bila OPENCUE_BACKEND_MATCH_ID disetel); ia tidak
+## mensimulasikan bola dan backend tidak mensimulasikan di sini.
 
 var lobby: Lobby
 var session: MatchSession
@@ -51,6 +55,19 @@ var _recorder: MatchRecorder
 
 var _started: bool = false
 var _port: int = 7000
+
+## Pelaporan hasil ke backend lewat BackendReporter: match_id
+## backend terikat dari env OPENCUE_BACKEND_MATCH_ID (0 = tidak
+## disetel, laporan dilewati dengan satu log skip per
+## pertandingan). Ini binding prototype loopback, bukan
+## pengikatan sesi server <-> akun backend sungguhan. Hash dan
+## match_id laporan yang sedang berjalan disimpan hanya untuk
+## log handler (hash hanya dicetak 12 karakter pertamanya).
+var _backend_reporter: BackendReporter
+var _backend_match_id: int = 0
+var _backend_report_skip_logged: bool = false
+var _pending_report_match_id: int = 0
+var _pending_report_hash: String = ""
 
 ## Token cadangan lama per peer yang baru terhubung pada slot yang
 ## sebelumnya dicadangkan. join() lobby menghapus reservasi slot itu
@@ -64,6 +81,11 @@ var _pending_reclaim_token_by_peer: Dictionary = {}
 func _ready() -> void:
 	lobby = Lobby.new()
 	session = MatchSession.new()
+	_backend_match_id = _read_backend_match_id()
+	_backend_reporter = BackendReporter.new()
+	add_child(_backend_reporter)
+	_backend_reporter.configure(_read_backend_url(), OS.get_environment("GODOT_SERVER_TOKEN").strip_edges())
+	_backend_reporter.report_completed.connect(_on_backend_report_completed)
 	_port = _read_port()
 	var peer := ENetMultiplayerPeer.new()
 	var err := peer.create_server(_port, 8)
@@ -89,6 +111,26 @@ func _read_port() -> int:
 			return parsed
 	return 7000
 
+
+## Base URL backend dari env OPENCUE_BACKEND_URL; default
+## http://127.0.0.1:8080 bila kosong. Garis miring penutup
+## dibuang oleh BackendReporter.configure().
+func _read_backend_url() -> String:
+	var raw := OS.get_environment("OPENCUE_BACKEND_URL").strip_edges()
+	if raw == "":
+		return "http://127.0.0.1:8080"
+	return raw
+
+
+## Match_id backend dari env OPENCUE_BACKEND_MATCH_ID (int);
+## kosong/tidak sah menjadi 0 (tidak disetel). Binding ini
+## prototype loopback: satu match_id env untuk proses server
+## ini, bukan pengikatan per sesi/akun.
+func _read_backend_match_id() -> int:
+	var raw := OS.get_environment("OPENCUE_BACKEND_MATCH_ID").strip_edges()
+	if raw == "" or not raw.is_valid_int():
+		return 0
+	return int(raw)
 
 func _snapshot_json() -> String:
 	if session == null:
@@ -134,6 +176,7 @@ func _on_peer_connected(peer_id: int) -> void:
 	if lobby.both_connected() and not _started:
 		session.reset_match()
 		_begin_recorder()
+		_backend_report_skip_logged = false
 		_started = true
 		rpc("match_started", _snapshot_json())
 
@@ -159,6 +202,7 @@ func _on_peer_disconnected(peer_id: int) -> void:
 	# dibuat lewat _begin_recorder() pada match_started berikutnya
 	# (setelah reset_match di sana), bukan dipakai ulang.
 	_recorder = null
+	_backend_report_skip_logged = false
 	# Slot pemain yang tersisa (dan slot yang dicadangkan)
 	# dipertahankan; pertandingan baru dimulai lagi (reset +
 	# match_started) begitu lawan/pemilik token lama join dan
@@ -227,13 +271,105 @@ func submit_shot_rpc(dir_x: float, dir_y: float, speed: float,
 		payload["shot_index"] = int(session.snapshot_state_data().get("shot_index", 0))
 		# Replay penuh dikirim tiap tembakan pada prototype loopback
 		# (ukuran kecil); broadcast untuk penonton-latency adalah
-		# pekerjaan lanjutan.
-		payload["replay_json"] = _recorder.to_json()
+		# pekerjaan lanjutan. Satu string ditangkap sinkron di sini dan
+		# dipakai sekaligus untuk broadcast dan hash pelaporan, agar
+		# keduanya tidak pernah menjadi dua representasi berbeda.
+		var replay_json := _recorder.to_json()
+		payload["replay_json"] = replay_json
 		rpc("shot_result", _snapshot_json(), JSON.stringify(payload),
 			shooter_slot)
+		_maybe_report_result(result, replay_json)
 	else:
 		rpc_id(sender_id, "error_notice",
 			str(result.get("error", "Tembakan ditolak.")))
+
+
+## Laporkan hasil ke backend TEPAT saat tembakan sukses ini
+## mengakhiri pertandingan menurut amplop sesi: result.result
+## adalah hasil rules (complete_shot menaruh game_over di sana)
+## dan winner diambil dari session.winner_id(). Bila
+## _backend_match_id tidak disetel (0), lewati dengan satu log
+## skip per pertandingan. Bila recorder tidak aktif saat game
+## over, lewati pelaporan dengan log (jalur tembakan sendiri
+## sudah fail-closed tanpa recorder, jadi ini hanya pengaman).
+## Hash dihitung dari _recorder.to_json() terkini via
+## BackendReporter.sha256_hex(); reporter mengirimnya asinkron
+## dan handler _on_backend_report_completed yang mencatatnya.
+## ID pemain backend untuk slot sesi dari env
+## OPENCUE_BACKEND_PLAYER1_ID / OPENCUE_BACKEND_PLAYER2_ID (0 = belum
+## dipetakan). Winner sesi adalah nomor slot; backend menuntut
+## player_id — mengirim slot mentah akan ditolak atau, lebih buruk,
+## membalikkan pemenang bila ID kebetulan sama (audit arsitek).
+func _read_backend_player_id(slot: int) -> int:
+	var raw := OS.get_environment(
+		"OPENCUE_BACKEND_PLAYER%d_ID" % slot).strip_edges()
+	if raw.is_valid_int():
+		return raw.to_int()
+	return 0
+
+
+func _maybe_report_result(result: Dictionary, replay_json: String = "") -> void:
+	var inner_variant: Variant = result.get("result", {})
+	var game_over := false
+	if inner_variant is Dictionary:
+		game_over = bool((inner_variant as Dictionary).get("game_over", false))
+	if not game_over:
+		return
+	if _backend_match_id <= 0:
+		if not _backend_report_skip_logged:
+			_backend_report_skip_logged = true
+			print("SERVER_REPORT_SKIP backend_match_id tidak disetel")
+		return
+	if _recorder == null:
+		print("SERVER_REPORT_GAGAL match_id=%d error=recorder_tidak_aktif_saat_game_over" % _backend_match_id)
+		return
+	if _backend_reporter == null or session == null:
+		print("SERVER_REPORT_GAGAL match_id=%d error=reporter_atau_sesi_tidak_aktif" % _backend_match_id)
+		return
+	var winner_slot := session.winner_id()
+	if winner_slot != 1 and winner_slot != 2:
+		print("SERVER_REPORT_GAGAL match_id=%d error=winner_sesi_tidak_sah slot=%d" % [_backend_match_id, winner_slot])
+		return
+	var backend_winner := _read_backend_player_id(winner_slot)
+	if backend_winner <= 0:
+		if not _backend_report_skip_logged:
+			_backend_report_skip_logged = true
+			print("SERVER_REPORT_SKIP pemetaan player backend untuk slot %d belum disetel (OPENCUE_BACKEND_PLAYER%d_ID)" % [winner_slot, winner_slot])
+		return
+	if replay_json == "":
+		print("SERVER_REPORT_GAGAL match_id=%d error=replay_json_kosong" % _backend_match_id)
+		return
+	var replay_hash := BackendReporter.sha256_hex(replay_json)
+	if replay_hash == "":
+		print("SERVER_REPORT_GAGAL match_id=%d error=hash_replay_gagal_dihitung" % _backend_match_id)
+		return
+	_pending_report_match_id = _backend_match_id
+	_pending_report_hash = replay_hash
+	_backend_reporter.report_result_async(_backend_match_id, backend_winner, replay_hash)
+
+
+## Catat hasil satu laporan backend. Hanya log: SERVER_REPORT_OK
+## atau SERVER_REPORT_GAGAL dengan match_id, status, dan
+## hash_prefix 12 karakter pertama. Token server dan replay_hash
+## penuh TIDAK pernah dicetak di sini.
+func _on_backend_report_completed(result: Dictionary) -> void:
+	var match_id := _pending_report_match_id
+	if match_id <= 0:
+		match_id = _backend_match_id
+	var hash_source := _pending_report_hash
+	if hash_source == "":
+		var data_variant: Variant = result.get("data", {})
+		if data_variant is Dictionary:
+			var rh: Variant = (data_variant as Dictionary).get("replay_hash", "")
+			if rh != null:
+				hash_source = str(rh)
+	var hash_prefix := hash_source.left(12) if hash_source != "" else "-"
+	if bool(result.get("ok", false)):
+		print("SERVER_REPORT_OK match_id=%d status=%d hash_prefix=%s" % [match_id, int(result.get("status", 0)), hash_prefix])
+	else:
+		print("SERVER_REPORT_GAGAL match_id=%d status=%d error=%s hash_prefix=%s" % [match_id, int(result.get("status", 0)), str(result.get("error", "")), hash_prefix])
+	_pending_report_match_id = 0
+	_pending_report_hash = ""
 
 
 @rpc("any_peer", "reliable")

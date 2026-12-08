@@ -51,8 +51,9 @@ extends RefCounted
 ##   5. replay(json) membangun MatchSession baru dengan PhysicsConfig
 ##      dari rekaman (versi 2), memuat initial_state lewat
 ##      load_state_data() (harus berhasil), mengulang tiap aksi secara
-##      berurutan — shot lewat submit_shot({direction: Vector2 dari
-##      array, speed, strike_offset}), place lewat
+##      berurutan — shot lewat pukul kanonik persis seperti
+##      terekam (_submit_canonical_exact — bukan submit_shot(),
+##      lihat komentar helper tsb), place lewat
 ##      place_cue_ball(Vector2 dari array) — lalu membandingkan
 ##      snapshot_state_data() akhir dengan final_state rekaman sebagai
 ##      Dictionary per kunci utama. Ketidakcocokan dilaporkan dengan
@@ -312,11 +313,20 @@ static func replay(replay_json: String) -> Dictionary:
 					session.snapshot_state_data())
 			var dir_arr: Array = dir_conv[1]
 			var off_arr: Array = off_conv[1]
-			var result: Dictionary = session.submit_shot({
-				"direction": Vector2(float(dir_arr[0]), float(dir_arr[1])),
-				"speed": float(speed_raw),
-				"strike_offset": Vector2(float(off_arr[0]), float(off_arr[1])),
-			})
+			# Pukul kanonik PERSIS seperti terekam, tanpa melewati
+			# kuantisasi submit_shot(): kuantisasi sesi (normalisasi
+			# arah lalu pembulatan komponen ke grid 0,0001) TIDAK
+			# idempoten untuk sebagian arah kanonik — vektor kanonik
+			# panjangnya bukan tepat 1 karena pembulatan grid awal,
+			# sehingga normalisasi ulang dapat menggeser komponen
+			# melewati batas grid (terbukti pada suite pertandingan
+			# penuh: kanonik [-0,9518, -0,3069] berubah menjadi
+			# [-0,9517, -0,3069] dan replay menyimpang). Helper di
+			# bawah memvalidasi dengan syarat yang sama seperti
+			# submit_shot lalu memukul skalar kanonik yang
+			# direkonstruksi persis dari gridnya.
+			var result: Dictionary = _submit_canonical_exact(session,
+				dir_arr, float(speed_raw), off_arr)
 			if not bool(result.get("ok", false)):
 				return _failure(
 					"Aksi ke-%d (%s[%d], shot) ditolak saat replay: %s"
@@ -370,6 +380,112 @@ static func replay(replay_json: String) -> Dictionary:
 		"reason": "Replay berhasil: final_state sama persis dengan rekaman.",
 		"final_state": actual,
 	}
+
+
+## Pukul satu canonical_shot terekam pada sesi replay PERSIS dengan
+## skalar kanoniknya, tanpa kuantisasi ulang submit_shot().
+##
+## Mengapa tidak lewat session.submit_shot()? Kuantisasi sesi
+## menormalisasi arah yang diserahkan lalu membulatkan komponennya
+## ke grid 0,0001. Vektor kanonik hasil pembulatan itu panjangnya
+## bukan tepat 1 (galat pembulatan komponen), sehingga menyerahkan
+## vektor kanonik ke submit_shot() lagi menormalisasi ulang dan
+## dapat menggeser komponen melewati batas grid — kuantisasi itu
+## TIDAK idempoten. Bukti kegagalan (suite pertandingan penuh):
+## kanonik tembakan ke-7 [-0,9518, -0,3069] berubah menjadi
+## [-0,9517, -0,3069] pada replay, lintasan menyimpang, dan replay
+## berhenti di tembakan berikutnya karena rules replay menyatakan
+## foul yang tidak terjadi pada sesi asal. Recorder menyimpan
+## kanonik dengan benar; jalur replay-lah yang harus memukul
+## kanonik itu apa adanya, seperti yang dipukul sesi asal.
+##
+## Skalar kanonik direkonstruksi dengan kuantisasi grid mentah per
+## komponen (direction 0,0001; speed/strike_offset 0,01 — persis
+## grid MatchSession, TANPA normalisasi arah): untuk rekaman sah
+## hasilnya identik dengan skalar kanonik asal (dan meniadakan
+## selisih 1 ulp parse JSON pada angka grid), lalu vektor yang
+## sama persis dengan yang dibangun sesi asal diteruskan ke
+## sim.cue_strike() (yang menormalisasi internal, sama seperti
+## jalur asal). Validasi penolakan meniru begin_shot()/
+## submit_shot() satu per satu (game_over, ball-in-hand tertunda,
+## tembakan aktif, direction finite/panjang minimum, rentang
+## speed, magnitudo strike_offset, cue aktif, semua settled)
+## dengan pesan yang sama, sehingga rekaman rusak tetap gagal
+## replay beralasan, bukan diterima diam-diam. Langkah sesudah
+## pukulan meniru submit_shot() persis: step_once() sampai
+## settled dengan batas substep yang sama, lalu complete_shot().
+## Field privat sesi (_canonical_shot, _shot_event_start,
+## _shot_is_break, _shot_active, _frame_accumulator) ditulis
+## seperti yang dilakukan begin_shot() sesudah cue_strike
+## berhasil; GDScript tidak menegakkan privasi, dan penulisan ini
+## terkurung di helper replay ini.
+static func _submit_canonical_exact(session: MatchSession, dir_arr: Array,
+		speed_raw: float, off_arr: Array) -> Dictionary:
+	if session.sim == null or session.rules == null:
+		return {"ok": false, "error": "Sesi pertandingan belum dimulai."}
+	if session.rules.game_over:
+		return {"ok": false, "error": "Pertandingan sudah selesai; tembakan ditolak."}
+	if session.has_ball_in_hand_pending():
+		return {"ok": false, "error": "Bola di tangan: tempatkan bola cue dengan place_cue_ball() sebelum menembak."}
+	if session._shot_active:
+		return {"ok": false, "error": "Tembakan masih aktif; selesaikan tembakan dengan complete_shot() sebelum menembak lagi."}
+	var dir_x := _quantize_grid_exact(float(dir_arr[0]), 10000.0)
+	var dir_y := _quantize_grid_exact(float(dir_arr[1]), 10000.0)
+	var direction := Vector2(dir_x, dir_y)
+	if not direction.is_finite():
+		return {"ok": false, "error": "Direction wajib berupa Vector2 yang finite."}
+	if direction.length() <= MatchSession.MIN_DIRECTION_LENGTH:
+		return {"ok": false, "error": "Panjang direction harus lebih dari 0,001."}
+	var speed := _quantize_grid_exact(speed_raw, 100.0)
+	if not _is_finite_number(speed) or speed <= 0.0 \
+			or speed > MatchSession.MAX_SHOT_SPEED:
+		return {"ok": false, "error": "Speed harus lebih dari 0 dan paling tinggi 12,0."}
+	var off_x := _quantize_grid_exact(float(off_arr[0]), 100.0)
+	var off_y := _quantize_grid_exact(float(off_arr[1]), 100.0)
+	var strike_offset := Vector2(off_x, off_y)
+	if not strike_offset.is_finite():
+		return {"ok": false, "error": "Strike offset wajib berupa Vector2 yang finite."}
+	if strike_offset.length() > session.config.max_strike_offset + 1e-9:
+		return {"ok": false, "error": "Magnitudo strike offset melebihi batas yang diizinkan."}
+	var cue: BallState = session.sim.get_ball(0)
+	if cue == null or not cue.active:
+		return {"ok": false, "error": "Bola cue tidak aktif; tembakan ditolak."}
+	if not session.sim.all_settled():
+		return {"ok": false, "error": "Bola masih bergerak; tembakan ditolak."}
+	var shot_is_break: bool = session.is_next_shot_break()
+	var event_start: int = session.sim.events.size()
+	if not session.sim.cue_strike(0, direction, speed, strike_offset):
+		return {"ok": false, "error": "Bola cue tidak dapat dipukul."}
+	session._canonical_shot = {
+		"direction": [dir_x, dir_y],
+		"speed": speed,
+		"strike_offset": [off_x, off_y],
+	}
+	session._shot_event_start = event_start
+	session._shot_is_break = shot_is_break
+	session._shot_active = true
+	session._frame_accumulator = 0.0
+	var max_steps := 0
+	if session.config != null and session.config.substep_dt > 0.0:
+		max_steps = int(ceil(MatchSession.MAX_SHOT_SECONDS
+			/ session.config.substep_dt))
+	var steps_done := 0
+	while steps_done < max_steps and not session.sim.all_settled():
+		session.step_once()
+		steps_done += 1
+	return session.complete_shot()
+
+
+## Bulatkan value ke grid 1/scale (round(value * scale) / scale)
+## seperti kuantisasi kanonik MatchSession; -0,0 dinormalisasi
+## menjadi 0,0. Dipakai hanya untuk merekonstruksi skalar
+## kanonik terekam dari hasil parse JSON (lihat
+## _submit_canonical_exact).
+static func _quantize_grid_exact(value: float, scale: float) -> float:
+	var quantized := roundf(value * scale) / scale
+	if quantized == 0.0:
+		return 0.0
+	return quantized
 
 
 ## Rekaman Dictionary saat ini; final_state selalu snapshot sesi

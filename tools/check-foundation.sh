@@ -104,6 +104,13 @@ wajib=(
   "backend/internal/friends/handler.go"
   "backend/internal/store/store.go"
   "docs/ADR/0003-recorder-dan-endpoint-internal.md"
+  "game/server/backend_reporter.gd"
+  "tests/server/probe_reporter.gd"
+  "tests/server/probe_reporter.tscn"
+  "tests/core/run_recorder_fullgame_tests.gd"
+  "tools/run-recorder-fullgame-tests.sh"
+  "tools/run-server-proof-test.sh"
+  "tools/proof_setup.py"
 )
 
 for f in "${wajib[@]}"; do

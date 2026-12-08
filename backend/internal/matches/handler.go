@@ -47,8 +47,10 @@ type resultRequest struct {
 }
 
 // internalResultRequest adalah body endpoint internal hasil server.
-// replay_hash adalah string bukti replay dari dedicated server
-// (maks. 128 karakter) yang disimpan apa adanya oleh backend.
+// replay_hash adalah hash SHA-256 hex lowercase 64 karakter
+// ([0-9a-f]{64}) bukti replay dari dedicated server Godot; format
+// itu wajib agar label dedicated_server tidak encer (audit arsitek).
+// Hash yang lolos validasi disimpan apa adanya oleh backend.
 type internalResultRequest struct {
 	WinnerID   *int64 `json:"winner_id"`
 	ReplayHash string `json:"replay_hash"`
@@ -56,6 +58,23 @@ type internalResultRequest struct {
 
 func modeValid(mode string) bool {
 	return mode == store.ModeRanked || mode == store.ModeCasual
+}
+
+// replayHashSHA256Valid melaporkan apakah s persis hash SHA-256 hex
+// lowercase 64 karakter ([0-9a-f]{64}), format hash yang dihasilkan
+// dedicated server Godot. Pemeriksaan manual sederhana per byte
+// tanpa dependensi baru; string kosong atau format lain tidak valid.
+func replayHashSHA256Valid(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // Create menangani POST /api/v1/matches. Player1 selalu pemanggil;
@@ -233,10 +252,11 @@ func (h *Handler) InternalResult(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_hash maksimal 128 karakter.")
 		return
 	}
-	if strings.TrimSpace(req.ReplayHash) == "" {
-		// Label dedicated_server tanpa bukti replay adalah semantik
-		// yang encer (audit arsitek): hash wajib disertakan.
-		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_hash wajib disertakan untuk hasil dedicated_server.")
+	if !replayHashSHA256Valid(req.ReplayHash) {
+		// Label dedicated_server tanpa bukti replay SHA-256 yang
+		// valid adalah semantik yang encer (audit arsitek): hash
+		// wajib persis 64 karakter hex lowercase.
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_hash harus berupa hash SHA-256 hex 64 karakter.")
 		return
 	}
 	hasil, err := h.Store.FinishMatchFromServer(r.Context(), matchID, *req.WinnerID, req.ReplayHash)
