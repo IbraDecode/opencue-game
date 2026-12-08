@@ -1,58 +1,405 @@
 openapi: 3.0.3
 info:
   title: OpenCue Backend API
-  version: 0.1.0
+  version: 1.0.0
   description: >-
-    Kontrak awal fondasi backend OpenCue (Phase 6), versi API v1.
-    Status jujur: saat ini HANYA `GET /healthz` yang tersedia.
-    Pengelompokan endpoint domain `/api/v1/auth/*`, `/api/v1/players/*`,
-    `/api/v1/matches/*`, `/api/v1/matchmaking/*`, dan `/api/v1/rankings/*`
-    adalah rancangan di docs/07-BACKEND.md dan BELUM DIIMPLEMENTASIKAN;
-    endpoint tersebut sengaja tidak dinyatakan dalam kontrak ini agar
-    tidak dianggap sudah tersedia. Multiplayer kompetitif nantinya
-    bersifat server-authoritative (lihat docs/06-MULTIPLAYER.md).
+    Kontrak backend OpenCue (Phase 6) versi API v1: autentikasi, profil
+    pemain, pertandingan ranked/casual dengan Elo K=32, matchmaking, dan
+    papan peringkat. Semua endpoint domain wajib Bearer token kecuali
+    register/login/healthz/readyz. Error selalu berbentuk
+    {"error":{"code":string,"message":string}}. Keterbatasan sprint ini
+    (jujur): antrean matchmaking in-memory per proses, Redis belum
+    dipakai, token adalah HS256 buatan sendiri (tanpa refresh/revocation),
+    dan hasil match dicatat dari laporan peserta — simulasi bola
+    server-authoritative adalah domain dedicated server Godot terpisah
+    (lihat docs/06-MULTIPLAYER.md).
 servers:
   - url: http://localhost:8080
     description: Contoh lokal (port host dapat diubah lewat API_PORT pada docker-compose.yml)
+tags:
+  - name: system
+  - name: auth
+  - name: players
+  - name: matches
+  - name: matchmaking
+  - name: rankings
 paths:
   /healthz:
     get:
-      summary: Pemeriksaan kesehatan fondasi backend
-      description: Mengembalikan status ok bila layanan fondasi merespons.
+      tags: [system]
+      summary: Pemeriksaan kesehatan (liveness)
       operationId: getHealthz
       responses:
         '200':
-          description: Layanan fondasi merespons.
+          description: Proses hidup.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HealthzResponse'
-              example:
-                status: ok
+                $ref: '#/components/schemas/StatusResponse'
         '404':
           $ref: '#/components/responses/NotFound'
+  /readyz:
+    get:
+      tags: [system]
+      summary: Pemeriksaan kesiapan (readiness)
+      description: >-
+        Dengan DATABASE_URL, mem-ping PostgreSQL; tanpa DATABASE_URL
+        (store memori) selalu siap. Gagal ping membalas 503.
+      operationId: getReadyz
+      responses:
+        '200':
+          description: Siap melayani.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '503':
+          description: Penyimpanan belum dapat dihubungi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: not_ready
+                  message: Layanan backend belum siap.
+  /api/v1/auth/register:
+    post:
+      tags: [auth]
+      summary: Registrasi pemain baru
+      operationId: registerPlayer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Pemain dibuat; balasan berisi token dan pemain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      summary: Login pemain
+      operationId: loginPlayer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Login berhasil; balasan berisi token dan pemain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Email atau kata sandi salah (pesan generik).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: unauthorized
+                  message: Email atau kata sandi salah.
+  /api/v1/players/me:
+    get:
+      tags: [players]
+      summary: Profil pemain yang sedang login
+      security:
+        - bearerAuth: []
+      operationId: getMyPlayer
+      responses:
+        '200':
+          description: Profil pemanggil.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Player'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    patch:
+      tags: [players]
+      summary: Mengubah display_name pemanggil
+      security:
+        - bearerAuth: []
+      operationId: patchMyPlayer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchMeRequest'
+      responses:
+        '200':
+          description: Profil terbarui.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Player'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/players/{id}:
+    get:
+      tags: [players]
+      summary: Profil publik satu pemain
+      security:
+        - bearerAuth: []
+      operationId: getPlayerById
+      parameters:
+        - $ref: '#/components/parameters/PlayerId'
+      responses:
+        '200':
+          description: Profil publik (termasuk rating dan statistik).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Player'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/PlayerNotFound'
+  /api/v1/players/{id}/matches:
+    get:
+      tags: [players]
+      summary: Daftar match satu pemain, terbaru dulu (maks. 50)
+      security:
+        - bearerAuth: []
+      operationId: listPlayerMatches
+      parameters:
+        - $ref: '#/components/parameters/PlayerId'
+      responses:
+        '200':
+          description: Daftar match di mana pemain menjadi player1 atau player2.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchesResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/PlayerNotFound'
+  /api/v1/matches:
+    post:
+      tags: [matches]
+      summary: Membuat match pending melawan lawan
+      description: Player1 selalu pemanggil. Lawan harus ada dan bukan diri sendiri.
+      security:
+        - bearerAuth: []
+      operationId: createMatch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMatchRequest'
+      responses:
+        '201':
+          description: Match pending dibuat.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Match'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Lawan tidak ditemukan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: not_found
+                  message: Lawan tidak ditemukan.
+  /api/v1/matches/{id}/result:
+    post:
+      tags: [matches]
+      summary: Melaporkan hasil match
+      description: >-
+        Hanya peserta. winner_id 0 berarti seri (ranked dan casual sama-sama
+        boleh). Ranked menerapkan Elo K=32 dan menulis ranking_history secara
+        transaksional; casual hanya statistik W/L/D. Match yang sudah selesai
+        ditolak 409.
+      security:
+        - bearerAuth: []
+      operationId: reportMatchResult
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MatchResultRequest'
+      responses:
+        '200':
+          description: Match selesai beserta elo_changes (ranked) atau null (casual).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Match'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Hanya peserta yang dapat melaporkan hasil.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: forbidden
+                  message: Hanya peserta pertandingan yang dapat melaporkan hasil.
+        '404':
+          $ref: '#/components/responses/MatchNotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/matchmaking/queue:
+    post:
+      tags: [matchmaking]
+      summary: Bergabung ke antrean matchmaking
+      description: >-
+        Pairing langsung: pemain antre terdekat rating pada mode yang sama
+        menjadi lawan; tepat satu match pending dibuat untuk pasangan.
+        Memanggil lagi saat sudah antre/matched bersifat idempoten.
+      security:
+        - bearerAuth: []
+      operationId: joinMatchmakingQueue
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QueueRequest'
+      responses:
+        '200':
+          description: Status antrean pemanggil setelah bergabung/dipasangkan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchmakingStatus'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [matchmaking]
+      summary: Keluar dari antrean matchmaking
+      description: >-
+        Menghapus posisi antrean pemanggil. Match yang sudah dibuatkan
+        (bila ada) tetap ada sebagai record pending.
+      security:
+        - bearerAuth: []
+      operationId: leaveMatchmakingQueue
+      responses:
+        '200':
+          description: Pemanggil telah keluar.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeftResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/matchmaking/status:
+    get:
+      tags: [matchmaking]
+      summary: Status matchmaking pemanggil
+      description: >-
+        Position 0 berarti tidak memiliki posisi antrean aktif (matched,
+        atau tidak sedang antre).
+      security:
+        - bearerAuth: []
+      operationId: getMatchmakingStatus
+      responses:
+        '200':
+          description: Status antrean/pairing pemanggil.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchmakingStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/rankings:
+    get:
+      tags: [rankings]
+      summary: Papan peringkat pemain
+      description: Urutan rating desc, wins desc, id asc. Limit di-clamp 1..50, default 10.
+      security:
+        - bearerAuth: []
+      operationId: listRankings
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 10
+      responses:
+        '200':
+          description: Daftar pemain teratas.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RankingsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: >-
+        Token HS256 buatan sendiri (header.payload.sig, base64url tanpa
+        padding, klaim sub/email/exp 7 hari). Diterbitkan register/login.
+  parameters:
+    PlayerId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
   schemas:
-    HealthzResponse:
+    StatusResponse:
       type: object
-      required:
-        - status
+      required: [status]
       properties:
         status:
           type: string
-          enum:
-            - ok
+          enum: [ok]
           example: ok
     Error:
       type: object
-      required:
-        - error
+      required: [error]
       properties:
         error:
           type: object
-          required:
-            - code
-            - message
+          required: [code, message]
           properties:
             code:
               type: string
@@ -60,10 +407,227 @@ components:
             message:
               type: string
               example: jalur atau metode tidak ditemukan
+    Player:
+      type: object
+      required: [id, username, email, display_name, rating, wins, losses, draws]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        username:
+          type: string
+          example: andi_1
+        email:
+          type: string
+          format: email
+          example: andi@contoh.id
+        display_name:
+          type: string
+          example: Andi Sang Juara
+        rating:
+          type: integer
+          example: 1016
+        wins:
+          type: integer
+          example: 3
+        losses:
+          type: integer
+          example: 1
+        draws:
+          type: integer
+          example: 0
+    Match:
+      type: object
+      required: [id, mode, player1_id, player2_id, status, winner_id, elo_changes]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 7
+        mode:
+          type: string
+          enum: [ranked, casual]
+          example: ranked
+        player1_id:
+          type: integer
+          format: int64
+          example: 1
+        player2_id:
+          type: integer
+          format: int64
+          example: 2
+        status:
+          type: string
+          enum: [pending, finished]
+          example: pending
+        winner_id:
+          type: integer
+          format: int64
+          nullable: true
+          example: null
+        elo_changes:
+          type: object
+          nullable: true
+          description: Delta rating per ID pemain dengan kunci berupa ID pemain; hanya terisi pada respons result ranked.
+          additionalProperties:
+            type: integer
+          example:
+            "1": -16
+            "2": 16
+    AuthResponse:
+      type: object
+      required: [token, player]
+      properties:
+        token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOjEsImVtYWlsIjoiYSIs...
+        player:
+          $ref: '#/components/schemas/Player'
+    RegisterRequest:
+      type: object
+      required: [email, password, username]
+      properties:
+        email:
+          type: string
+          format: email
+          description: Wajib mengandung '@'.
+          example: andi@contoh.id
+        password:
+          type: string
+          format: password
+          minLength: 8
+          example: rahasia123
+        username:
+          type: string
+          minLength: 3
+          maxLength: 24
+          description: Hanya huruf, angka, dan underscore.
+          example: andi_1
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: andi@contoh.id
+        password:
+          type: string
+          format: password
+          example: rahasia123
+    PatchMeRequest:
+      type: object
+      required: [display_name]
+      properties:
+        display_name:
+          type: string
+          maxLength: 40
+          example: Andi Sang Juara
+    CreateMatchRequest:
+      type: object
+      required: [opponent_id, mode]
+      properties:
+        opponent_id:
+          type: integer
+          format: int64
+          example: 2
+        mode:
+          type: string
+          enum: [ranked, casual]
+          example: ranked
+    MatchResultRequest:
+      type: object
+      required: [winner_id]
+      properties:
+        winner_id:
+          type: integer
+          format: int64
+          description: ID pemenang (peserta), atau 0 untuk seri.
+          example: 2
+    QueueRequest:
+      type: object
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [ranked, casual]
+          example: ranked
+    MatchmakingStatus:
+      type: object
+      required: [status, match_id, position]
+      properties:
+        status:
+          type: string
+          enum: [queued, matched]
+          example: queued
+        match_id:
+          type: integer
+          format: int64
+          nullable: true
+          example: null
+        position:
+          type: integer
+          description: Posisi 1-based dalam antrean mode ini; 0 bila matched atau tidak antre.
+          example: 1
+    LeftResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [left]
+          example: left
+    RankingsResponse:
+      type: object
+      required: [players]
+      properties:
+        players:
+          type: array
+          items:
+            $ref: '#/components/schemas/Player'
+    MatchesResponse:
+      type: object
+      required: [matches]
+      properties:
+        matches:
+          type: array
+          items:
+            $ref: '#/components/schemas/Match'
   responses:
+    BadRequest:
+      description: Validasi atau format permintaan tidak valid.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: validation_error
+              message: Format permintaan tidak valid.
+    Unauthorized:
+      description: Token tidak ada, tidak valid, atau telah kedaluwarsa.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: unauthorized
+              message: Token tidak valid atau telah kedaluwarsa.
+    Conflict:
+      description: Duplikat email/username, atau match sudah selesai.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: conflict
+              message: Pertandingan sudah selesai.
     NotFound:
       description: >-
-        Jalur tidak dikenal, atau metode selain GET pada jalur yang
+        Jalur tidak dikenal, atau metode yang tidak didukung jalur yang
         dikenal, menerima 404 dengan skema error standar.
       content:
         application/json:
@@ -73,3 +637,23 @@ components:
             error:
               code: not_found
               message: jalur atau metode tidak ditemukan
+    PlayerNotFound:
+      description: Pemain tidak ditemukan.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: not_found
+              message: Pemain tidak ditemukan.
+    MatchNotFound:
+      description: Pertandingan tidak ditemukan.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: not_found
+              message: Pertandingan tidak ditemukan.

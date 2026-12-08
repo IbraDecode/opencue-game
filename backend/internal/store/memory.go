@@ -1,0 +1,358 @@
+package store
+
+import (
+	"context"
+	"sort"
+	"sync"
+	"time"
+)
+
+// MemoryStore adalah implementasi Store in-memory per proses.
+//
+// Dipakai bila DATABASE_URL kosong (pengembangan lokal/tes handler) dan
+// untuk tes unit. Data hilang saat proses mati — startup main.go mencatat
+// peringatan keras untuk keadaan ini. Seluruh operasi dilindungi satu
+// mutex; FinishMatch mengambil lock tulis penuh sehingga semantik
+// atomiknya sama dengan transaksi Postgres.
+type MemoryStore struct {
+	mu            sync.RWMutex
+	players       map[int64]*Player
+	byEmail       map[string]int64
+	byUsername    map[string]int64
+	matches       map[int64]*Match
+	history       []*RankingHistory
+	nextPlayerID  int64
+	nextMatchID   int64
+	nextHistoryID int64
+}
+
+// NewMemoryStore membuat MemoryStore kosong.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		players:       make(map[int64]*Player),
+		byEmail:       make(map[string]int64),
+		byUsername:    make(map[string]int64),
+		matches:       make(map[int64]*Match),
+		nextPlayerID:  1,
+		nextMatchID:   1,
+		nextHistoryID: 1,
+	}
+}
+
+func (s *MemoryStore) CreatePlayer(ctx context.Context, player *Player) (*Player, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, exists := s.byEmail[player.Email]; exists {
+		return nil, ErrDuplicateEmail
+	}
+	if _, exists := s.byUsername[player.Username]; exists {
+		return nil, ErrDuplicateUsername
+	}
+
+	baru := copyPlayer(player)
+	baru.ID = s.nextPlayerID
+	s.nextPlayerID++
+	if baru.Rating == 0 {
+		baru.Rating = RatingAwal
+	}
+	baru.CreatedAt = time.Now().UTC()
+	s.players[baru.ID] = baru
+	s.byEmail[baru.Email] = baru.ID
+	s.byUsername[baru.Username] = baru.ID
+	return copyPlayer(baru), nil
+}
+
+func (s *MemoryStore) GetPlayerByID(ctx context.Context, id int64) (*Player, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.players[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return copyPlayer(p), nil
+}
+
+func (s *MemoryStore) GetPlayerByEmail(ctx context.Context, email string) (*Player, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id, ok := s.byEmail[email]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return copyPlayer(s.players[id]), nil
+}
+
+func (s *MemoryStore) UpdateDisplayName(ctx context.Context, id int64, displayName string) (*Player, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.players[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	p.DisplayName = displayName
+	return copyPlayer(p), nil
+}
+
+func (s *MemoryStore) TopPlayers(ctx context.Context, limit int) ([]*Player, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	daftar := make([]*Player, 0, len(s.players))
+	for _, p := range s.players {
+		daftar = append(daftar, copyPlayer(p))
+	}
+	sort.Slice(daftar, func(i, j int) bool {
+		if daftar[i].Rating != daftar[j].Rating {
+			return daftar[i].Rating > daftar[j].Rating
+		}
+		if daftar[i].Wins != daftar[j].Wins {
+			return daftar[i].Wins > daftar[j].Wins
+		}
+		return daftar[i].ID < daftar[j].ID
+	})
+	if limit = clampLimit(limit); len(daftar) > limit {
+		daftar = daftar[:limit]
+	}
+	return daftar, nil
+}
+
+func (s *MemoryStore) CreateMatch(ctx context.Context, match *Match) (*Match, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.players[match.Player1ID]; !ok {
+		return nil, ErrNotFound
+	}
+	if _, ok := s.players[match.Player2ID]; !ok {
+		return nil, ErrNotFound
+	}
+	baru := copyMatch(match)
+	baru.ID = s.nextMatchID
+	s.nextMatchID++
+	if baru.Status == "" {
+		baru.Status = StatusPending
+	}
+	baru.WinnerID = nil
+	baru.ReportedWinnerID = nil
+	baru.ReportedByID = nil
+	baru.EloChanges = nil
+	baru.FinishedAt = nil
+	baru.CreatedAt = time.Now().UTC()
+	s.matches[baru.ID] = baru
+	return copyMatch(baru), nil
+}
+
+func (s *MemoryStore) GetMatch(ctx context.Context, id int64) (*Match, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.matches[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return copyMatch(m), nil
+}
+
+func (s *MemoryStore) ListMatchesByPlayer(ctx context.Context, playerID int64) ([]*Match, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	daftar := make([]*Match, 0)
+	for _, m := range s.matches {
+		if m.Player1ID == playerID || m.Player2ID == playerID {
+			daftar = append(daftar, copyMatch(m))
+		}
+	}
+	sort.Slice(daftar, func(i, j int) bool {
+		if !daftar[i].CreatedAt.Equal(daftar[j].CreatedAt) {
+			return daftar[i].CreatedAt.After(daftar[j].CreatedAt)
+		}
+		return daftar[i].ID > daftar[j].ID
+	})
+	if len(daftar) > 50 {
+		daftar = daftar[:50]
+	}
+	return daftar, nil
+}
+
+func (s *MemoryStore) FinishMatch(ctx context.Context, matchID, winnerID int64) (*Match, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	m, ok := s.matches[matchID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if m.Status == StatusFinished {
+		return nil, ErrMatchFinished
+	}
+	if err := validasiWinner(m, winnerID); err != nil {
+		return nil, err
+	}
+	p1, ok1 := s.players[m.Player1ID]
+	p2, ok2 := s.players[m.Player2ID]
+	if !ok1 || !ok2 {
+		return nil, ErrNotFound
+	}
+
+	h1, h2, eloChanges := hitungHasil(p1, p2, m.Mode, winnerID)
+	ratingSebelum1, ratingSebelum2 := p1.Rating, p2.Rating
+	p1.Rating, p1.Wins, p1.Losses, p1.Draws = h1.Rating, h1.Wins, h1.Losses, h1.Draws
+	p2.Rating, p2.Wins, p2.Losses, p2.Draws = h2.Rating, h2.Wins, h2.Losses, h2.Draws
+
+	if m.Mode == ModeRanked {
+		for _, entri := range []struct {
+			playerID int64
+			sebelum  int
+			sesudah  int
+			delta    int
+		}{
+			{m.Player1ID, ratingSebelum1, h1.Rating, eloChanges[m.Player1ID]},
+			{m.Player2ID, ratingSebelum2, h2.Rating, eloChanges[m.Player2ID]},
+		} {
+			s.history = append(s.history, &RankingHistory{
+				ID:           s.nextHistoryID,
+				MatchID:      m.ID,
+				PlayerID:     entri.playerID,
+				RatingBefore: entri.sebelum,
+				RatingAfter:  entri.sesudah,
+				Delta:        entri.delta,
+				CreatedAt:    time.Now().UTC(),
+			})
+			s.nextHistoryID++
+		}
+	}
+
+	now := time.Now().UTC()
+	m.Status = StatusFinished
+	m.FinishedAt = &now
+	if winnerID == 0 {
+		m.WinnerID = nil
+	} else {
+		w := winnerID
+		m.WinnerID = &w
+	}
+
+	hasil := copyMatch(m)
+	hasil.EloChanges = eloChanges
+	return hasil, nil
+}
+
+// ReportResult menerapkan konfirmasi dua pihak (lihat Store): laporan
+// pertama disimpan saja, laporan kedua peserta lain dengan winner sama
+// menyelesaikan match dengan logika yang sama persis seperti
+// FinishMatch di bawah kunci yang sama.
+func (s *MemoryStore) ReportResult(ctx context.Context, matchID, reporterID, winnerID int64) (*Match, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	m, ok := s.matches[matchID]
+	if !ok {
+		return nil, false, ErrNotFound
+	}
+	if m.Status == StatusFinished {
+		return nil, false, ErrMatchFinished
+	}
+	if reporterID != m.Player1ID && reporterID != m.Player2ID {
+		return nil, false, ErrNotParticipant
+	}
+	if err := validasiWinner(m, winnerID); err != nil {
+		return nil, false, err
+	}
+	if m.ReportedByID == nil {
+		w := winnerID
+		r := reporterID
+		m.ReportedWinnerID = &w
+		m.ReportedByID = &r
+		return copyMatch(m), false, nil
+	}
+	if *m.ReportedByID == reporterID {
+		if *m.ReportedWinnerID == winnerID {
+			return copyMatch(m), false, nil
+		}
+		return nil, false, ErrReportConflict
+	}
+	if winnerID != *m.ReportedWinnerID {
+		return nil, false, ErrReportConflict
+	}
+
+	// Konfirmasi kedua: terapkan penyelesaian yang sama seperti
+	// FinishMatch (duplikasi sengaja kecil agar jalur lama utuh).
+	p1, ok1 := s.players[m.Player1ID]
+	p2, ok2 := s.players[m.Player2ID]
+	if !ok1 || !ok2 {
+		return nil, false, ErrNotFound
+	}
+	h1, h2, eloChanges := hitungHasil(p1, p2, m.Mode, winnerID)
+	ratingSebelum1, ratingSebelum2 := p1.Rating, p2.Rating
+	p1.Rating, p1.Wins, p1.Losses, p1.Draws = h1.Rating, h1.Wins, h1.Losses, h1.Draws
+	p2.Rating, p2.Wins, p2.Losses, p2.Draws = h2.Rating, h2.Wins, h2.Losses, h2.Draws
+	if m.Mode == ModeRanked {
+		for _, entri := range []struct {
+			playerID int64
+			sebelum  int
+			sesudah  int
+			delta    int
+		}{
+			{m.Player1ID, ratingSebelum1, h1.Rating, eloChanges[m.Player1ID]},
+			{m.Player2ID, ratingSebelum2, h2.Rating, eloChanges[m.Player2ID]},
+		} {
+			s.history = append(s.history, &RankingHistory{
+				ID:           s.nextHistoryID,
+				MatchID:      m.ID,
+				PlayerID:     entri.playerID,
+				RatingBefore: entri.sebelum,
+				RatingAfter:  entri.sesudah,
+				Delta:        entri.delta,
+				CreatedAt:    time.Now().UTC(),
+			})
+			s.nextHistoryID++
+		}
+	}
+	now := time.Now().UTC()
+	m.Status = StatusFinished
+	m.FinishedAt = &now
+	if winnerID == 0 {
+		m.WinnerID = nil
+	} else {
+		w := winnerID
+		m.WinnerID = &w
+	}
+	hasil := copyMatch(m)
+	hasil.EloChanges = eloChanges
+	return hasil, true, nil
+}
+
+func (s *MemoryStore) InsertRankingHistory(ctx context.Context, h *RankingHistory) (*RankingHistory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	baru := copyHistory(h)
+	baru.ID = s.nextHistoryID
+	s.nextHistoryID++
+	if baru.CreatedAt.IsZero() {
+		baru.CreatedAt = time.Now().UTC()
+	}
+	s.history = append(s.history, baru)
+	return copyHistory(baru), nil
+}
+
+func (s *MemoryStore) RankingHistoryByPlayer(ctx context.Context, playerID int64) ([]*RankingHistory, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	daftar := make([]*RankingHistory, 0)
+	for _, h := range s.history {
+		if h.PlayerID == playerID {
+			daftar = append(daftar, copyHistory(h))
+		}
+	}
+	sort.Slice(daftar, func(i, j int) bool {
+		if !daftar[i].CreatedAt.Equal(daftar[j].CreatedAt) {
+			return daftar[i].CreatedAt.After(daftar[j].CreatedAt)
+		}
+		return daftar[i].ID > daftar[j].ID
+	})
+	return daftar, nil
+}
+
+// Ping pada store memori selalu berhasil (tidak ada dependensi eksternal).
+func (s *MemoryStore) Ping(ctx context.Context) error { return nil }
+
+// Close pada store memori tidak melakukan apa-apa.
+func (s *MemoryStore) Close() error { return nil }

@@ -102,6 +102,21 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
   titik kontaknya berhenti; sidespin yang tersisa tidak menahan status
   settled dan `spin.z` dinolkan saat settle.
 
+- Domain backend Phase 6 (sprint ini): register/login dengan token
+  HMAC Bearer, profil pemain, match ranked/casual dengan laporan hasil
+  Elo `K=32` (seri dikirim `winner_id=0`, disimpan `NULL` di basis
+  data), riwayat pertandingan, rankings, dan
+  matchmaking dengan antrean in-memory per-proses (pairing rating
+  terdekat). Penyimpanan memakai PostgreSQL (store `pgx`) dengan mode
+  memori bila `DATABASE_URL` kosong; Redis **belum dipakai** pada sprint
+  ini. Skema database dicatat di `docs/12-DATABASE.md`. Hasil verifikasi
+  pengujian dinyatakan oleh pemimpin tim.
+- Recorder replay (sprint ini, pekerjaan paralel Physics Engineer):
+  `MatchRecorder` menulis replay format `opencue-replay` v1 berisi
+  `initial_state`, `shots` (daftar `canonical_shot` yang benar-benar
+  dipukul sesi), dan `final_state`, beserta `format`/`version`/
+  `config_version`. Hasil verifikasi dinyatakan oleh pemimpin tim.
+
 Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
 lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
 terverifikasi headless); AI kini ada sebagai **prototype Phase 4
@@ -110,6 +125,12 @@ sebagai pemilik tunggal simulasi + rules lokal (bukan server
 Phase 5), dan prototype multiplayer loopback di atas adalah
 loopback/LAN saja — reconnect kini ada sebagai prototype token per
 slot dengan semantik sesi di-reset (bukan resume pertandingan), tetapi
-multiplayer internet, lobby publik/matchmaking, ranking backend,
-spectator/late-join penuh, enkripsi, autentikasi, isolation
-per-pertandingan, dan domain backend **belum diimplementasikan**.
+multiplayer internet, lobby publik di klien game, spectator/late-join
+penuh, enkripsi multiplayer, dan isolation per-pertandingan pada
+dedicated server **belum diimplementasikan**. Domain backend fondasi
+Phase 6 sprint ini (auth token HMAC, profil, match/ranking fondasi,
+matchmaking in-memory per-proses) kini **terimplementasi sebagai
+fondasi** — bukan berarti multiplayer internet atau backend produksi
+sudah selesai; friends, inventory, tournament, achievement,
+analytics, dan moderation **belum diimplementasikan**, dan Redis
+**belum dipakai** pada sprint ini.

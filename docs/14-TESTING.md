@@ -98,6 +98,16 @@
   dilakukan manual oleh penguji manusia lewat checklist loopback di
   `docs/PLAYTEST.md`.
 
+- **Suite backend Phase 6** (Go unit dengan `httptest` memakai memory
+  store, integration PostgreSQL memakai `TEST_DATABASE_URL`, probe klien
+  GDScript di `tests/backend/`, dan harness
+  `tools/run-backend-integration-test.sh`): **ditambahkan sprint ini,
+  hasil diverifikasi pemimpin tim**. Hasil verifikasi pemimpin tim
+  8 Des 2026: `go test ./...` hijau termasuk integrasi PostgreSQL
+  sungguhan, probe GDScript selesai (rating A 1016 sesudah
+  konfirmasi dua pihak), harness exit 0. Suite recorder
+  (`tests/core/run_recorder_tests.gd`, 4 lulus) juga terverifikasi.
+
 ## Target performa (target engineering — BUKAN hasil terukur)
 
 | Parameter | Target awal |

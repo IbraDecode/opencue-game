@@ -1,16 +1,17 @@
 # syntax=docker/dockerfile:1
-# Dockerfile fondasi backend OpenCue (Phase 6).
+# Dockerfile backend OpenCue (Phase 6).
 #
-# Build multi-stage: hanya biner statis hasil kompilasi Go standar
-# yang masuk ke image akhir berbasis distroless/static. Kode saat ini
-# hanya memakai pustaka standar Go (net/http dan encoding/json),
-# tanpa dependensi eksternal.
+# Build multi-stage: hanya biner statis hasil kompilasi Go yang masuk ke
+# image akhir berbasis distroless/static. Dependensi Go hanya dua:
+# github.com/jackc/pgx/v5 (driver PostgreSQL database/sql) dan
+# golang.org/x/crypto/bcrypt; sisanya pustaka standar. go.sum wajib ikut
+# agar build memakai versi yang terkunci persis.
 
 FROM golang:1.22-alpine AS builder
 
 WORKDIR /src
 
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY cmd ./cmd
 COPY internal ./internal
 
