@@ -1,0 +1,297 @@
+// Package store adalah lapisan penyimpanan domain backend OpenCue.
+//
+// Interface Store memisahkan logika domain dari PostgreSQL maupun
+// penyimpanan memori proses: handler hanya berbicara dengan interface
+// ini. Ada dua implementasi:
+//
+//   - MemoryStore: data in-memory per proses (pengembangan/tes tanpa DB).
+//   - PostgresStore: database/sql dengan driver stdlib pgx; semua query
+//     terparameterisasi ($1, $2, ...), tanpa interpolasi string SQL.
+//
+// FinishMatch adalah operasi transaksional pada kedua implementasi:
+// penguncian baris pemain, perubahan rating (khusus ranked, memakai
+// internal/ranking), statistik menang/kalah/seri, baris ranking_history
+// (ranked), dan penyelesaian match terjadi secara atomik, sehingga
+// pemanggilan kedua atas match yang sama selalu ditolak sebagai selesai.
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"opencue/backend/internal/ranking"
+)
+
+// RatingAwal adalah rating pemain baru.
+const RatingAwal = 1000
+
+// Mode permainan yang valid.
+const (
+	ModeRanked = "ranked"
+	ModeCasual = "casual"
+)
+
+// Status match yang valid.
+const (
+	StatusPending  = "pending"
+	StatusFinished = "finished"
+)
+
+// Kesalahan semantik store. Handler memetakan kesalahan ini menjadi
+// status HTTP; kesalahan lain diperlakukan sebagai internal_error.
+var (
+	// ErrNotFound berarti entitas yang diminta tidak ada.
+	ErrNotFound = errors.New("tidak ditemukan")
+	// ErrDuplicateEmail berarti email sudah dipakai pemain lain.
+	ErrDuplicateEmail = errors.New("email sudah digunakan")
+	// ErrDuplicateUsername berarti username sudah dipakai pemain lain.
+	ErrDuplicateUsername = errors.New("username sudah digunakan")
+	// ErrDuplicatePlayer adalah duplikat generik (kendala unik lain).
+	ErrDuplicatePlayer = errors.New("email atau username sudah digunakan")
+	// ErrMatchFinished berarti match sudah selesai dan tidak dapat
+	// dilaporkan hasilnya dua kali.
+	ErrMatchFinished = errors.New("pertandingan sudah selesai")
+	// ErrInvalidWinner berarti winner_id bukan salah satu peserta
+	// (dan bukan 0 untuk seri).
+	ErrInvalidWinner = errors.New("winner harus salah satu peserta atau 0 untuk seri")
+	// ErrNotParticipant berarti pelapor hasil bukan peserta match.
+	ErrNotParticipant = errors.New("pelapor hasil bukan peserta pertandingan")
+	// ErrReportConflict berarti laporan hasil kedua peserta berbeda.
+	ErrReportConflict = errors.New("laporan hasil kedua peserta berbeda")
+)
+
+// Player adalah satu akun pemain. PasswordHash tidak pernah diserialisasi
+// ke JSON (json:"-"). CreatedAt hanya untuk internal/integrasi.
+type Player struct {
+	ID           int64     `json:"id"`
+	Username     string    `json:"username"`
+	Email        string    `json:"email"`
+	DisplayName  string    `json:"display_name"`
+	PasswordHash string    `json:"-"`
+	Rating       int       `json:"rating"`
+	Wins         int       `json:"wins"`
+	Losses       int       `json:"losses"`
+	Draws        int       `json:"draws"`
+	CreatedAt    time.Time `json:"-"`
+}
+
+// Match adalah satu pertandingan. WinnerID nil berarti belum ada pemenang
+// (masih pending) atau hasil seri. ReportedWinnerID/ReportedByID mencatat
+// laporan hasil peserta pertama (konfirmasi dua pihak sebelum Elo
+// diterapkan — lihat ReportResult). EloChanges diisi hanya pada respons
+// FinishMatch untuk mode ranked (peta ID pemain -> delta); pada tempat
+// lain nil sehingga terserialisasi sebagai null sesuai kontrak.
+type Match struct {
+	ID               int64         `json:"id"`
+	Mode             string        `json:"mode"`
+	Player1ID        int64         `json:"player1_id"`
+	Player2ID        int64         `json:"player2_id"`
+	Status           string        `json:"status"`
+	WinnerID         *int64        `json:"winner_id"`
+	ReportedWinnerID *int64        `json:"reported_winner_id"`
+	ReportedByID     *int64        `json:"reported_by_id"`
+	EloChanges       map[int64]int `json:"elo_changes"`
+	CreatedAt        time.Time     `json:"-"`
+	FinishedAt       *time.Time    `json:"-"`
+}
+
+// PublicPlayer adalah tampilan publik pemain tanpa email/kredensial,
+// dipakai untuk profil orang lain dan daftar ranking.
+type PublicPlayer struct {
+	ID          int64  `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	Rating      int    `json:"rating"`
+	Wins        int    `json:"wins"`
+	Losses      int    `json:"losses"`
+	Draws       int    `json:"draws"`
+}
+
+// PublicPlayerFrom memetakan Player penuh menjadi tampilan publiknya.
+func PublicPlayerFrom(p *Player) *PublicPlayer {
+	if p == nil {
+		return nil
+	}
+	return &PublicPlayer{
+		ID: p.ID, Username: p.Username, DisplayName: p.DisplayName,
+		Rating: p.Rating, Wins: p.Wins, Losses: p.Losses, Draws: p.Draws,
+	}
+}
+
+// RankingHistory adalah satu baris perubahan rating ranked satu pemain
+// dalam satu match. Hanya dibuat untuk mode ranked.
+type RankingHistory struct {
+	ID           int64     `json:"id"`
+	MatchID      int64     `json:"match_id"`
+	PlayerID     int64     `json:"player_id"`
+	RatingBefore int       `json:"rating_before"`
+	RatingAfter  int       `json:"rating_after"`
+	Delta        int       `json:"delta"`
+	CreatedAt    time.Time `json:"-"`
+}
+
+// Store adalah kontrak penyimpanan yang dipakai semua domain backend.
+type Store interface {
+	// CreatePlayer menyimpan pemain baru dan mengembalikan salinannya
+	// dengan ID terisi. Rating 0 diisi RatingAwal. Duplikat email atau
+	// username menghasilkan ErrDuplicateEmail/ErrDuplicateUsername.
+	CreatePlayer(ctx context.Context, player *Player) (*Player, error)
+	// GetPlayerByID mengambil pemain berdasarkan ID.
+	GetPlayerByID(ctx context.Context, id int64) (*Player, error)
+	// GetPlayerByEmail mengambil pemain berdasarkan email (persis).
+	GetPlayerByEmail(ctx context.Context, email string) (*Player, error)
+	// UpdateDisplayName mengubah display_name dan mengembalikan pemain baru.
+	UpdateDisplayName(ctx context.Context, id int64, displayName string) (*Player, error)
+	// TopPlayers mengembalikan pemain terurut rating desc, wins desc, id asc.
+	TopPlayers(ctx context.Context, limit int) ([]*Player, error)
+
+	// CreateMatch menyimpan match pending baru.
+	CreateMatch(ctx context.Context, match *Match) (*Match, error)
+	// GetMatch mengambil match berdasarkan ID.
+	GetMatch(ctx context.Context, id int64) (*Match, error)
+	// ListMatchesByPlayer mengembalikan match terbaru dulu (maks. 50)
+	// di mana pemain adalah player1 atau player2.
+	ListMatchesByPlayer(ctx context.Context, playerID int64) ([]*Match, error)
+	// FinishMatch menyelesaikan match secara transaksional.
+	//
+	// winnerID adalah ID pemenang, atau 0 untuk seri (kedua mode boleh).
+	// Ranked: rating kedua pemain diperbarui dengan Elo K=32, statistik
+	// W/L/D diperbarui, dan dua baris ranking_history ditulis; match yang
+	// dikembalikan membawa EloChanges. Casual: hanya statistik W/L/D.
+	// Match yang sudah finished menghasilkan ErrMatchFinished; winner
+	// bukan peserta menghasilkan ErrInvalidWinner.
+	FinishMatch(ctx context.Context, matchID, winnerID int64) (*Match, error)
+	// ReportResult mencatat laporan hasil dari satu peserta. Laporan
+	// pertama hanya disimpan (applied=false, Elo belum berubah);
+	// laporan kedua dari peserta lain dengan winner yang sama
+	// menerapkan penyelesaian persis FinishMatch (applied=true).
+	// Reporter yang sama melaporkan ulang winner yang sama bersifat
+	// idempoten (applied=false); winner berbeda menghasilkan
+	// ErrReportConflict. Reporter bukan peserta menghasilkan
+	// ErrNotParticipant.
+	ReportResult(ctx context.Context, matchID, reporterID, winnerID int64) (*Match, bool, error)
+
+	// InsertRankingHistory menambahkan satu baris riwayat rating.
+	InsertRankingHistory(ctx context.Context, h *RankingHistory) (*RankingHistory, error)
+	// RankingHistoryByPlayer mengembalikan riwayat rating satu pemain,
+	// terbaru dulu.
+	RankingHistoryByPlayer(ctx context.Context, playerID int64) ([]*RankingHistory, error)
+
+	// Ping memeriksa kesehatan penyimpanan (untuk /readyz).
+	Ping(ctx context.Context) error
+	// Close melepaskan sumber daya penyimpanan.
+	Close() error
+}
+
+// copyPlayer membuat salinan pemain agar pemanggil tidak dapat memutasi
+// keadaan internal store melalui pointer yang dikembalikan.
+func copyPlayer(p *Player) *Player {
+	if p == nil {
+		return nil
+	}
+	c := *p
+	return &c
+}
+
+// copyMatch membuat salinan match termasuk WinnerID dan EloChanges.
+func copyMatch(m *Match) *Match {
+	if m == nil {
+		return nil
+	}
+	c := *m
+	if m.WinnerID != nil {
+		w := *m.WinnerID
+		c.WinnerID = &w
+	}
+	if m.FinishedAt != nil {
+		f := *m.FinishedAt
+		c.FinishedAt = &f
+	}
+	if m.ReportedWinnerID != nil {
+		w := *m.ReportedWinnerID
+		c.ReportedWinnerID = &w
+	}
+	if m.ReportedByID != nil {
+		r := *m.ReportedByID
+		c.ReportedByID = &r
+	}
+	if m.EloChanges != nil {
+		c.EloChanges = make(map[int64]int, len(m.EloChanges))
+		for k, v := range m.EloChanges {
+			c.EloChanges[k] = v
+		}
+	}
+	return &c
+}
+
+// copyHistory membuat salinan baris riwayat.
+func copyHistory(h *RankingHistory) *RankingHistory {
+	if h == nil {
+		return nil
+	}
+	c := *h
+	return &c
+}
+
+// hasilPemain adalah keadaan statistik+rating satu pemain setelah hasil
+// suatu match diterapkan. Dipakai bersama oleh MemoryStore dan
+// PostgresStore agar semantik FinishMatch persis sama di keduanya.
+type hasilPemain struct {
+	Rating int
+	Wins   int
+	Losses int
+	Draws  int
+}
+
+// hitungHasil menerapkan satu hasil match ke kedua pemain.
+// score1: 1 bila player1 menang, 0 bila kalah, 0.5 bila seri.
+// eloChanges hanya terisi (non-nil) untuk mode ranked.
+func hitungHasil(p1, p2 *Player, mode string, winnerID int64) (h1, h2 hasilPemain, eloChanges map[int64]int) {
+	h1 = hasilPemain{Rating: p1.Rating, Wins: p1.Wins, Losses: p1.Losses, Draws: p1.Draws}
+	h2 = hasilPemain{Rating: p2.Rating, Wins: p2.Wins, Losses: p2.Losses, Draws: p2.Draws}
+
+	var score1 float64
+	switch winnerID {
+	case 0:
+		score1 = 0.5
+		h1.Draws++
+		h2.Draws++
+	case p1.ID:
+		score1 = 1
+		h1.Wins++
+		h2.Losses++
+	default: // winnerID == p2.ID, sudah divalidasi pemanggil
+		score1 = 0
+		h2.Wins++
+		h1.Losses++
+	}
+
+	if mode == ModeRanked {
+		d1, d2 := ranking.Deltas(p1.Rating, p2.Rating, score1)
+		h1.Rating += d1
+		h2.Rating += d2
+		eloChanges = map[int64]int{p1.ID: d1, p2.ID: d2}
+	}
+	return h1, h2, eloChanges
+}
+
+// validasiWinner memastikan winnerID adalah 0 (seri) atau salah satu peserta.
+func validasiWinner(m *Match, winnerID int64) error {
+	if winnerID == 0 || winnerID == m.Player1ID || winnerID == m.Player2ID {
+		return nil
+	}
+	return ErrInvalidWinner
+}
+
+// clampLimit membatasi n ke rentang 1..50 (default 10 bila di luar rentang
+// tidak valid berupa 0/negatif ditangani pemanggil).
+func clampLimit(n int) int {
+	if n < 1 {
+		return 10
+	}
+	if n > 50 {
+		return 50
+	}
+	return n
+}

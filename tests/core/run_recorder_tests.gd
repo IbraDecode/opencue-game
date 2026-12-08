@@ -1,0 +1,287 @@
+extends SceneTree
+## Suite pengujian MatchRecorder (replay JSON satu pertandingan, ADR 0002).
+## Jalankan lewat tools/run-recorder-tests.sh. Exit 0 bila semua lulus.
+##
+## Kasus:
+## 1. Rekam pertandingan mini deterministik: break tetap (arah +x,
+##    speed 6, offset nol), lalu tembakan lanjutan deterministik
+##    lewat submit_and_record saja (tanpa penempatan bola apa pun).
+##    Urutan submit sukses yang tercatat harus >= 2. to_json() lalu
+##    replay() harus ok dan final_state-nya sama persis sebagai
+##    Dictionary dengan snapshot_state_data() sesi asal.
+## 2. Rekaman kosong tanpa tembakan: replay ok, final == initial.
+## 3. Korupsi satu angka speed pada JSON rekaman: replay ok == false
+##    dengan alasan (bukan crash).
+## 4. JSON rusak total: replay ok == false dengan alasan parse.
+##
+## Penyesuaian deterministik tembakan lanjutan (kasus 1): setelah
+## break, tembakan kedua yang dicoba pertama adalah RIGHT speed 3
+## offset nol — pasangan yang sama terbukti diterima pada suite
+## MatchSession (_test_determinism di run_match_session_tests.gd).
+## Bila tembakan lanjutan ditolak sesi (mis. ball-in-hand pending
+## dari hasil tembakan sebelumnya menolak semua submit sampai bola
+## cue ditempatkan, dan recorder memang tidak menempatkan bola),
+## kandidat tetap berikutnya dalam daftar tetap dicoba berurutan;
+## penolakan submit_shot tidak me-mutasi sesi dan tidak dicatat
+## recorder, sehingga pilihan yang pertama diterima tetap
+## deterministik pada build yang sama dan replay memakai
+## canonical_shot tercatat, bukan kandidat yang dicoba.
+
+var _pass: int = 0
+var _fail: int = 0
+
+
+func _init() -> void:
+	print("=== Suite recorder replay OpenCue (MatchRecorder) ===")
+	_test_record_and_replay()
+	_test_empty_recording()
+	_test_corrupted_speed()
+	_test_broken_json()
+	print("=== Hasil: %d lulus, %d gagal ===" % [_pass, _fail])
+	quit(1 if _fail > 0 else 0)
+
+
+func _check(name: String, ok: bool, detail: String = "") -> void:
+	if ok:
+		_pass += 1
+		print("LULUS: " + name)
+	else:
+		_fail += 1
+		print("GAGAL: " + name + (" | " + detail if detail != "" else ""))
+
+
+## Coba kandidat tembakan tetap berurutan lewat recorder sampai satu
+## diterima. Mengembalikan true bila ada kandidat yang diterima.
+## Kandidat yang ditolak tidak tercatat dan tidak me-mutasi sesi.
+func _submit_first_accepted(recorder: MatchRecorder, candidates: Array) -> bool:
+	for params_variant in candidates:
+		var params: Dictionary = params_variant
+		var res := recorder.submit_and_record(params)
+		if bool(res.get("ok", false)):
+			return true
+	return false
+
+
+## Rekaman JSON pertandingan mini (break + tembakan kedua yang
+## diketahui sah) untuk kasus korupsi. Mengembalikan "" bila setup
+## gagal; pemeriksaan pemanggil akan gagal secara eksplisit.
+func _make_small_recording_json() -> String:
+	var session := MatchSession.new()
+	session.reset_match()
+	var recorder := MatchRecorder.new()
+	recorder.begin(session)
+	var first := recorder.submit_and_record({
+		"direction": Vector2.RIGHT,
+		"speed": 6.0,
+		"strike_offset": Vector2.ZERO,
+	})
+	if not bool(first.get("ok", false)):
+		return ""
+	var second_ok := _submit_first_accepted(recorder, [
+		{
+			"direction": Vector2.RIGHT, "speed": 3.0,
+			"strike_offset": Vector2.ZERO,
+		},
+	])
+	if not second_ok:
+		return ""
+	return recorder.to_json()
+
+
+## Nama kunci utama pertama yang berbeda antara dua Dictionary state
+## (diagnostik tes saja), atau "" bila sama persis per kunci utama.
+func _first_differing_key(expected: Dictionary, actual: Dictionary) -> String:
+	for key_variant in expected.keys():
+		var key := str(key_variant)
+		if not actual.has(key_variant) or actual[key_variant] != expected[key_variant]:
+			return key
+	for key_variant in actual.keys():
+		if not expected.has(key_variant):
+			return str(key_variant)
+	return ""
+
+
+## 1. Rekam pertandingan mini deterministik lalu replay.
+func _test_record_and_replay() -> void:
+	var session := MatchSession.new()
+	# Kontrak recorder: pemanggil me-reset sesi lebih dulu, baru begin().
+	session.reset_match()
+	var recorder := MatchRecorder.new()
+	recorder.begin(session)
+
+	var successes := 0
+	var attempts := 0
+
+	# Tembakan 1: break tetap, tengah, speed 6.
+	attempts += 1
+	var first := recorder.submit_and_record({
+		"direction": Vector2.RIGHT,
+		"speed": 6.0,
+		"strike_offset": Vector2.ZERO,
+	})
+	if bool(first.get("ok", false)):
+		successes += 1
+
+	# Tembakan 2: kandidat pertama adalah tembakan kedua tetap yang
+	# terbukti sah di suite sesi (RIGHT speed 3 offset nol).
+	attempts += 1
+	if _submit_first_accepted(recorder, [
+		{
+			"direction": Vector2.RIGHT, "speed": 3.0,
+			"strike_offset": Vector2.ZERO,
+		},
+		{
+			"direction": Vector2(0.25, 1.0), "speed": 2.0,
+			"strike_offset": Vector2(0.2, 0.0),
+		},
+		{
+			"direction": Vector2.LEFT, "speed": 2.0,
+			"strike_offset": Vector2.ZERO,
+		},
+	]):
+		successes += 1
+
+	# Tembakan 3: kandidat tetap beragam arah/speed/offset. Bila sesi
+	# menolak semua kandidat (mis. ball-in-hand pending yang tidak
+	# dilayani recorder), tidak ada yang dicatat dan syarat
+	# "tercatat >= 2" tetap dipenuhi dua tembakan sebelumnya.
+	attempts += 1
+	if _submit_first_accepted(recorder, [
+		{
+			"direction": Vector2(0.25, 1.0), "speed": 2.0,
+			"strike_offset": Vector2(0.2, 0.0),
+		},
+		{
+			"direction": Vector2(-0.5, -1.0), "speed": 2.5,
+			"strike_offset": Vector2(0.0, 0.3),
+		},
+		{
+			"direction": Vector2.DOWN, "speed": 1.5,
+			"strike_offset": Vector2(-0.3, 0.2),
+		},
+		{
+			"direction": Vector2.RIGHT, "speed": 1.5,
+			"strike_offset": Vector2(0.0, -0.4),
+		},
+	]):
+		successes += 1
+
+	var replay_json := recorder.to_json()
+	var parsed: Variant = JSON.parse_string(replay_json)
+	var shape_ok := parsed is Dictionary
+	var recorded_shots: Array = []
+	var first_shot: Dictionary = {}
+	var config_ok := false
+	if shape_ok:
+		var record: Dictionary = parsed
+		var initial_config := int(
+			(record.get("initial_state", {}) as Dictionary)
+				.get("config_version", -2))
+		config_ok = int(record.get("config_version", -1)) \
+				== MatchSession.CONFIG_VERSION \
+			and initial_config == MatchSession.CONFIG_VERSION
+		var shots_value: Variant = record.get("shots", null)
+		if shots_value is Array:
+			recorded_shots = shots_value
+		var first_value: Variant = \
+			recorded_shots[0] if recorded_shots.size() > 0 else null
+		if first_value is Dictionary:
+			first_shot = first_value
+		shape_ok = str(record.get("format", "")) == "opencue-replay" \
+			and int(record.get("version", -1)) == 1 \
+			and record.has("initial_state") and record.has("final_state") \
+			and first_shot.keys().size() == 3 \
+			and first_shot.has("direction") and first_shot.has("speed") \
+			and first_shot.has("strike_offset") \
+			and float(first_shot.get("speed", -1.0)) == 6.0
+	var canonical_ok := false
+	if first_shot.has("direction") and first_shot.has("strike_offset"):
+		var dir_arr: Array = first_shot["direction"]
+		var off_arr: Array = first_shot["strike_offset"]
+		canonical_ok = dir_arr.size() == 2 and off_arr.size() == 2 \
+			and float(dir_arr[0]) == 1.0 and float(dir_arr[1]) == 0.0 \
+			and float(off_arr[0]) == 0.0 and float(off_arr[1]) == 0.0
+
+	var replay_result := MatchRecorder.replay(replay_json)
+	var replay_ok := bool(replay_result.get("ok", false))
+	var replay_final: Dictionary = replay_result.get("final_state", {})
+	var origin_final: Dictionary = session.snapshot_state_data()
+	var differing := _first_differing_key(origin_final, replay_final)
+
+	_check("1 recorder: >=2 submit sukses tercatat sebagai canonical_shot, replay ok dan final_state sama persis Dictionary dengan sesi asal",
+		attempts == 3 and successes >= 2
+			and recorded_shots.size() == successes
+			and shape_ok and config_ok and canonical_ok
+			and replay_ok and str(replay_result.get("reason", "")) != ""
+			and replay_final == origin_final and differing == "",
+		"successes=%d recorded=%d shape=%s config=%s canonical=%s replay_ok=%s reason=%s beda_kunci=%s"
+			% [successes, recorded_shots.size(), str(shape_ok),
+				str(config_ok), str(canonical_ok), str(replay_ok),
+				str(replay_result.get("reason", replay_result.get("error", ""))),
+				differing])
+
+
+## 2. Rekaman kosong: tanpa tembakan, replay ok dan final == initial.
+func _test_empty_recording() -> void:
+	var session := MatchSession.new()
+	session.reset_match()
+	var recorder := MatchRecorder.new()
+	recorder.begin(session)
+	var initial_expected: Dictionary = session.snapshot_state_data()
+
+	var replay_json := recorder.to_json()
+	var parsed: Variant = JSON.parse_string(replay_json)
+	var shots_empty := false
+	if parsed is Dictionary:
+		var shots_value: Variant = (parsed as Dictionary).get("shots", null)
+		shots_empty = shots_value is Array and (shots_value as Array).is_empty()
+
+	var replay_result := MatchRecorder.replay(replay_json)
+	var replay_final: Dictionary = replay_result.get("final_state", {})
+	_check("2 recorder kosong: replay ok, shots kosong, final_state sama dengan initial_state sesi",
+		shots_empty and bool(replay_result.get("ok", false))
+			and replay_final == initial_expected,
+		"shots_empty=%s ok=%s reason=%s beda_kunci=%s"
+			% [str(shots_empty), str(replay_result.get("ok", false)),
+				str(replay_result.get("reason", "")),
+				_first_differing_key(initial_expected, replay_final)])
+
+
+## 3. Korupsi satu angka speed: replay harus ok == false ber-alasan.
+func _test_corrupted_speed() -> void:
+	var replay_json := _make_small_recording_json()
+	var parsed: Variant = JSON.parse_string(replay_json) \
+		if replay_json != "" else null
+	var corrupted_ok_setup := parsed is Dictionary
+	var corrupted_json := ""
+	if corrupted_ok_setup:
+		var record: Dictionary = parsed
+		var shots: Array = record.get("shots", [])
+		if shots.size() > 0 and shots[0] is Dictionary:
+			var first_shot: Dictionary = shots[0]
+			# Ubah deterministik speed tembakan pertama 6,0 -> 7,0;
+			# tetap dalam batas sah, jadi replay berjalan tetapi
+			# hasil akhir tidak boleh sama dengan rekaman asal.
+			first_shot["speed"] = float(first_shot.get("speed", 6.0)) + 1.0
+			corrupted_json = JSON.stringify(record)
+		else:
+			corrupted_ok_setup = false
+
+	var result := MatchRecorder.replay(corrupted_json) \
+		if corrupted_json != "" else {"ok": true, "reason": "setup korupsi gagal"}
+	_check("3 recorder korup: satu speed diubah -> replay ok=false dengan alasan (bukan crash)",
+		corrupted_ok_setup and corrupted_json != ""
+			and not bool(result.get("ok", true))
+			and str(result.get("reason", "")) != "",
+		"setup=%s result=%s" % [str(corrupted_ok_setup), str(result)])
+
+
+## 4. JSON rusak total: replay ok == false dengan alasan parse.
+func _test_broken_json() -> void:
+	var result := MatchRecorder.replay("{ini bukan json sama sekali")
+	_check("4 recorder JSON rusak total: replay ok=false dengan alasan parse dan final_state Dictionary kosong",
+		not bool(result.get("ok", true))
+			and str(result.get("reason", "")).to_lower().contains("parse")
+			and str(result.get("error", "")).to_lower().contains("parse")
+			and result.get("final_state", null) is Dictionary,
+		"result=%s" % str(result))

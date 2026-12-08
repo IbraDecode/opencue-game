@@ -92,6 +92,15 @@ wajib=(
   "tools/run-lobby-tests.sh"
   "tools/run-loopback-test.sh"
   "tools/run-serialization-tests.sh"
+  "backend/go.sum"
+  "game/backend/backend_client.gd"
+  "game/core/match_recorder.gd"
+  "tests/backend/probe_backend_client.gd"
+  "tests/backend/probe_backend_client.tscn"
+  "tests/core/run_recorder_tests.gd"
+  "tools/run-recorder-tests.sh"
+  "tools/run-backend-integration-test.sh"
+  "docs/12-DATABASE.md"
 )
 
 for f in "${wajib[@]}"; do
