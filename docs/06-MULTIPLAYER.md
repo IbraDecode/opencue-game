@@ -23,20 +23,27 @@ permainan lokal abadi.
   env `OPENCUE_PORT` (default 7000), lobby 2 pemain, dan jalur
   tembakan server-authoritative: klien mengirim parameter tembakan,
   sesi server memvalidasi dan mensimulasikannya, lalu snapshot
-  otoritatif (JSON dari sesi server) disiarkan ke klien. Klien tidak
+  otoritatif (JSON dari sesi server; bentuk lengkapnya snapshot state
+  v2 pada bagian di bawah) disiarkan ke klien. Klien tidak
   mensimulasikan hasil pertandingan. Dokumen ini **tidak** mengklaim
   hasil uji lulus — pemimpin tim yang menyatakan verifikasinya.
   Cakupannya loopback/LAN saja, bukan multiplayer internet.
+- **Sudah dibangun sprint ini (prototype loopback):** reconnect token
+  per slot dan snapshot state v2 (lihat bagian "Snapshot state v2 dan
+  reconnect (prototype)"). Reconnect ini **bukan** resume pertandingan
+  yang sama: sesi di-reset saat lawan putus, dan token hanya memicu
+  pengiriman state terkini ke klien yang menyajikannya (penugasan
+  slot mengikuti urutan connect, bukan token).
 - **Belum ada:** lobby publik, matchmaking, dan ranking backend,
-  reconnect, spectator, multiplayer internet-ready (prototype ini
+  spectator/late-join penuh, multiplayer internet-ready (prototype ini
   loopback/LAN saja), serta enkripsi dan autentikasi. Dengan kata
   lain, prototype loopback ini bukan berarti Phase 5 selesai dan
   bukan berarti pertandingan online publik sudah dapat dimainkan.
-- **Parsial:** `config_version` sudah ada untuk menandai konfigurasi
-  pertandingan/replay, tetapi kuantisasi parameter tembakan ke grid
-  tetap **belum** dikerjakan (lihat ADR 0002). Penolakan parameter
-  di luar batas tetap berlaku pada jalur sesi, tanpa mengklaim grid
-  kuantisasi sudah terpasang.
+- **Sudah dikerjakan pada jalur sesi:** `config_version` untuk
+  menandai konfigurasi pertandingan/replay, dan kuantisasi parameter
+  tembakan ke grid tetap (lihat ADR 0002 dan bagian snapshot v2 di
+  bawah). Penolakan parameter di luar batas tetap berlaku: parameter
+  yang tidak sah ditolak, bukan di-clamp diam-diam.
 - **Jalur animasi lokal (`step_frame`):** dipakai playable untuk
   menampilkan gerak bola per frame pada permainan lokal. Ini jalur
   visual lokal dan **tidak kompetitif**: hasil pertandingan online
@@ -70,6 +77,94 @@ Dengan pola ini, pemain tidak bisa begitu saja mengirim hasil
 pertandingan yang diinginkannya. Replay deterministik (dibangun dari
 data tembakan + state simulasi) menjadi penguat anti-cheat sekaligus
 fitur analisis.
+
+## Snapshot state v2 dan reconnect (prototype)
+
+**Status: prototype loopback yang dibangun sprint ini.** Bagian ini
+tidak menyatakan hasil uji lulus — verifikasi dinyatakan oleh
+pemimpin tim. Cakupannya tetap loopback/LAN, bukan multiplayer
+internet.
+
+### Isi snapshot state v2
+
+Snapshot state v2 adalah paket data siap-JSON dari sesi server
+(melalui `snapshot_state_data()`) yang membawa, dalam satu paket:
+
+- **`balls`** — keadaan semua bola, dengan bentuk per bola yang sama
+  seperti snapshot bola yang sudah ada (`id`, posisi, kecepatan,
+  spin, `active`, `pocketed`).
+- **Keadaan kompetisi lengkap** dari rules/sesi server — antara lain
+  giliran pemain aktif, penugasan grup pemain, bola-bola yang sudah
+  masuk, status selesai dan pemenang, serta flag sesi seperti break
+  berikutnya dan ball-in-hand yang masih tertunda. Dengan paket ini
+  klien yang terhubung sebagai pemain slot dapat menyelaraskan
+  tampilannya ke keadaan otoritatif server tanpa mensimulasikan
+  hasil pertandingan.
+- **`config_version`** — versi konfigurasi pertandingan yang dibekukan
+  sesi, agar penerima dapat mendeteksi ketidaksesuaian konfigurasi.
+- **`shot_index`** — penanda urutan tembakan dalam pertandingan yang
+  sedang berjalan.
+
+Paket ini melengkapi snapshot bola sebelumnya; ia adalah bentuk yang
+dikirim server ke klien pemain pada jalur loopback. Peran
+spectator/late-join penuh yang memakainya sebagai pihak ketiga
+**belum** ada (lihat daftar gerbang di bawah).
+
+### Kuantisasi parameter tembakan dan `canonical_shot`
+
+Parameter tembakan yang diterima pada jalur kanonik kini dikuantisasi
+ke grid tetap sebelum dipakai simulasi server:
+
+- `direction` ke grid 1e-4,
+- `speed` dan `strike_offset` ke grid 0,01.
+
+Validasi batas tidak berubah: parameter di luar batas tetap
+**ditolak**, bukan di-clamp diam-diam (ADR 0002). Hasil tembakan yang
+diterima memuat `canonical_shot` — parameter terkuantisasi yang
+benar-benar dipakai simulasi server — sehingga record replay/server
+berangkat dari nilai kanonik yang sama, bukan dari representasi float
+mentah yang dikirim klien. Dengan masuknya kuantisasi ini, kuantisasi
+**tidak lagi** menjadi gerbang tersisa (daftar di bawah tidak lagi
+menyebutnya sebagai belum dikerjakan).
+
+### Token reconnect per slot (semantik prototype)
+
+- Server menerbitkan token reconnect **per slot** pemain. Klien
+  menyimpan token slotnya secara lokal di `user://` pada mesinnya
+  sendiri; token ini bukan kredensial akun/backend.
+- Bila klien yang sama bergabung lagi, ia menyajikan token tersebut
+  dan server mengirimkan snapshot state v2 terkini kepadanya.
+  Catatan jujur: penugasan slot terjadi saat connect (urutan datang
+  pertama), bukan karena token — token di sini hanya pemicu resync
+  dan penanda reservasi prototype, bukan kontrol akses (formatnya
+  dapat ditebak; aman hanya untuk loopback tepercaya).
+- **Semantik prototype — bukan resume pertandingan yang sama:**
+  apabila seorang pemain putus di tengah pertandingan, sesi server
+  di-reset. Token yang kembali karena itu menerima state terkini dari
+  sesi yang sudah di-reset itu (keadaan pertandingan baru), bukan
+  kelanjutan posisi bola dan progres kompetisi sebelum putus. Jangan
+  membaca reconnect prototype ini sebagai jaminan *match resume*.
+- Token loopback ini juga bukan autentikasi internet: ia hanya
+  mengikat klaim ulang slot pada proses server loopback yang sama.
+
+### Gerbang internet-facing yang masih tersisa setelah sprint ini
+
+1. **Snapshot kompetisi untuk penonton/late-join penuh** — snapshot
+   state v2 sudah melengkapi paket untuk dua pemain slot, tetapi
+   peran spectator dan late-join ke pertandingan yang sedang berjalan
+   sebagai pihak ketiga belum diimplementasikan.
+2. **Enkripsi dan autentikasi** — belum ada. Token reconnect loopback
+   di atas tidak menggantikan autentikasi akun maupun enkripsi
+   transport untuk jalur internet.
+3. **Isolation per-pertandingan** — server loopback masih memakai satu
+   `MatchSession` global untuk satu pertandingan; pemisahan banyak
+   pertandingan/ruangan yang terisolasi satu sama lain belum ada.
+4. **Lobby publik, matchmaking, dan ranking backend** — belum ada;
+   prototype ini tetap dua pemain pada satu server loopback/LAN.
+
+Kuantisasi parameter tembakan sengaja tidak masuk daftar di atas:
+pekerjaan itu sudah masuk pada sprint ini (lihat subbagian
+kuantisasi).
 
 ## Dua sistem progres yang berbeda
 
