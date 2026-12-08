@@ -664,13 +664,19 @@ paths:
         (integer >= 1), dan replay_signature (HMAC-SHA256 hex 64 dengan
         kunci byte GODOT_SERVER_TOKEN atas pesan
         "<matchID>|<winnerID>|<replayHash>|<configVersion>"; format
-        salah 400, tanda tangan salah 401). Body juga boleh memuat
-        replay_json opsional (string, kosong berarti tidak disimpan;
-        maksimum 1.000.000 karakter, lebih dari itu 400 dengan pesan
-        "replay_json melebihi batas ukuran."). replay_json tidak ikut
-        dalam pesan HMAC (verifikasi HMAC tidak berubah) dan backend
-        tidak memverifikasi isinya terhadap replay_hash — isinya hanya
-        disimpan apa adanya. Hasil diterapkan langsung
+        salah 400, tanda tangan salah 401). Body juga wajib memuat
+        replay_json (string non-kosong; maksimum 1.000.000 karakter,
+        lebih dari itu 400 dengan pesan "replay_json melebihi batas
+        ukuran."). replay_json tidak ikut dalam pesan HMAC
+        (verifikasi HMAC tidak berubah); sesudah HMAC lolos backend
+        memeriksa bahwa SHA-256 atas string replay_json persis sama
+        dengan replay_hash — replay_json kosong ditolak 400 dengan
+        pesan "replay_json wajib disertakan untuk hasil
+        dedicated_server." dan isi yang tidak cocok dengan hashnya
+        ditolak 400 dengan pesan "replay_hash tidak cocok dengan isi
+        replay_json.". Backend tetap tidak memutar ulang replay —
+        hanya mengikat hash ke isi itu, lalu menyimpannya apa adanya.
+        Hasil diterapkan langsung
         (result_source dedicated_server, replay_hash, replay_signature,
         config_version, dan replay_json tersimpan dalam satu transaksi)
         melewati konfirmasi dua pihak. replay_json dan config_version
@@ -1078,7 +1084,7 @@ components:
           example: removed
     InternalMatchResultRequest:
       type: object
-      required: [winner_id, replay_hash, config_version, replay_signature]
+      required: [winner_id, replay_hash, config_version, replay_signature, replay_json]
       properties:
         winner_id:
           type: integer
@@ -1121,13 +1127,19 @@ components:
           type: string
           maxLength: 1000000
           description: >-
-            Opsional isi replay dari dedicated server Godot; hilang atau
-            kosong disimpan sebagai NULL. Maksimum 1.000.000 karakter;
-            lebih dari itu ditolak 400 dengan pesan "replay_json
-            melebihi batas ukuran.". Tidak ikut dalam pesan HMAC
-            replay_signature dan tidak diverifikasi backend terhadap
-            replay_hash — hanya disimpan apa adanya dalam transaksi
-            penyelesaian yang sama, lalu dapat dibaca lewat GET
+            Wajib isi replay dari dedicated server Godot (string
+            non-kosong); hilang atau kosong ditolak 400 dengan pesan
+            "replay_json wajib disertakan untuk hasil
+            dedicated_server.". SHA-256 hex atas string replay_json
+            persis apa adanya wajib sama dengan replay_hash yang
+            ditandatangani — tidak cocok ditolak 400 dengan pesan
+            "replay_hash tidak cocok dengan isi replay_json.".
+            Maksimum 1.000.000 karakter; lebih dari itu ditolak 400
+            dengan pesan "replay_json melebihi batas ukuran.".
+            Tidak ikut dalam pesan HMAC replay_signature; backend
+            hanya mengikat hash ke isi itu (tanpa memutar ulang
+            replay), lalu menyimpannya apa adanya dalam transaksi
+            penyelesaian yang sama, dan dapat dibaca lewat GET
             /internal/matches/{id}/replay. Tidak pernah muncul pada
             respons Match biasa.
           example: '{"config_version":2,"actions":[]}'

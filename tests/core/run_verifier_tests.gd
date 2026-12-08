@@ -10,6 +10,11 @@ extends SceneTree
 ##   winner              = final_state["winner"] level atas snapshot
 ##       sesi (0 belum selesai, 1/2 pemenang game-over). Verifier
 ##       bukti menolak winner 0.
+##   backend_winner_id   = domain winner untuk tanda tangan bila
+##       pemanggil meneruskannya (> 0): ID pemain backend yang
+##       diverifikasi server backend, BUKAN slot sesi 1/2. Bila 0,
+##       verifier memakai winner slot final_state sebagai fallback
+##       kompatibilitas lokal. Kasus 6-8 mengunci semantik ini.
 ## SHA-256/HMAC dihitung langsung di tes (HashingContext dan
 ## Crypto.hmac_digest, pola suite run_signature_tests.gd) tanpa
 ## memanggil kode produksi penanda tangan untuk nilai harapannya.
@@ -55,9 +60,22 @@ extends SceneTree
 ##    ok=false dengan alasan belum game over, baik tanpa
 ##    expected_signature maupun dengan signature manual winner 0
 ##    yang benar untuk hashnya.
+## 6. Winner backend: fixture game-over yang sama (slot final_state
+##    = 1) diverifikasi dengan backend_winner_id=1042 dan signature
+##    yang dihitung tes memakai 1042 -> ok=true,
+##    backend_winner_id=1042, slot_winner_id=1, dan
+##    signature_expected sama dengan signature backend itu.
+## 7. Signature slot (1) tetapi diverifikasi dengan
+##    backend_winner_id=1042 -> ok=false tanda tangan tidak cocok.
+## 8. backend_winner_id=0 (fallback lama) dengan signature slot ->
+##    tetap ok; perilaku fallback dikunci eksplisit di sini.
 
 const KEY_UJI: String = "kunci-uji-loopback"
 const MATCH_ID_UJI: int = 7
+## ID pemain backend uji untuk kasus 6-8: sengaja jauh dari slot
+## sesi 1/2 agar tertukarnya domain winner backend dengan slot
+## langsung terlihat sebagai signature yang berbeda.
+const BACKEND_WINNER_ID_UJI: int = 1042
 
 var _pass: int = 0
 var _fail: int = 0
@@ -72,6 +90,9 @@ func _init() -> void:
 	_test_corrupted_speed(penutup)
 	_test_v1_rejected(penutup)
 	_test_not_gameover(break_saja)
+	_test_backend_winner_success(penutup)
+	_test_backend_winner_rejects_slot_signature(penutup)
+	_test_backend_winner_fallback_zero(penutup)
 	print("=== Hasil: %d lulus, %d gagal ===" % [_pass, _fail])
 	quit(1 if _fail > 0 else 0)
 
@@ -427,3 +448,93 @@ func _test_not_gameover(fixture: Dictionary) -> void:
 			and str(result_dengan_sig.get("signature_expected", "")) == sig_winner0,
 		"replay_ok=%s tanpa=%s dengan=%s"
 			% [str(bool(replay_mentah.get("ok", false))), str(result_tanpa_sig), str(result_dengan_sig)])
+
+
+## 6. Winner backend: fixture game-over yang sama dengan kasus
+## sukses lama (winner slot final_state = 1) diverifikasi dengan
+## backend_winner_id=1042 dan expected_signature yang dihitung tes
+## memakai 1042 (bukan 1) -> ok=true. Ini membuktikan verifier kini
+## memakai domain winner backend (yang diverifikasi server backend)
+## untuk tuple tanda tangan, bukan slot sesi.
+func _test_backend_winner_success(fixture: Dictionary) -> void:
+	var json := str(fixture.get("json", ""))
+	var slot_winner := int(fixture.get("winner", -1))
+	var config_version := int(fixture.get("config_version", -1))
+	var manual_hash := _sha256_hex(json)
+	var sig_backend := _sign(
+		KEY_UJI, MATCH_ID_UJI, BACKEND_WINNER_ID_UJI, manual_hash, config_version)
+	var sig_slot := _sign(
+		KEY_UJI, MATCH_ID_UJI, slot_winner, manual_hash, config_version)
+	var result := MatchRecorder.verify_replay_text(
+		json, MATCH_ID_UJI, KEY_UJI, sig_backend, BACKEND_WINNER_ID_UJI)
+	_check("6 verifier winner backend: fixture yang sama (slot=1) dengan backend_winner_id=1042 dan signature berlabel 1042 -> ok=true, backend_winner_id=1042, slot_winner_id=1, signature_expected=signature backend",
+		bool(fixture.get("ok", false)) and json != ""
+			and slot_winner == 1
+			and manual_hash != ""
+			and sig_backend != "" and sig_backend != sig_slot
+			and bool(result.get("ok", false))
+			and int(result.get("backend_winner_id", -1)) == BACKEND_WINNER_ID_UJI
+			and int(result.get("slot_winner_id", -1)) == 1
+			and int(result.get("winner_id", -1)) == 1
+			and str(result.get("signature_expected", "")) == sig_backend
+			and str(result.get("replay_hash", "")) == manual_hash,
+		"sig_backend=%s sig_slot=%s result=%s"
+			% [sig_backend, sig_slot, str(result)])
+
+
+## 7. Signature yang dihitung dengan winner slot (1) tetapi
+## diverifikasi dengan backend_winner_id=1042 -> ok=false tanda
+## tangan tidak cocok; signature_expected verifier tetap milik
+## domain backend.
+func _test_backend_winner_rejects_slot_signature(fixture: Dictionary) -> void:
+	var json := str(fixture.get("json", ""))
+	var slot_winner := int(fixture.get("winner", -1))
+	var config_version := int(fixture.get("config_version", -1))
+	var manual_hash := _sha256_hex(json)
+	var sig_backend := _sign(
+		KEY_UJI, MATCH_ID_UJI, BACKEND_WINNER_ID_UJI, manual_hash, config_version)
+	var sig_slot := _sign(
+		KEY_UJI, MATCH_ID_UJI, slot_winner, manual_hash, config_version)
+	var result := MatchRecorder.verify_replay_text(
+		json, MATCH_ID_UJI, KEY_UJI, sig_slot, BACKEND_WINNER_ID_UJI)
+	var reason := str(result.get("reason", "")).to_lower()
+	_check("7 verifier winner backend menolak signature slot: signature berlabel slot 1 diverifikasi dengan backend_winner_id=1042 -> ok=false tanda tangan tidak cocok",
+		bool(fixture.get("ok", false)) and json != ""
+			and slot_winner == 1
+			and sig_slot != "" and sig_backend != ""
+			and sig_slot != sig_backend
+			and not bool(result.get("ok", true))
+			and reason.contains("tanda tangan")
+			and reason.contains("tidak cocok")
+			and str(result.get("signature_expected", "")) == sig_backend
+			and str(result.get("replay_hash", "")) == manual_hash
+			and int(result.get("winner_id", -1)) == 1,
+		"sig_slot=%s sig_backend=%s result=%s"
+			% [sig_slot, sig_backend, str(result)])
+
+
+## 8. Fallback lama dikunci eksplisit: backend_winner_id=0 dengan
+## signature slot -> tetap ok (kompatibilitas lokal), dan pada
+## hasil sukses backend_winner_id efektifnya adalah slot itu
+## sendiri (1), slot_winner_id=1. Bila perilaku fallback ini
+## berubah diam-diam, kasus ini yang harus gagal lebih dulu.
+func _test_backend_winner_fallback_zero(fixture: Dictionary) -> void:
+	var json := str(fixture.get("json", ""))
+	var slot_winner := int(fixture.get("winner", -1))
+	var config_version := int(fixture.get("config_version", -1))
+	var manual_hash := _sha256_hex(json)
+	var sig_slot := _sign(
+		KEY_UJI, MATCH_ID_UJI, slot_winner, manual_hash, config_version)
+	var result := MatchRecorder.verify_replay_text(
+		json, MATCH_ID_UJI, KEY_UJI, sig_slot, 0)
+	_check("8 verifier fallback backend_winner_id=0: signature slot tetap ok (kompatibilitas lokal), backend_winner_id efektif=slot=1 dan slot_winner_id=1",
+		bool(fixture.get("ok", false)) and json != ""
+			and slot_winner == 1
+			and manual_hash != "" and sig_slot != ""
+			and bool(result.get("ok", false))
+			and int(result.get("backend_winner_id", -1)) == slot_winner
+			and int(result.get("slot_winner_id", -1)) == 1
+			and int(result.get("winner_id", -1)) == 1
+			and str(result.get("signature_expected", "")) == sig_slot
+			and str(result.get("replay_hash", "")) == manual_hash,
+		"sig_slot=%s result=%s" % [sig_slot, str(result)])

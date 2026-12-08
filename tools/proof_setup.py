@@ -39,6 +39,18 @@
 #   - Ekstraksi field toleran beberapa ejaan backend (join_token,
 #     join_token_a/b, *_join_token, join_tokens{...}); match_id dan
 #     player1/player2 tetap wajib terbaca dan konsisten.
+#
+# Subcommand `match-result` (dipakai tools/run-orchestrated-match-test.sh):
+#   - token autentikasi pemain A dibaca SENDIRI oleh skrip ini dari
+#     berkas token sementara yang sama (bukan argumen CLI/env), lalu
+#     GET /api/v1/players/{player_a_id}/matches; dari daftar itu dicari
+#     match_id yang diminta.
+#   - stdout HANYA satu baris JSON {match_id, player_a_id, status,
+#     winner_id, replay_hash, result_source} untuk dibaca runner;
+#     winner_id/replay_hash boleh null pada match yang belum selesai
+#     (penilaian akhir urusan runner). Diagnostik stderr hanya
+#     menyebut status, winner_id, dan prefiks hash — token dan hash
+#     penuh tidak pernah dicetak skrip ini.
 import argparse
 import json
 import os
@@ -400,6 +412,98 @@ def cmd_assignment(args, sisi):
     return 0
 
 
+def cmd_match_result(args):
+    """Baca hasil satu match dari GET /players/{A}/matches (token A).
+
+    Token autentikasi A dibaca sendiri dari berkas token sementara,
+    tidak pernah lewat argumen CLI/env dan tidak pernah dicetak.
+    Stdout hanya JSON ids/status/winner/hash/source untuk runner;
+    match yang belum ada di daftar pemain A adalah kegagalan, match
+    yang belum selesai (winner_id/replay_hash null) tetap dilaporkan
+    apa adanya agar runner yang menilai.
+    """
+    base_url = args.base_url.rstrip("/")
+    if not (base_url.startswith("http://")
+            or base_url.startswith("https://")):
+        raise SetupGagal("--base-url harus diawali http:// atau https://")
+    if not _int_valid(args.match_id):
+        raise SetupGagal("--match-id harus bilangan bulat positif")
+    berkas_token = baca_berkas_token(args.tokens_file)
+    player_a_id = berkas_token.get("player_a_id")
+    token_a = berkas_token.get("player_a_token")
+    if not _int_valid(player_a_id):
+        raise SetupGagal(
+            "player_a_id tidak tersedia di berkas token sementara "
+            "(jalankan subcommand setup lebih dulu)")
+    if not isinstance(token_a, str) or not token_a:
+        raise SetupGagal(
+            "player_a_token tidak tersedia di berkas token sementara "
+            "(jalankan subcommand setup lebih dulu)")
+
+    path_matches = "/api/v1/players/%d/matches" % player_a_id
+    status, data = http_json(base_url, "GET", path_matches, token=token_a)
+    if status != 200:
+        raise SetupGagal(
+            "GET %s membalas HTTP %d yang tak terduga"
+            % (path_matches, status), status=status)
+    daftar = data.get("matches")
+    if not isinstance(daftar, list):
+        raise SetupGagal(
+            "GET %s tidak berisi daftar matches (kunci balasan: %s)"
+            % (path_matches, sorted(data.keys())))
+    ditemukan = None
+    for entri in daftar:
+        if not isinstance(entri, dict):
+            continue
+        nilai_id = entri.get("id")
+        if _int_valid(nilai_id) and nilai_id == args.match_id:
+            ditemukan = entri
+            break
+        if isinstance(nilai_id, float) and nilai_id.is_integer() \
+                and int(nilai_id) == args.match_id:
+            ditemukan = entri
+            break
+    if ditemukan is None:
+        raise SetupGagal(
+            "match_id %d tidak ditemukan pada daftar match pemain A (id=%d, %d entri)"
+            % (args.match_id, player_a_id, len(daftar)))
+
+    winner_id = ditemukan.get("winner_id")
+    if winner_id is not None and (
+            isinstance(winner_id, bool) or not isinstance(winner_id, int)
+            or winner_id < 0):
+        raise SetupGagal(
+            "winner_id match %d pada daftar pemain A tidak sah: %r"
+            % (args.match_id, winner_id))
+    replay_hash = ditemukan.get("replay_hash")
+    if replay_hash is None:
+        replay_hash = ""
+    if not isinstance(replay_hash, str):
+        raise SetupGagal(
+            "replay_hash match %d pada daftar pemain A bukan string" % args.match_id)
+    status_match = str(ditemukan.get("status", ""))
+    result_source = str(ditemukan.get("result_source", ""))
+
+    print("MATCH_RESULT: match_id=%d status=%s winner_id=%s "
+          "replay_hash_prefix=%s panjang_replay_hash=%d result_source=%s "
+          "(token A dari berkas sementara 0600, tidak dicetak)"
+          % (args.match_id, status_match,
+             winner_id if winner_id is not None else "null",
+             replay_hash[:12], len(replay_hash), result_source),
+          file=sys.stderr)
+    # Satu-satunya stdout: JSON yang dibaca runner bash (hash penuh di
+    # sini hanya hidup di tangkapan runner, tidak di-echo runner).
+    sys.stdout.write(json.dumps({
+        "match_id": args.match_id,
+        "player_a_id": player_a_id,
+        "status": status_match,
+        "winner_id": winner_id,
+        "replay_hash": replay_hash,
+        "result_source": result_source,
+    }) + "\n")
+    return 0
+
+
 def cmd_setup(args):
     base_url = args.base_url.rstrip("/")
     if not (base_url.startswith("http://")
@@ -500,6 +604,20 @@ def main(argv=None):
             "--tokens-file", default="/tmp/opencode/proof_tokens.json",
             help="berkas token sementara setup (token auth dibaca dari "
                  "sini; join_token digabung kembali ke berkas yang sama)")
+    p_result = sub.add_parser(
+        "match-result",
+        help="baca winner/hash satu match dari GET /players/{A}/matches "
+             "pakai token A berkas sementara; cetak JSON hasil")
+    p_result.add_argument(
+        "--base-url", required=True,
+        help="URL dasar backend, mis. http://127.0.0.1:18082")
+    p_result.add_argument(
+        "--match-id", required=True, type=int,
+        help="match_id yang dibaca hasilnya")
+    p_result.add_argument(
+        "--tokens-file", default="/tmp/opencode/proof_tokens.json",
+        help="berkas token sementara setup (player_a_id/player_a_token "
+             "dibaca dari sini)")
     args = parser.parse_args(argv)
 
     if args.subcommand == "setup":
@@ -515,6 +633,12 @@ def main(argv=None):
             return cmd_assignment(args, sisi)
         except SetupGagal as err:
             print("%s: GAGAL — %s" % (prefix, err), file=sys.stderr)
+            return 1
+    if args.subcommand == "match-result":
+        try:
+            return cmd_match_result(args)
+        except SetupGagal as err:
+            print("MATCH_RESULT: GAGAL — %s" % (err,), file=sys.stderr)
             return 1
     parser.error("subcommand tidak dikenal")  # pragma: no cover
     return 2

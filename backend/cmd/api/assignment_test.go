@@ -181,7 +181,10 @@ func TestAssignmentDanTandaTanganInternal(t *testing.T) {
 	}
 
 	// --- Tanda tangan hasil internal ---
-	replayHash := strings.Repeat("a", 64)
+	// replay_hash adalah SHA-256 dari replay_json contoh, agar jalur
+	// sukses lolos pemeriksaan ikatan hash-isi sesudah HMAC.
+	replayJSON := `{"config_version":2,"actions":[{"type":"shot","power":0.5}],"final_state":"selesai"}`
+	replayHash := hashSHA256Hex(replayJSON)
 	configVersion := 2
 	pathResult := fmt.Sprintf("/internal/matches/%d/result", match.ID)
 	sigBenarB := tandaTanganHasil(tokenServer, match.ID, b.Player.ID, replayHash, configVersion)
@@ -247,6 +250,7 @@ func TestAssignmentDanTandaTanganInternal(t *testing.T) {
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathResult, map[string]any{
 		"winner_id": b.Player.ID, "replay_hash": replayHash,
 		"config_version": configVersion, "replay_signature": sigBenarB,
+		"replay_json": replayJSON,
 	}, tokenServer)
 	if code != http.StatusOK {
 		t.Fatalf("internal signature benar: status %d body %s, ingin 200", code, raw)
