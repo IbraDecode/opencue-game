@@ -20,6 +20,7 @@ type MemoryStore struct {
 	byEmail          map[string]int64
 	byUsername       map[string]int64
 	matches          map[int64]*Match
+	assignments      map[int64]*Assignment
 	history          []*RankingHistory
 	friendships      map[int64]*Friendship
 	byPairKey        map[string]int64
@@ -36,6 +37,7 @@ func NewMemoryStore() *MemoryStore {
 		byEmail:          make(map[string]int64),
 		byUsername:       make(map[string]int64),
 		matches:          make(map[int64]*Match),
+		assignments:      make(map[int64]*Assignment),
 		friendships:      make(map[int64]*Friendship),
 		byPairKey:        make(map[string]int64),
 		nextPlayerID:     1,
@@ -144,6 +146,7 @@ func (s *MemoryStore) CreateMatch(ctx context.Context, match *Match) (*Match, er
 		baru.ResultSource = ResultSourceParticipants
 	}
 	baru.ReplayHash = nil
+	baru.ReplaySignature = nil
 	baru.EloChanges = nil
 	baru.FinishedAt = nil
 	baru.CreatedAt = time.Now().UTC()
@@ -196,13 +199,14 @@ func (s *MemoryStore) FinishMatch(ctx context.Context, matchID, winnerID int64) 
 	if err := validasiWinner(m, winnerID); err != nil {
 		return nil, err
 	}
-	return s.selesaikanMatchLocked(m, winnerID, ResultSourceParticipants, nil)
+	return s.selesaikanMatchLocked(m, winnerID, ResultSourceParticipants, nil, nil)
 }
 
 // FinishMatchFromServer menyelesaikan match langsung dari jalur server
-// pertandingan (lihat Store). Sumber dan replay_hash disimpan bersama
-// penyelesaian dalam kunci/mutex yang sama.
-func (s *MemoryStore) FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash string) (*Match, error) {
+// pertandingan (lihat Store). Sumber, replay_hash, dan
+// replay_signature disimpan bersama penyelesaian dalam kunci/mutex
+// yang sama.
+func (s *MemoryStore) FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash, replaySignature string) (*Match, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -216,13 +220,71 @@ func (s *MemoryStore) FinishMatchFromServer(ctx context.Context, matchID, winner
 	if err := validasiWinner(m, winnerID); err != nil {
 		return nil, err
 	}
-	return s.selesaikanMatchLocked(m, winnerID, ResultSourceDedicatedServer, &replayHash)
+	return s.selesaikanMatchLocked(m, winnerID, ResultSourceDedicatedServer, &replayHash, &replaySignature)
+}
+
+// CreateOrGetAssignment membuat assignment baru bila belum ada (lihat
+// Store). Seluruh pemeriksaan dan pembuatan terjadi dalam satu kunci
+// tulis sehingga panggilan konkuren menghasilkan assignment yang sama.
+func (s *MemoryStore) CreateOrGetAssignment(ctx context.Context, matchID int64) (*Assignment, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	m, ok := s.matches[matchID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if m.Status == StatusFinished {
+		return nil, ErrMatchFinished
+	}
+	if ada, ok := s.assignments[matchID]; ok {
+		return copyAssignment(ada), nil
+	}
+	token1, err := buatTokenAssignment()
+	if err != nil {
+		return nil, err
+	}
+	token2, err := buatTokenAssignment()
+	if err != nil {
+		return nil, err
+	}
+	for token2 == token1 {
+		token2, err = buatTokenAssignment()
+		if err != nil {
+			return nil, err
+		}
+	}
+	now := time.Now().UTC()
+	baru := &Assignment{
+		MatchID:          m.ID,
+		Player1ID:        m.Player1ID,
+		Player2ID:        m.Player2ID,
+		Mode:             m.Mode,
+		JoinTokenPlayer1: token1,
+		JoinTokenPlayer2: token2,
+		ExpiresAt:        now.Add(DurasiBerlakuAssignment),
+		CreatedAt:        now,
+	}
+	s.assignments[matchID] = baru
+	return copyAssignment(baru), nil
+}
+
+// GetAssignment mengambil assignment berdasarkan match ID (lihat Store).
+func (s *MemoryStore) GetAssignment(ctx context.Context, matchID int64) (*Assignment, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	a, ok := s.assignments[matchID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return copyAssignment(a), nil
 }
 
 // selesaikanMatchLocked menerapkan penyelesaian satu match. Pemanggil
 // wajib sudah memegang s.mu dan sudah memvalidasi status/winner.
-// replayHash nil atau string kosong disimpan sebagai nil (JSON null).
-func (s *MemoryStore) selesaikanMatchLocked(m *Match, winnerID int64, resultSource string, replayHash *string) (*Match, error) {
+// replayHash/replaySignature nil atau string kosong disimpan sebagai
+// nil (JSON null).
+func (s *MemoryStore) selesaikanMatchLocked(m *Match, winnerID int64, resultSource string, replayHash, replaySignature *string) (*Match, error) {
 	p1, ok1 := s.players[m.Player1ID]
 	p2, ok2 := s.players[m.Player2ID]
 	if !ok1 || !ok2 {
@@ -275,6 +337,12 @@ func (s *MemoryStore) selesaikanMatchLocked(m *Match, winnerID int64, resultSour
 		m.ReplayHash = &h
 	} else {
 		m.ReplayHash = nil
+	}
+	if replaySignature != nil && *replaySignature != "" {
+		t := *replaySignature
+		m.ReplaySignature = &t
+	} else {
+		m.ReplaySignature = nil
 	}
 
 	hasil := copyMatch(m)
@@ -364,6 +432,7 @@ func (s *MemoryStore) ReportResult(ctx context.Context, matchID, reporterID, win
 	}
 	m.ResultSource = ResultSourceParticipants
 	m.ReplayHash = nil
+	m.ReplaySignature = nil
 	hasil := copyMatch(m)
 	hasil.EloChanges = eloChanges
 	return hasil, true, nil

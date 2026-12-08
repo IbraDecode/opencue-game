@@ -10,8 +10,8 @@ extends Node
 ## Alur: buat MatchSession + MatchRecorder lokal, reset sesi, begin
 ## recorder, submit satu break sah lewat recorder, serialisasi
 ## to_json -> replay_hash via BackendReporter.sha256_hex, lalu
-## BackendReporter.report_result_async(match_id, winner_id, hash)
-## dan await sinyal report_completed-nya.
+## BackendReporter.sign_result + report_result_async(match_id,
+## winner_id, hash, signature, config_version) dan await sinyalnya.
 ## Sukses mensyaratkan: ok == true, data.result_source ==
 ## "dedicated_server", dan data.replay_hash == hash yang dihitung
 ## probe. Sukses mencetak "PROBE_REPORTER_OK match_id=.. hash_prefix=..
@@ -104,11 +104,18 @@ func _run() -> void:
 		return
 	print("PROBE_REPORTER_REPLAY_OK replay_len=%d hash_prefix=%s" % [replay_json.length(), replay_hash.left(12)])
 
+	var config_version := MatchSession.CONFIG_VERSION
+	var signature := BackendReporter.sign_result(
+		match_id, winner_id, replay_hash, config_version, token)
+	if signature.length() != 64:
+		_fail("sign_result harus menghasilkan 64 karakter, dihasilkan %d (token kosong?)" % signature.length())
+		return
+
 	_stage = "report_result_async"
 	_reporter = BackendReporter.new()
 	_reporter.configure(base_url, token)
 	add_child(_reporter)
-	_reporter.report_result_async(match_id, winner_id, replay_hash)
+	_reporter.report_result_async(match_id, winner_id, replay_hash, signature, config_version)
 	var res: Dictionary = await _reporter.report_completed
 	if _finished:
 		return

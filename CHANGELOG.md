@@ -168,6 +168,42 @@ Semua perubahan penting proyek ini dicatat di berkas ini, mengikuti format
   `final_state` sama di suite fullgame recorder. Hasil verifikasi
   dinyatakan oleh pemimpin tim.
 
+- Binding assignment peserta (sprint tim-match-binding): match
+  backend kini memiliki satu assignment record per match (kedua
+  peserta + mode + token gabung mentah per pemain + *expiry* satu
+  jam, tabel `match_assignments` di `docs/12-DATABASE.md`).
+  Peserta mengambil token gabung miliknya sendiri lewat
+  `POST`/`GET /api/v1/matches/{id}/assignment` (`POST`
+  membuat/mengembalikan assignment secara idempoten, `GET` hanya
+  membaca yang sudah dibuat); dedicated server mengambil
+  assignment lewat `GET /internal/matches/{id}/assignment` (hanya
+  hash token per pemain) dan memverifikasi join token (SHA-256)
+  saat hello, sehingga pada mode assignment slot ditentukan
+  token — bukan urutan connect. Batasnya dicatat eksplisit: token
+  mentah assignment masih tersimpan di basis data prototype,
+  *expiry* assignment belum ditegakkan backend/server, token lobby
+  reconnect tetap dapat ditebak, dan binding ini masih satu server
+  loopback (bukan assignment per-instance dengan peluncuran server
+  per match). Lihat ADR 0003 dan subseksi binding di
+  `docs/06-MULTIPLAYER.md`; langkah uji manualnya ada di
+  `docs/PLAYTEST.md`. Hasil verifikasi dinyatakan oleh pemimpin tim.
+- Replay persisten server (sprint tim-match-binding): pada game
+  over, replay server kini ditulis ke satu berkas JSON (disertai
+  berkas `.sig` berisi tanda tangan hasil) di dalam direktori
+  yang ditentukan env `OPENCUE_REPLAY_DIR` — kosong berarti
+  default `user://replays/server` — tidak lagi hanya hidup di
+  memori proses. Hasil verifikasi dinyatakan oleh pemimpin tim.
+- Tanda tangan hasil internal (sprint tim-match-binding): laporan
+  hasil ke endpoint internal kini wajib membawa
+  `replay_signature`, yaitu HMAC atas tuple persis
+  `(match_id|winner|replay_hash|config_version)`; backend
+  menyimpan nilai yang lolos verifikasi itu pada kolom baru
+  `matches.replay_signature`. Tanda tangan ini hanya mengikat
+  tuple hasil yang dikirimkan — replay tetap **belum terverifikasi
+  backend terhadap isi**, sehingga ini bukan klaim anti-cheat yang
+  selesai (lihat ADR 0003). Hasil verifikasi dinyatakan oleh
+  pemimpin tim.
+
 Catatan kejujuran: fisika masih **prototype dan belum dikalibrasi
 lab**; gameplay Phase 2 masih prototype lokal (interaksi mouse belum
 terverifikasi headless); AI kini ada sebagai **prototype Phase 4
@@ -188,8 +224,13 @@ resmi pertandingan memiliki jalur internal khusus dedicated server
 target, dan producer Godot kini ada untuk jalur itu bila
 `OPENCUE_BACKEND_MATCH_ID` terkonfigurasi — tetapi binding lewat env
 itu masih prototype loopback dan uji rantai buktinya memakai rekaman
-sesi lokal probe, bukan pertandingan sungguhan — sedangkan inventory,
+sesi lokal probe, bukan pertandingan sungguhan, sedangkan pada mode
+assignment sprint binding assignment pengikatan diperketat lewat
+assignment record backend sementara binding-nya sendiri masih satu
+server loopback (bukan assignment per-instance) — sedangkan inventory,
 tournament, achievement, analytics,
 dan moderation **belum diimplementasikan**, Redis **belum dipakai**
-pada sprint ini, dan replay recorder sendiri **belum ditandatangani**
-sehingga belum menjadi bukti anti-cheat.
+pada sprint ini, dan isi replay tetap **belum terverifikasi backend
+terhadap isi** (tanda tangan HMAC sprint binding assignment hanya
+mengikat tuple hasil), sehingga replay belum menjadi bukti
+anti-cheat yang selesai.

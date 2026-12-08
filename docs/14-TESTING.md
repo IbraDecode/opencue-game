@@ -143,6 +143,45 @@
   verifikasi pemimpin tim 8 Des 2026: exit 0 — match tersimpan
   `result_source=dedicated_server` dengan `replay_hash` 64-hex;
   tanpa token ditolak 503 (token kosong di compose harness).
+- **Uji assignment dan tanda tangan hasil**: **ditambahkan sprint
+  ini, hasil diverifikasi pemimpin tim**. Cakupannya adalah
+  assignment record per match (kedua peserta + mode + token gabung
+  per pemain + *expiry*), endpoint assignment peserta yang hanya
+  mengembalikan token milik pemanggil (`POST` membuat/mengembalikan
+  assignment secara idempoten, `GET` hanya membaca yang sudah
+  dibuat), endpoint internal assignment yang hanya mengembalikan
+  hash token (`token_hash_player1`/`token_hash_player2`),
+  verifikasi join token (SHA-256) saat hello dengan slot yang
+  ditentukan token pada mode assignment (token salah ditolak tanpa
+  slot), serta tanda tangan hasil internal: suite konsumen
+  `tests/core/run_signature_tests.gd` (via
+  `tools/run-signature-tests.sh`) mengunci konstruksi pesan
+  HMAC-SHA256 atas `(match_id|winner|replay_hash|config_version)`
+  secara independen dari kode produsen, dan di sisi backend
+  `replay_signature` yang hilang/berformat salah atau tidak cocok
+  ditolak sedangkan yang cocok tersimpan pada
+  `matches.replay_signature`. *Expiry* assignment belum ditegakkan
+  backend/server pada sprint ini, sehingga tidak ada cakupan uji
+  penolakan kedaluwarsa yang diklaim di sini. Dokumen ini tidak
+  mencantumkan angka jumlah pemeriksaan untuk bullet ini.
+- **Harness bukti assignment** (`tools/run-server-proof-test.sh`,
+  tahap assignment-nya): **ditambahkan sprint ini, hasil
+  diverifikasi pemimpin tim**. Tahap ini menghubungkan rantai
+  assignment pada satu server loopback sampai verifikasi slot:
+  setup match di backend -> assignment dibuat/diambil lewat
+  endpoint peserta -> dedicated server mengambil assignment lewat
+  endpoint internal dan memverifikasi join token (SHA-256) saat
+  hello -> probe/klien dengan token masing-masing memperoleh
+  slot sesuai tokennya. Batas yang dinyatakan harness itu sendiri:
+  rantai assignment-nya berhenti pada verifikasi slot/kebenaran
+  token dan match belum selesai — penyelesaian game over
+  sungguhan dari sesi assignment dan persistensi replay ke berkas
+  (`OPENCUE_REPLAY_DIR`) bukan bukti tahap assignment ini.
+  Batasnya sama seperti ADR 0003: harness ini satu server
+  loopback, bukan assignment per-instance dengan peluncuran
+  server per match, dan backend tetap tidak memverifikasi isi
+  replay terhadap berkasnya. Dokumen ini tidak mencantumkan
+  angka jumlah pemeriksaan atau nilai hasil untuk bullet ini.
 - **Suite fullgame recorder**
   (`tests/core/run_recorder_fullgame_tests.gd`): **ditambahkan sprint
   ini, hasil diverifikasi pemimpin tim**. Suite ini membuktikan

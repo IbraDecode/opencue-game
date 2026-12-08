@@ -116,6 +116,10 @@ var _mp_server_error_seen: bool = false
 ## hanya disimpan di memori sampai game_over MP, lalu ditulis
 ## ke user://replays/last_match.json oleh _mp_write_last_replay().
 var _mp_last_replay_json: String = ""
+## Salinan token gabung assignment yang dimuat dari config lokal
+## untuk indikator HUD; nilai otoritatif yang dikirim adalah
+## _mp_client.join_token (lihat _load_mp_join_token).
+var _mp_join_token: String = ""
 
 const PLAYER1_COLOR := Color(0.13, 0.48, 0.95)
 const PLAYER2_COLOR := Color(0.95, 0.52, 0.13)
@@ -128,9 +132,12 @@ const AI_THINK_DELAY := 0.7
 ## Durasi animasi node bola multiplayer menuju posisi snapshot
 ## hasil tembakan server (detik).
 const MP_ANIM_DURATION := 0.45
-## Berkas ConfigFile lokal untuk token reconnect multiplayer
-## (section "multiplayer", key "token"); hanya di user:// lokal
-## perangkat ini, bukan kredensial akun.
+## Berkas ConfigFile lokal untuk token multiplayer (section
+## "multiplayer"): key "token" adalah token reconnect lobby,
+## key "join_token" adalah token gabung per-pemain assignment
+## backend. Keduanya terpisah dan hanya di user:// lokal
+## perangkat ini, bukan kredensial akun. Penguji mengisi
+## join_token manual ke berkas ini (belum ada UI untuk itu).
 const MP_CONFIG_PATH := "user://opencue_mp.cfg"
 ## Berkas replay pertandingan MP terakhir di perangkat ini;
 ## ditulis dari replay_json server saat game_over MP.
@@ -959,6 +966,13 @@ func _refresh_hud() -> void:
 		elif _phase == Phase.BALL_IN_HAND:
 			mp_status = "bola di tangan (giliranmu)"
 		lines.append("Multiplayer server-authoritative | %s" % mp_status)
+		# Indikator tanpa UI baru: bila join_token assignment
+		# terisi (dari config lokal key "join_token"), HUD
+		# menampilkannya agar penguji tahu hello memakai token
+		# gabung itu, bukan token reconnect.
+		if _mp_join_token != "" \
+				or (_mp_client != null and _mp_client.join_token != ""):
+			lines.append("token gabung assignment dipakai")
 	elif _session != null and _session.groups_are_assigned():
 		lines.append("Pemain 1: %s | Pemain 2: %s | Giliran: Pemain %d"
 			% [g1, g2, current_pid])
@@ -1354,9 +1368,25 @@ func _load_mp_token() -> String:
 	return str(cfg.get_value("multiplayer", "token", ""))
 
 
+## Muat token gabung assignment multiplayer dari ConfigFile lokal
+## yang sama (section "multiplayer", key "join_token"), terpisah
+## dari token reconnect di key "token". Sprint ini belum ada UI
+## untuk mengisinya: penguji menulis key ini manual ke
+## user://opencue_mp.cfg. Mengembalikan "" bila berkas/kunci
+## belum ada atau tidak terbaca; kosong berarti client_hello
+## memakai token reconnect seperti perilaku lama. Nilai kosong
+## dari sini TIDAK PERNAH menimpa key "token".
+func _load_mp_join_token() -> String:
+	var cfg := ConfigFile.new()
+	if cfg.load(MP_CONFIG_PATH) != OK:
+		return ""
+	return str(cfg.get_value("multiplayer", "join_token", ""))
+
+
 ## Simpan token reconnect multiplayer ke ConfigFile lokal agar
 ## sesi berikutnya dapat mengirimnya lewat client_hello. Token
-## kosong tidak disimpan (tidak menimpa token lama).
+## kosong tidak disimpan (tidak menimpa token lama). Fungsi ini
+## hanya menulis key "token"; key "join_token" dibiarkan utuh.
 func _save_mp_token(token: String) -> void:
 	if token == "":
 		return
@@ -1384,6 +1414,7 @@ func _teardown_mp() -> void:
 	_mp_pending_action = ""
 	_mp_server_error_seen = false
 	_mp_last_replay_json = ""
+	_mp_join_token = ""
 	if _mp_client != null:
 		_mp_client.disconnect_client()
 		_mp_client.queue_free()
@@ -1406,6 +1437,13 @@ func _on_mp_pressed() -> void:
 	# Token reconnect tersimpan dimuat sebelum connect agar
 	# client_hello pertama pada koneksi ini sudah membawanya.
 	_mp_client.reconnect_token = _load_mp_token()
+	# Token gabung assignment (key "join_token", diisi manual oleh
+	# penguji; belum ada UI) juga dimuat sebelum connect. Bila
+	# terisi, client_hello mengirim token ini lebih dulu sehingga
+	# slot ditentukan assignment server; bila kosong, perilaku
+	# lama (token reconnect) tetap berlaku.
+	_mp_join_token = _load_mp_join_token()
+	_mp_client.join_token = _mp_join_token
 	_mp_client.connected_to_server.connect(_on_mp_connected)
 	_mp_client.disconnected_from_server.connect(_on_mp_disconnected)
 	# slot_assigned, match_started, dan match_state adalah user
@@ -1459,6 +1497,9 @@ func _on_mp_slot_assigned(player: int) -> void:
 		_message = "Slot Pemain %d diterima. Menunggu pertandingan dimulai..." % player
 		# Sinyal slot_assigned tetap satu argumen (player); token
 		# reconnect dibaca dari klien dan disimpan lokal bila ada.
+		# Token argumen RPC slot_assigned adalah token reconnect
+		# lobby: ia TIDAK menimpa join_token assignment di klien
+		# maupun key "join_token" di config.
 		if _mp_client != null and _mp_client.reconnect_token != "":
 			_save_mp_token(_mp_client.reconnect_token)
 

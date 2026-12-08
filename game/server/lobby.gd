@@ -8,6 +8,9 @@ extends RefCounted
 ## dan join berikutnya ditolak dengan nilai 0 selama lobby penuh.
 ## Pemakaian jaringan/RPC ada di server_main.gd; berkas ini hanya
 ## menyimpan pemetaan slot sehingga dapat diuji tanpa ENet.
+## Mode assignment backend memakai join_as() agar slot ditentukan
+## oleh verifikasi token di server_main, bukan urutan peer datang;
+## join() urutan-bebas tetap dipakai mode loopback lama.
 
 ## Pemetaan peer_id -> slot pemain (1 atau 2).
 var _peer_to_slot: Dictionary = {}
@@ -60,6 +63,33 @@ func join(peer_id: int) -> int:
 	_peer_to_slot[peer_id] = slot
 	_slot_to_peer[slot] = peer_id
 	return slot
+
+
+## Daftarkan peer_id ke slot tertentu (1 atau 2) dan kembalikan true
+## hanya bila peer itu kini menempati slot yang diminta. Dipakai mode
+## assignment backend: server_main memverifikasi hash token gabung
+## dulu, baru memanggil ini dengan slot yang cocok. Penolakan tanpa
+## mutasi apa pun bila: peer_id <= 0, slot di luar 1/2, slot sudah
+## diisi peer lain, atau peer sudah terdaftar di slot lain. Pilihan
+## idempoten yang disengaja: join_as dengan peer dan slot yang sama
+## dua kali mengembalikan true (peer sudah menempati slot itu,
+## sama seperti join() ulang yang idempotent). Bila slot bebas yang
+## diambil masih memiliki token cadangan, reservasi dan token slot
+## lama dihapus seperti pada join().
+func join_as(peer_id: int, slot: int) -> bool:
+	if peer_id <= 0:
+		return false
+	if slot != 1 and slot != 2:
+		return false
+	if _peer_to_slot.has(peer_id):
+		return int(_peer_to_slot[peer_id]) == slot
+	if _slot_to_peer.has(slot):
+		return false
+	reserved_token_by_slot.erase(slot)
+	token_by_slot.erase(slot)
+	_peer_to_slot[peer_id] = slot
+	_slot_to_peer[slot] = peer_id
+	return true
 
 
 ## Lepaskan slot milik peer_id sepenuhnya (tanpa reservasi token:

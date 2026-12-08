@@ -8,43 +8,64 @@
 #        docker compose up -d --build postgres redis api.
 #        GODOT_SERVER_TOKEN digenerate acak per run oleh skrip ini
 #        (python3 secrets.token_hex(32); cadangan openssl rand -hex 32)
-#        dan TIDAK PERNAH dicetak. AUTH_SECRET memakai contoh lokal
-#        compose yang ada; DATABASE_URL bawaan compose (host internal
-#        postgres:5432). Port host api: API_PORT pemanggil dihormati;
-#        bila tidak diset, port bebas pertama mulai 18081. Port host
-#        postgres/redis default compose dipakai bila bebas, selain itu
-#        dicari bebas (konektivitas internal compose tidak berubah).
+#        dan TIDAK PERNAH dicetak. Port host api: API_PORT pemanggil
+#        dihormati; bila tidak diset, port bebas pertama mulai 18081.
 #        Lalu tunggu GET /healthz membalas 200, maks 90 detik.
 #   3. SETUP_MATCH     : tools/proof_setup.py setup (urllib stdlib):
-#        register dua pemain unik (suffix secrets.token_hex(4)), keduanya
-#        POST /api/v1/matchmaking/queue ranked sampai matched; stdout
-#        hanya JSON {match_id, player_a_id, player_b_id}; token disimpan
-#        setup ke /tmp/opencode/proof_tokens.json (0600, tak dicetak).
-#   4. INTERNAL_NEGATIF: POST /internal/matches/<match_id nyata>/result
-#        TANPA header token apa pun (tanpa X-Server-Token/Authorization).
-#        Karena GODOT_SERVER_TOKEN memang ter-set pada api, tahap ini
-#        LULUS hanya bila HTTP 401 (bukan 503). 200 GAGAL. Tahap gagal
-#        membatalkan probe (gerbang keamanan didahulukan, pola harness
-#        backend INTERNAL_AUTH).
-#   5. PROBE_REPORTER  : timeout 120 godot --headless --path game
-#        <tests/server/probe_reporter.tscn absolut> dengan env
-#        OPENCUE_BACKEND_URL, GODOT_SERVER_TOKEN (sama dengan langkah 2),
-#        OPENCUE_BACKEND_MATCH_ID, OPENCUE_WINNER_ID=player_a.
-#        Wajib exit 0 dan memuat baris PROBE_REPORTER_OK.
-#   6. VERIFY_BACKEND  : curl GET /api/v1/players/<A>/matches memakai
-#        token A dari berkas sementara (tidak dicetak). Match terkait
-#        wajib result_source="dedicated_server". replay_hash: bila log
-#        probe memuat hash penuh 64-hex, wajib sama persis; bila probe
-#        hanya mencetak prefiks, verifikasi TERBATAS pada format 64-hex
-#        + result_source dan batas itu dinyatakan eksplisit di output.
-#   7. CLEANUP         : trap EXIT selalu menghapus berkas token/log
-#        sementara dan menurunkan stack proyek yang sama
-#        (docker compose down -v) hanya bila stack dimulai skrip ini.
+#        register dua pemain unik, keduanya POST
+#        /api/v1/matchmaking/queue ranked sampai matched; stdout hanya
+#        JSON {match_id, player_a_id, player_b_id}; token disimpan ke
+#        /tmp/opencode/proof_tokens.json (0600, tak dicetak).
+#   4. DETEKSI_ASSIGNMENT: deteksi statis kode assignment yang
+#        mendarat (handler+route backend, fetch internal di server,
+#        var join_token di klien). Bila belum lengkap, tahap
+#        assignment dinyatakan BLOCKED dengan bukti grep dan runner
+#        MELANJUTKAN rantai lama (reporter) apa adanya; exit akhir
+#        tetap BLOCKED (2), tidak pernah diklaim lulus.
+#   5. INTERNAL_NEGATIF: POST /internal/matches/<match_id>/result
+#        TANPA header token apa pun; wajib HTTP 401 (token env memang
+#        ter-set). Gagal membatalkan PROBE_REPORTER lama.
+#   6. BUAT_ASSIGNMENT (hanya bila deteksi lulus): proof_setup.py
+#        assignment (POST sebagai A, mundur GET hanya pada 404/405)
+#        lalu assignment-b (GET sebagai B, mundur POST hanya pada
+#        404/405). Join token A/B hanya hidup di berkas token
+#        sementara 0600, tangkapan/variabel runner ini (tidak pernah
+#        di-echo; stdout assignment yang memuat token TIDAK dicetak),
+#        dan env proses probe anak. Pemetaan wajib player1=A/player2=B.
+#   7. SERVER_ASSIGNMENT + PROBE_ASSIGNMENT (hanya bila deteksi
+#        lulus): naikkan dedicated server sungguhan (server_main.tscn)
+#        dengan env OPENCUE_BACKEND_MATCH_ID, GODOT_SERVER_TOKEN,
+#        OPENCUE_BACKEND_URL, OPENCUE_PORT; tunggu penanda log server
+#        bahwa assignment internal sudah terpakai/dimuat (bukan
+#        hanya SERVER_READY). Lalu probe P1 ber-token-A (wajib slot
+#        1), probe P2 ber-token-B (wajib slot 2; alur ilegal ditolak
+#        + break + reconnect lama), dan probe bad dengan
+#        OPENCUE_JOIN_TOKEN=salah secara eksplisit (wajib ditolak
+#        tanpa slot>0). Server dimatikan hanya milik skrip ini.
+#   8. VERIFY_ASSIGNMENT: (a) penanda assignment internal ada pada
+#        log server; (b) GET daftar match pemain A membuktikan match
+#        assignment TIDAK selesai oleh loopback ini (break bukan
+#        game over: status bukan finished dan result_source bukan
+#        dedicated_server). Verifikasi ini dijalankan SEBELUM
+#        PROBE_REPORTER lama menyelesaikan match yang sama.
+#   9. PROBE_REPORTER  : rantai lama apa adanya — probe reporter
+#        dedicated server melaporkan hasil ke endpoint internal
+#        bertoken untuk match yang sama (OPENCUE_WINNER_ID=A).
+#   10. VERIFY_BACKEND : rantai lama — GET match pemain A wajib
+#        result_source="dedicated_server" dan replay_hash cocok/
+#        berformat 64-hex terhadap log probe reporter.
+#   11. CLEANUP        : trap EXIT menghapus berkas token/log/flag
+#        sementara, mematikan dedicated server assignment bila
+#        masih hidup, dan docker compose down -v hanya bila stack
+#        dimulai skrip ini.
 #
 # Kriteria akhir: semua tahap lulus -> exit 0. Exit akhir adalah
 # kegagalan pertama (prasyarat/BLOCKED bernilai 2; kegagalan perintah
 # diteruskan apa adanya; kegagalan verifikasi bernilai 1).
-# Semua pesan skrip berbahasa Indonesia. Token/rehasia tidak dicetak.
+# Semua pesan skrip berbahasa Indonesia. Token/rahasia tidak dicetak
+# (log server/probe assignment ditampilkan lewat penyembunyi nilai
+# rahasia yang dikenal skrip ini).
+#
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -61,12 +82,76 @@ STACK_STARTED=0
 IMPORT_LOG=""
 PROBE_LOG=""
 VERIFY_FILE=""
+ASSIGN_SERVER_LOG=""
+ASSIGN_P1_LOG=""
+ASSIGN_P2_LOG=""
+ASSIGN_BAD_LOG=""
+ASSIGN_SIGNAL_FILE=""
+ASSIGN_RELEASE_FILE=""
+ASSIGN_VERIFY_FILE=""
+ASSIGN_SERVER_PID=""
+JOIN_TOKEN_A=""
+JOIN_TOKEN_B=""
 
 catat_kegagalan() {
   # Kegagalan pertama yang tercatat menjadi exit akhir; berikutnya tidak
   # menimpanya (pola harness backend).
   if [ "$FINAL_EXIT" -eq 0 ]; then
     FINAL_EXIT="$1"
+  fi
+}
+
+## Tampilkan satu berkas log dengan nilai rahasia yang dikenal
+## skrip ini (semua nilai string berkas token sementara 0600 dan
+## GODOT_SERVER_TOKEN) diganti penanda. Log probe dengan sendirinya
+## tidak mencetak token, tetapi log server ditampilkan apa adanya
+## selain penyembunyian nilai-nilai persis ini.
+tampilkan_log_tersembunyi() {
+  local berkas="$1"
+  local label="${2:-log}"
+  echo "--- $label (nilai rahasia tersembunyi) ---"
+  if [ -f "$berkas" ] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$berkas" "$TOKENS_FILE" <<'PYEOF_SCRUB'
+import json
+import os
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8", errors="replace") as berkas:
+        teks = berkas.read()
+except OSError:
+    teks = ""
+rahasia = set()
+token_server = os.environ.get("GODOT_SERVER_TOKEN", "")
+if len(token_server) >= 6:
+    rahasia.add(token_server)
+try:
+    with open(sys.argv[2], encoding="utf-8") as berkas:
+        data_token = json.load(berkas)
+except Exception:
+    data_token = {}
+
+def kumpulkan(nilai):
+    if isinstance(nilai, str) and len(nilai) >= 6:
+        rahasia.add(nilai)
+    elif isinstance(nilai, dict):
+        for item in nilai.values():
+            kumpulkan(item)
+    elif isinstance(nilai, list):
+        for item in nilai:
+            kumpulkan(item)
+
+kumpulkan(data_token)
+for nilai in sorted(rahasia, key=len, reverse=True):
+    teks = teks.replace(nilai, "***disembunyikan***")
+sys.stdout.write(teks)
+if teks and not teks.endswith("\n"):
+    sys.stdout.write("\n")
+PYEOF_SCRUB
+  elif [ -f "$berkas" ]; then
+    cat "$berkas"
+  else
+    echo "(berkas log tidak ada: $berkas)"
   fi
 }
 
@@ -89,9 +174,15 @@ cleanup() {
   else
     echo "CLEANUP: stack tidak dimulai skrip ini; tidak ada yang diturunkan."
   fi
+  if [ -n "${ASSIGN_SERVER_PID:-}" ]; then
+    echo "Menurunkan dedicated server assignment milik skrip ini (PID $ASSIGN_SERVER_PID) ..."
+    kill "$ASSIGN_SERVER_PID" 2>/dev/null || true
+    wait "$ASSIGN_SERVER_PID" 2>/dev/null || true
+    ASSIGN_SERVER_PID=""
+  fi
   # Berkas token/log sementara selalu dihapus, termasuk bila stack gagal.
   rm -f "$TOKENS_FILE"
-  for berkas_sementara in "$IMPORT_LOG" "$PROBE_LOG" "$VERIFY_FILE"; do
+  for berkas_sementara in "$IMPORT_LOG" "$PROBE_LOG" "$VERIFY_FILE" "$ASSIGN_SERVER_LOG" "$ASSIGN_P1_LOG" "$ASSIGN_P2_LOG" "$ASSIGN_BAD_LOG" "$ASSIGN_SIGNAL_FILE" "$ASSIGN_RELEASE_FILE" "$ASSIGN_VERIFY_FILE"; do
     if [ -n "$berkas_sementara" ]; then
       rm -f "$berkas_sementara"
     fi
@@ -413,6 +504,52 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Tahap DETEKSI_ASSIGNMENT — deteksi statis kode assignment yang
+# sudah mendarat. Ini gerbang kejujuran tahap assignment: bila kode
+# backend/server/klien mana pun belum ada, tahap assignment
+# dinyatakan BLOCKED dengan bukti grep, rantai assignment dilewati,
+# dan rantai lama (INTERNAL_NEGATIF -> PROBE_REPORTER ->
+# VERIFY_BACKEND) tetap dijalankan apa adanya. BLOCKED tercatat
+# sebagai kegagalan pertama (exit akhir 2) agar tidak pernah lulus
+# tersamar.
+# ---------------------------------------------------------------------------
+echo "=== [DETEKSI_ASSIGNMENT] Memeriksa kode assignment backend/server/klien yang sudah mendarat ==="
+ASSIGN_CODE_OK=0
+ASSIGN_BACKEND_OK=0
+ASSIGN_SERVER_CODE_OK=0
+ASSIGN_CLIENT_OK=0
+if grep -q "assignment" "$BACKEND_DIR/internal/matches/handler.go" 2>/dev/null \
+    && grep -q "assignment" "$BACKEND_DIR/cmd/api/main.go" 2>/dev/null; then
+  ASSIGN_BACKEND_OK=1
+fi
+if grep -qi "assignment" "$ROOT/game/server/server_main.gd" 2>/dev/null; then
+  ASSIGN_SERVER_CODE_OK=1
+fi
+if grep -q "join_token" "$ROOT/game/server/multiplayer_client.gd" 2>/dev/null; then
+  ASSIGN_CLIENT_OK=1
+fi
+if [ "$ASSIGN_BACKEND_OK" -eq 1 ] && [ "$ASSIGN_SERVER_CODE_OK" -eq 1 ] \
+    && [ "$ASSIGN_CLIENT_OK" -eq 1 ]; then
+  ASSIGN_CODE_OK=1
+  echo "DETEKSI_ASSIGNMENT: LULUS deteksi statis (backend handler+route assignment=ada, server_main assignment=ada, klien join_token=ada); tahap assignment runtime dijalankan di tahap berikutnya."
+else
+  echo "DETEKSI_ASSIGNMENT: BLOCKED — rantai assignment belum mendarat lengkap pada checkpoint ini (backend=$ASSIGN_BACKEND_OK server_main=$ASSIGN_SERVER_CODE_OK klien_join_token=$ASSIGN_CLIENT_OK). Bukti pemeriksaan:" >&2
+  for berkas_deteksi in "$BACKEND_DIR/internal/matches/handler.go" "$BACKEND_DIR/cmd/api/main.go" "$ROOT/game/server/server_main.gd" "$ROOT/game/server/multiplayer_client.gd"; do
+    if [ -f "$berkas_deteksi" ]; then
+      echo "  $berkas_deteksi:" >&2
+      grep -n "assignment\|join_token" "$berkas_deteksi" 2>/dev/null | head -n 5 >&2 || true
+      if ! grep -q "assignment\|join_token" "$berkas_deteksi" 2>/dev/null; then
+        echo "    (tidak ditemukan kata assignment/join_token)" >&2
+      fi
+    else
+      echo "  $berkas_deteksi: BERKAS TIDAK ADA" >&2
+    fi
+  done
+  echo "DETEKSI_ASSIGNMENT: tahap BUAT_ASSIGNMENT/SERVER_ASSIGNMENT/PROBE_ASSIGNMENT/VERIFY_ASSIGNMENT akan SKIPPED (bukan lulus); rantai lama reporter tetap dijalankan sebagai regresi." >&2
+  catat_kegagalan 2
+fi
+
+# ---------------------------------------------------------------------------
 # Tahap 4: INTERNAL_NEGATIF — POST internal tanpa token ke match nyata
 # sebelum probe sukses. Token env memang ter-set, jadi balasan yang
 # benar adalah 401 (bukan 503). Isi balasan dibuang.
@@ -445,6 +582,354 @@ else
       catat_kegagalan 1
       ;;
   esac
+fi
+
+# ---------------------------------------------------------------------------
+# Tahap BUAT_ASSIGNMENT — assignment backend untuk match yang sama:
+# POST sebagai A lalu GET sebagai B lewat proof_setup.py. Stdout
+# kedua subcommand MEMUAT join_token sisi masing-masing, jadi stdout
+# itu hanya ditangkap variabel runner dan TIDAK PERNAH di-echo; yang
+# dicetak runner hanya match/player id dan panjang token. Nilai token
+# diambil runner dari berkas token sementara 0600 untuk env probe.
+# ---------------------------------------------------------------------------
+echo "=== [BUAT_ASSIGNMENT] Membuat assignment backend lewat tools/proof_setup.py (token tidak dicetak) ==="
+ASSIGN_OK=0
+ASSIGN_P1_ID=""
+ASSIGN_P2_ID=""
+if [ "$ASSIGN_CODE_OK" -ne 1 ]; then
+  echo "BUAT_ASSIGNMENT: SKIPPED — tahap DETEKSI_ASSIGNMENT belum lulus (BLOCKED sudah tercatat); assignment tidak dibuat." >&2
+elif [ "$SETUP_OK" -ne 1 ]; then
+  echo "BUAT_ASSIGNMENT: SKIPPED — tahap SETUP_MATCH belum lulus, jadi match_id belum tersedia." >&2
+elif [ ! -f "$PROOF_SETUP" ]; then
+  echo "BUAT_ASSIGNMENT: BLOCKED — berkas $PROOF_SETUP tidak ditemukan." >&2
+  catat_kegagalan 2
+else
+  echo "BUAT_ASSIGNMENT: menjalankan proof_setup.py assignment sebagai A (stdout memuat join_token_a sehingga hanya ditangkap, tidak dicetak) ..."
+  ASSIGN_A_JSON="$(python3 "$PROOF_SETUP" assignment --base-url "http://127.0.0.1:$API_PORT" --match-id "$MATCH_ID" --tokens-file "$TOKENS_FILE")"
+  ASSIGN_A_RC=$?
+  if [ "$ASSIGN_A_RC" -ne 0 ]; then
+    echo "BUAT_ASSIGNMENT: GAGAL exit=$ASSIGN_A_RC pada assignment sebagai A (diagnostik proof_setup ditampilkan apa adanya di atas)." >&2
+    catat_kegagalan "$ASSIGN_A_RC"
+  else
+    PARSED_ASSIGN_A="$(printf '%s' "$ASSIGN_A_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("%s\t%s\t%s" % (d["match_id"], d["player1_id"], d["player2_id"]))' 2>/dev/null)" || PARSED_ASSIGN_A=""
+    unset ASSIGN_A_JSON
+    ASSIGN_A_MATCH="$(printf '%s' "$PARSED_ASSIGN_A" | cut -f1)"
+    ASSIGN_P1_ID="$(printf '%s' "$PARSED_ASSIGN_A" | cut -f2)"
+    ASSIGN_P2_ID="$(printf '%s' "$PARSED_ASSIGN_A" | cut -f3)"
+    JOIN_TOKEN_A="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); v=d.get("join_token_a", ""); print(v if isinstance(v, str) else "")' "$TOKENS_FILE" 2>/dev/null)" || JOIN_TOKEN_A=""
+    if [ "$ASSIGN_A_MATCH" != "$MATCH_ID" ] || [ "$ASSIGN_P1_ID" != "$PLAYER_A_ID" ] || [ "$ASSIGN_P2_ID" != "$PLAYER_B_ID" ]; then
+      echo "BUAT_ASSIGNMENT: GAGAL — assignment A tidak konsisten dengan match setup (assignment match=$ASSIGN_A_MATCH player1=$ASSIGN_P1_ID player2=$ASSIGN_P2_ID; setup match=$MATCH_ID player_a=$PLAYER_A_ID player_b=$PLAYER_B_ID). Pemetaan token ke slot tidak dapat diasumsikan." >&2
+      JOIN_TOKEN_A=""
+      catat_kegagalan 1
+    elif [ -z "$JOIN_TOKEN_A" ]; then
+      echo "BUAT_ASSIGNMENT: GAGAL — join_token_a tidak terbaca dari berkas token sementara sesudah assignment sebagai A." >&2
+      catat_kegagalan 1
+    else
+      echo "BUAT_ASSIGNMENT: assignment A diterima (match_id=$ASSIGN_A_MATCH player1_id=$ASSIGN_P1_ID player2_id=$ASSIGN_P2_ID panjang_join_token_a=${#JOIN_TOKEN_A})."
+      echo "BUAT_ASSIGNMENT: menjalankan proof_setup.py assignment-b sebagai B (stdout memuat join_token_b sehingga hanya ditangkap, tidak dicetak) ..."
+      ASSIGN_B_JSON="$(python3 "$PROOF_SETUP" assignment-b --base-url "http://127.0.0.1:$API_PORT" --match-id "$MATCH_ID" --tokens-file "$TOKENS_FILE")"
+      ASSIGN_B_RC=$?
+      if [ "$ASSIGN_B_RC" -ne 0 ]; then
+        echo "BUAT_ASSIGNMENT: GAGAL exit=$ASSIGN_B_RC pada assignment-b sebagai B (diagnostik proof_setup ditampilkan apa adanya di atas)." >&2
+        catat_kegagalan "$ASSIGN_B_RC"
+      else
+        PARSED_ASSIGN_B="$(printf '%s' "$ASSIGN_B_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("%s\t%s\t%s" % (d["match_id"], d["player1_id"], d["player2_id"]))' 2>/dev/null)" || PARSED_ASSIGN_B=""
+        unset ASSIGN_B_JSON
+        ASSIGN_B_MATCH="$(printf '%s' "$PARSED_ASSIGN_B" | cut -f1)"
+        ASSIGN_B_P1="$(printf '%s' "$PARSED_ASSIGN_B" | cut -f2)"
+        ASSIGN_B_P2="$(printf '%s' "$PARSED_ASSIGN_B" | cut -f3)"
+        JOIN_TOKEN_B="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); v=d.get("join_token_b", ""); print(v if isinstance(v, str) else "")' "$TOKENS_FILE" 2>/dev/null)" || JOIN_TOKEN_B=""
+        if [ "$ASSIGN_B_MATCH" != "$MATCH_ID" ] || [ "$ASSIGN_B_P1" != "$PLAYER_A_ID" ] || [ "$ASSIGN_B_P2" != "$PLAYER_B_ID" ]; then
+          echo "BUAT_ASSIGNMENT: GAGAL — assignment B tidak konsisten dengan match setup (assignment match=$ASSIGN_B_MATCH player1=$ASSIGN_B_P1 player2=$ASSIGN_B_P2; setup match=$MATCH_ID player_a=$PLAYER_A_ID player_b=$PLAYER_B_ID)." >&2
+          catat_kegagalan 1
+        elif [ -z "$JOIN_TOKEN_B" ]; then
+          echo "BUAT_ASSIGNMENT: GAGAL — join_token_b tidak terbaca dari berkas token sementara sesudah assignment-b sebagai B." >&2
+          catat_kegagalan 1
+        elif [ "$JOIN_TOKEN_A" = "$JOIN_TOKEN_B" ]; then
+          echo "BUAT_ASSIGNMENT: GAGAL — join_token_a dan join_token_b sama; token assignment wajib berbeda per pemain." >&2
+          catat_kegagalan 1
+        else
+          ASSIGN_OK=1
+          echo "BUAT_ASSIGNMENT: LULUS (match_id=$MATCH_ID player1_id=$ASSIGN_P1_ID player2_id=$ASSIGN_P2_ID; panjang_join_token_a=${#JOIN_TOKEN_A} panjang_join_token_b=${#JOIN_TOKEN_B}; nilai token tidak dicetak)"
+        fi
+      fi
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Tahap SERVER_ASSIGNMENT + PROBE_ASSIGNMENT — dedicated server
+# sungguhan mode assignment: server mengambil assignment internal
+# saat startup (env OPENCUE_BACKEND_MATCH_ID + GODOT_SERVER_TOKEN +
+# OPENCUE_BACKEND_URL), lalu P1/P2 ber-token diterima pada slot yang
+# ditentukan tokennya, dan bad ber-token-salah ditolak. Penanda
+# log yang ditunggu adalah penanda assignment server, BUKAN hanya
+# SERVER_READY (yang boleh tercetak sebelum fetch assignment).
+# ---------------------------------------------------------------------------
+echo "=== [SERVER_ASSIGNMENT] Menjalankan dedicated server mode assignment dan probe ber-token ==="
+ASSIGN_SERVER_OK=0
+ASSIGN_PROBE_OK=0
+ASSIGN_P1_RC=""
+ASSIGN_P2_RC=""
+ASSIGN_BAD_RC=""
+ASSIGN_P1_PID=""
+ASSIGN_P2_PID=""
+if [ "$ASSIGN_CODE_OK" -ne 1 ]; then
+  echo "SERVER_ASSIGNMENT: SKIPPED — tahap DETEKSI_ASSIGNMENT belum lulus (BLOCKED sudah tercatat); dedicated server assignment tidak dinaikkan." >&2
+elif [ "$IMPORT_OK" -ne 1 ]; then
+  echo "SERVER_ASSIGNMENT: SKIPPED — tahap GODOT_IMPORT belum lulus." >&2
+elif [ "$API_OK" -ne 1 ]; then
+  echo "SERVER_ASSIGNMENT: SKIPPED — tahap API_STACK belum lulus." >&2
+elif [ "$SETUP_OK" -ne 1 ]; then
+  echo "SERVER_ASSIGNMENT: SKIPPED — tahap SETUP_MATCH belum lulus." >&2
+elif [ "$ASSIGN_OK" -ne 1 ]; then
+  echo "SERVER_ASSIGNMENT: SKIPPED — tahap BUAT_ASSIGNMENT belum lulus, jadi join_token belum tersedia." >&2
+else
+  GAME_PORT_ASSIGN="${OPENCUE_PORT:-}"
+  if [ -z "$GAME_PORT_ASSIGN" ]; then
+    GAME_PORT_ASSIGN="$(cari_port_bebas 17000)" || GAME_PORT_ASSIGN=""
+  fi
+  ASSIGN_PROBE_SCENE=""
+  if [ -f "$ROOT/game/tests/server/probe_client.tscn" ]; then
+    ASSIGN_PROBE_SCENE="res://tests/server/probe_client.tscn"
+  elif [ -f "$ROOT/tests/server/probe_client.tscn" ]; then
+    ASSIGN_PROBE_SCENE="$ROOT/tests/server/probe_client.tscn"
+  fi
+  if ! port_valid "${GAME_PORT_ASSIGN:-}"; then
+    echo "SERVER_ASSIGNMENT: BLOCKED — port game assignment tidak sah/kosong (OPENCUE_PORT pemanggil atau pencarian mulai 17000 gagal)." >&2
+    catat_kegagalan 2
+  elif [ -z "$ASSIGN_PROBE_SCENE" ]; then
+    echo "SERVER_ASSIGNMENT: BLOCKED — scene probe_client.tscn tidak ditemukan di tests/server/ root repo maupun game/tests/server/." >&2
+    catat_kegagalan 2
+  else
+    ASSIGN_SERVER_LOG="$(mktemp /tmp/opencode/proof_assign_server.XXXXXX.log)"
+    ASSIGN_SIGNAL_FILE="$(mktemp /tmp/opencode/proof_assign_signal.XXXXXX.flag)"
+    ASSIGN_RELEASE_FILE="$(mktemp /tmp/opencode/proof_assign_release.XXXXXX.flag)"
+    rm -f "$ASSIGN_SIGNAL_FILE" "$ASSIGN_RELEASE_FILE"
+    echo "SERVER_ASSIGNMENT: menjalankan dedicated server dengan env OPENCUE_BACKEND_MATCH_ID=$MATCH_ID GODOT_SERVER_TOKEN=<token generate per run, tidak dicetak> OPENCUE_BACKEND_URL=http://127.0.0.1:$API_PORT OPENCUE_PORT=$GAME_PORT_ASSIGN ..."
+    OPENCUE_PORT="$GAME_PORT_ASSIGN" OPENCUE_BACKEND_MATCH_ID="$MATCH_ID" OPENCUE_BACKEND_URL="http://127.0.0.1:$API_PORT" GODOT_SERVER_TOKEN="$GODOT_SERVER_TOKEN" "$GODOT_BIN" --headless --path "$ROOT/game" res://server/server_main.tscn >"$ASSIGN_SERVER_LOG" 2>&1 &
+    ASSIGN_SERVER_PID=$!
+    echo "SERVER_ASSIGNMENT: menunggu penanda log SERVER_ASSIGNMENT_OK pada log server (maks ~45 detik; SERVER_ASSIGNMENT_FETCH/SERVER_READY saja tidak cukup) ..."
+    ASSIGN_MARKER=""
+    for _ in $(seq 1 225); do
+      if grep -q "SERVER_ASSIGNMENT_OK" "$ASSIGN_SERVER_LOG" 2>/dev/null; then
+        ASSIGN_MARKER="ya"
+        break
+      fi
+      if grep -q "SERVER_ASSIGNMENT_GAGAL" "$ASSIGN_SERVER_LOG" 2>/dev/null; then
+        break
+      fi
+      if ! kill -0 "$ASSIGN_SERVER_PID" 2>/dev/null; then
+        break
+      fi
+      sleep 0.2
+    done
+    if [ -n "$ASSIGN_MARKER" ]; then
+      ASSIGN_SERVER_OK=1
+      echo "SERVER_ASSIGNMENT: LULUS (penanda SERVER_ASSIGNMENT_OK terdeteksi pada log server, bukti GET assignment internal startup terpakai; server PID=$ASSIGN_SERVER_PID)"
+    else
+      echo "SERVER_ASSIGNMENT: GAGAL — penanda SERVER_ASSIGNMENT_OK tidak muncul pada log server dalam ~45 detik (SERVER_ASSIGNMENT_FETCH/SERVER_READY saja tidak diakui; SERVER_ASSIGNMENT_GAGAL atau server mati juga berakhir di sini)." >&2
+      tampilkan_log_tersembunyi "$ASSIGN_SERVER_LOG" "Log dedicated server assignment"
+      catat_kegagalan 1
+    fi
+
+    if [ "$ASSIGN_SERVER_OK" -eq 1 ]; then
+      echo "=== [PROBE_ASSIGNMENT] Menjalankan probe P1/P2 ber-token dan bad ber-token-salah ==="
+      ASSIGN_P1_LOG="$(mktemp /tmp/opencode/proof_assign_p1.XXXXXX.log)"
+      ASSIGN_P2_LOG="$(mktemp /tmp/opencode/proof_assign_p2.XXXXXX.log)"
+      ASSIGN_BAD_LOG="$(mktemp /tmp/opencode/proof_assign_bad.XXXXXX.log)"
+      echo "PROBE_ASSIGNMENT: menjalankan P1 (OPENCUE_ROLE=p1 OPENCUE_JOIN_TOKEN=<token A dari berkas 0600, tidak dicetak>) ..."
+      OPENCUE_PORT="$GAME_PORT_ASSIGN" OPENCUE_ROLE=p1 OPENCUE_JOIN_TOKEN="$JOIN_TOKEN_A" OPENCUE_PROBE_SIGNAL_FILE="$ASSIGN_SIGNAL_FILE" OPENCUE_PROBE_RELEASE_FILE="$ASSIGN_RELEASE_FILE" timeout 150 "$GODOT_BIN" --headless --path "$ROOT/game" "$ASSIGN_PROBE_SCENE" >"$ASSIGN_P1_LOG" 2>&1 &
+      ASSIGN_P1_PID=$!
+      ASSIGN_P1_SLOT=""
+      for _ in $(seq 1 150); do
+        if grep -q "PROBE_SLOT_OK" "$ASSIGN_P1_LOG" 2>/dev/null; then
+          ASSIGN_P1_SLOT="ya"
+          break
+        fi
+        if ! kill -0 "$ASSIGN_P1_PID" 2>/dev/null; then
+          break
+        fi
+        sleep 0.2
+      done
+      if [ -z "$ASSIGN_P1_SLOT" ]; then
+        echo "PROBE_ASSIGNMENT: GAGAL — probe P1 tidak mendapat slot_nya (slot 1) dengan token A." >&2
+        kill "$ASSIGN_P1_PID" 2>/dev/null || true
+      else
+        echo "PROBE_ASSIGNMENT: P1 mendapat slot (menunggu log lengkapnya); menjalankan P2 (OPENCUE_ROLE=p2 OPENCUE_JOIN_TOKEN=<token B dari berkas 0600, tidak dicetak>) ..."
+        OPENCUE_PORT="$GAME_PORT_ASSIGN" OPENCUE_ROLE=p2 OPENCUE_JOIN_TOKEN="$JOIN_TOKEN_B" OPENCUE_PROBE_SIGNAL_FILE="$ASSIGN_SIGNAL_FILE" OPENCUE_PROBE_RELEASE_FILE="$ASSIGN_RELEASE_FILE" timeout 150 "$GODOT_BIN" --headless --path "$ROOT/game" "$ASSIGN_PROBE_SCENE" >"$ASSIGN_P2_LOG" 2>&1 &
+        ASSIGN_P2_PID=$!
+        ASSIGN_P2_SLOT=""
+        for _ in $(seq 1 150); do
+          if grep -q "PROBE_SLOT_OK" "$ASSIGN_P2_LOG" 2>/dev/null; then
+            ASSIGN_P2_SLOT="ya"
+            break
+          fi
+          if ! kill -0 "$ASSIGN_P2_PID" 2>/dev/null; then
+            break
+          fi
+          sleep 0.2
+        done
+        if [ -z "$ASSIGN_P2_SLOT" ]; then
+          echo "PROBE_ASSIGNMENT: GAGAL — probe P2 tidak mendapat slot_nya (slot 2) dengan token B." >&2
+          kill "$ASSIGN_P2_PID" 2>/dev/null || true
+        else
+          echo "PROBE_ASSIGNMENT: P2 mendapat slot; menjalankan bad foreground dengan OPENCUE_JOIN_TOKEN=salah secara eksplisit (wajib ditolak tanpa slot>0) ..."
+          OPENCUE_PORT="$GAME_PORT_ASSIGN" OPENCUE_ROLE=bad OPENCUE_JOIN_TOKEN="salah" timeout 60 "$GODOT_BIN" --headless --path "$ROOT/game" "$ASSIGN_PROBE_SCENE" >"$ASSIGN_BAD_LOG" 2>&1
+          ASSIGN_BAD_RC=$?
+          echo "PROBE_ASSIGNMENT_BAD_EXIT=$ASSIGN_BAD_RC"
+        fi
+      fi
+      if [ -n "$ASSIGN_P1_PID" ]; then
+        wait "$ASSIGN_P1_PID"
+        ASSIGN_P1_RC=$?
+      fi
+      if [ -n "$ASSIGN_P2_PID" ]; then
+        wait "$ASSIGN_P2_PID"
+        ASSIGN_P2_RC=$?
+      fi
+      echo "PROBE_ASSIGNMENT_EXIT p1=${ASSIGN_P1_RC:-belum_jalan} p2=${ASSIGN_P2_RC:-belum_jalan} bad=${ASSIGN_BAD_RC:-belum_jalan}"
+      tampilkan_log_tersembunyi "$ASSIGN_P1_LOG" "Log probe assignment P1"
+      tampilkan_log_tersembunyi "$ASSIGN_P2_LOG" "Log probe assignment P2"
+      if [ -n "$ASSIGN_BAD_RC" ]; then
+        tampilkan_log_tersembunyi "$ASSIGN_BAD_LOG" "Log probe assignment BAD token-salah"
+      fi
+      ASSIGN_P1_OK=0
+      ASSIGN_P2_OK=0
+      ASSIGN_BAD_OK=0
+      if [ "$ASSIGN_P1_RC" = "0" ] && grep -q "PROBE_SLOT_OK" "$ASSIGN_P1_LOG" 2>/dev/null && grep -q "PROBE_OK" "$ASSIGN_P1_LOG" 2>/dev/null; then
+        ASSIGN_P1_OK=1
+      fi
+      if [ "$ASSIGN_P2_RC" = "0" ] && grep -q "PROBE_SLOT_OK" "$ASSIGN_P2_LOG" 2>/dev/null && grep -q "PROBE_OK" "$ASSIGN_P2_LOG" 2>/dev/null; then
+        ASSIGN_P2_OK=1
+      fi
+      if [ "$ASSIGN_BAD_RC" = "0" ] && grep -q "PROBE_BAD_OK alasan=token_assignment_ditolak" "$ASSIGN_BAD_LOG" 2>/dev/null; then
+        ASSIGN_BAD_OK=1
+      fi
+      if [ "$ASSIGN_P1_OK" -eq 1 ] && [ "$ASSIGN_P2_OK" -eq 1 ] && [ "$ASSIGN_BAD_OK" -eq 1 ]; then
+        ASSIGN_PROBE_OK=1
+        echo "PROBE_ASSIGNMENT: LULUS (P1 token A diterima slot benar, P2 token B diterima slot benar, bad token-salah ditolak tanpa slot>0)"
+      else
+        echo "PROBE_ASSIGNMENT: GAGAL (p1_ok=$ASSIGN_P1_OK p2_ok=$ASSIGN_P2_OK bad_token_salah_ok=$ASSIGN_BAD_OK; exit p1=${ASSIGN_P1_RC:-belum_jalan} p2=${ASSIGN_P2_RC:-belum_jalan} bad=${ASSIGN_BAD_RC:-belum_jalan}; log ditampilkan apa adanya di atas selain penyembunyian rahasia)." >&2
+        if [ "$ASSIGN_P1_OK" -ne 1 ] && [ -n "$ASSIGN_P1_RC" ] && [ "$ASSIGN_P1_RC" != "0" ]; then
+          catat_kegagalan "$ASSIGN_P1_RC"
+        elif [ "$ASSIGN_P2_OK" -ne 1 ] && [ -n "$ASSIGN_P2_RC" ] && [ "$ASSIGN_P2_RC" != "0" ]; then
+          catat_kegagalan "$ASSIGN_P2_RC"
+        elif [ "$ASSIGN_BAD_OK" -ne 1 ] && [ -n "$ASSIGN_BAD_RC" ] && [ "$ASSIGN_BAD_RC" != "0" ]; then
+          catat_kegagalan "$ASSIGN_BAD_RC"
+        else
+          catat_kegagalan 1
+        fi
+      fi
+    fi
+
+    if [ -n "$ASSIGN_SERVER_PID" ]; then
+      echo "SERVER_ASSIGNMENT: mematikan dedicated server milik skrip ini (PID $ASSIGN_SERVER_PID) ..."
+      kill "$ASSIGN_SERVER_PID" 2>/dev/null || true
+      wait "$ASSIGN_SERVER_PID" 2>/dev/null || true
+      ASSIGN_SERVER_PID=""
+    fi
+    tampilkan_log_tersembunyi "$ASSIGN_SERVER_LOG" "Log dedicated server assignment (akhir)"
+  fi
+  # Nilai join token tidak lagi diperlukan sesudah probe assignment.
+  JOIN_TOKEN_A=""
+  JOIN_TOKEN_B=""
+  unset JOIN_TOKEN_A JOIN_TOKEN_B
+fi
+
+# ---------------------------------------------------------------------------
+# Tahap VERIFY_ASSIGNMENT — dua bukti penutup rantai assignment:
+# (a) penanda assignment internal pada log dedicated server, dan
+# (b) match assignment TIDAK selesai oleh loopback assignment ini
+# (break probe bukan game over): status bukan finished dan
+# result_source bukan dedicated_server pada bacaan backend memakai
+# token A. Tahap ini sengaja SEBELUM PROBE_REPORTER lama, yang
+# kemudian menyelesaikan match yang sama untuk VERIFY_BACKEND.
+# ---------------------------------------------------------------------------
+echo "=== [VERIFY_ASSIGNMENT] Memverifikasi bukti assignment internal dan match belum selesai oleh loopback ==="
+VERIFY_ASSIGN_OK=0
+if [ "$ASSIGN_CODE_OK" -ne 1 ]; then
+  echo "VERIFY_ASSIGNMENT: SKIPPED — tahap DETEKSI_ASSIGNMENT belum lulus (BLOCKED sudah tercatat)." >&2
+elif [ "$ASSIGN_SERVER_OK" -ne 1 ] || [ "$ASSIGN_PROBE_OK" -ne 1 ]; then
+  echo "VERIFY_ASSIGNMENT: SKIPPED — tahap SERVER_ASSIGNMENT/PROBE_ASSIGNMENT belum lulus (server_ok=$ASSIGN_SERVER_OK probe_ok=$ASSIGN_PROBE_OK), jadi tidak ada bukti assignment yang dapat diverifikasi." >&2
+else
+  VERIFY_ASSIGN_LOG_OK=0
+  if grep -q "SERVER_ASSIGNMENT_OK" "$ASSIGN_SERVER_LOG" 2>/dev/null; then
+    VERIFY_ASSIGN_LOG_OK=1
+    echo "VERIFY_ASSIGNMENT: bukti log server ditemukan (penanda assignment internal)."
+  else
+    echo "VERIFY_ASSIGNMENT: GAGAL — penanda assignment internal tidak ditemukan pada log server sesudah probe; klaim GET assignment internal terpakai tidak diakui tanpa bukti log itu." >&2
+  fi
+  VERIFY_ASSIGN_BACKEND_OK=0
+  if [ ! -s "$TOKENS_FILE" ]; then
+    echo "VERIFY_ASSIGNMENT: GAGAL — berkas token sementara $TOKENS_FILE tidak ada/kosong; token A untuk verifikasi tidak tersedia." >&2
+  else
+    TOKEN_A_ASSIGN="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); v=d.get("player_a_token", ""); print(v if isinstance(v, str) else "")' "$TOKENS_FILE" 2>/dev/null)" || TOKEN_A_ASSIGN=""
+    if [ -z "$TOKEN_A_ASSIGN" ]; then
+      echo "VERIFY_ASSIGNMENT: GAGAL — player_a_token tidak terbaca dari berkas token sementara." >&2
+    else
+      ASSIGN_VERIFY_FILE="$(mktemp /tmp/opencode/proof_assign_verify.XXXXXX.json)"
+      KODE_VERIFY_ASSIGN="$(curl -s -o "$ASSIGN_VERIFY_FILE" -w '%{http_code}' --max-time 10 -H "Authorization: Bearer $TOKEN_A_ASSIGN" "http://127.0.0.1:$API_PORT/api/v1/players/$PLAYER_A_ID/matches" 2>/dev/null)" || KODE_VERIFY_ASSIGN=""
+      unset TOKEN_A_ASSIGN
+      if [ "$KODE_VERIFY_ASSIGN" != "200" ]; then
+        echo "VERIFY_ASSIGNMENT: GAGAL — GET daftar match pemain A membalas HTTP '${KODE_VERIFY_ASSIGN:-tidak ada balasan}', bukan 200." >&2
+      else
+        VERIFY_ASSIGN_PARSED="$(python3 - "$ASSIGN_VERIFY_FILE" "$MATCH_ID" <<'PYEOF_INNER'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as berkas:
+        data = json.load(berkas)
+except Exception:
+    data = {}
+matches = data.get("matches", []) if isinstance(data, dict) else []
+target = sys.argv[2]
+lines = ["found=0"]
+for match in matches:
+    if isinstance(match, dict) and str(match.get("id")) == target:
+        lines = ["found=1"]
+        for key in ("status", "winner_id", "result_source"):
+            value = match.get(key)
+            lines.append(key + "=" + ("" if value is None else str(value)))
+        break
+print("\n".join(lines))
+PYEOF_INNER
+)"
+        VA_FOUND=""
+        VA_STATUS=""
+        VA_WINNER=""
+        VA_SOURCE=""
+        while IFS='=' read -r kunci nilai; do
+          case "$kunci" in
+            found) VA_FOUND="$nilai" ;;
+            status) VA_STATUS="$nilai" ;;
+            winner_id) VA_WINNER="$nilai" ;;
+            result_source) VA_SOURCE="$nilai" ;;
+          esac
+        done <<< "$VERIFY_ASSIGN_PARSED"
+        if [ "$VA_FOUND" != "1" ]; then
+          echo "VERIFY_ASSIGNMENT: GAGAL — match_id $MATCH_ID tidak ditemukan pada daftar match pemain A." >&2
+        else
+          echo "VERIFY_ASSIGNMENT: match terbaca dari backend: status=$VA_STATUS winner_id=$VA_WINNER result_source=$VA_SOURCE"
+          if [ "$VA_STATUS" = "finished" ]; then
+            echo "VERIFY_ASSIGNMENT: GAGAL — match sudah finished oleh loopback assignment, padahal break probe bukan game over; match assignment tidak boleh selesai otomatis pada tahap ini." >&2
+          elif [ "$VA_SOURCE" = "dedicated_server" ]; then
+            echo "VERIFY_ASSIGNMENT: GAGAL — result_source sudah dedicated_server oleh loopback assignment; match assignment seharusnya belum selesai pada tahap ini." >&2
+          else
+            VERIFY_ASSIGN_BACKEND_OK=1
+            echo "VERIFY_ASSIGNMENT: bukti backend ditemukan (match belum selesai oleh loopback assignment)."
+          fi
+        fi
+      fi
+    fi
+  fi
+  if [ "$VERIFY_ASSIGN_LOG_OK" -eq 1 ] && [ "$VERIFY_ASSIGN_BACKEND_OK" -eq 1 ]; then
+    VERIFY_ASSIGN_OK=1
+    echo "VERIFY_ASSIGNMENT: LULUS (assignment internal terbukti dari log server; match assignment belum selesai oleh loopback — break bukan game over)"
+  else
+    catat_kegagalan 1
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -656,6 +1141,7 @@ PYEOF_INNER
 fi
 
 echo "KETERBATASAN UJI INI (disengaja, dinyatakan eksplisit):"
+echo "- Rantai assignment pada harness ini berhenti pada verifikasi slot/kebenaran token dan match belum selesai (break bukan game over). Tahap reporter-to-backend pada game over sungguhan dari sesi dedicated server assignment TETAP di luar harness assignment ini; penyelesaian match yang sama sesudahnya oleh PROBE_REPORTER adalah rantai lama (probe reporter), bukan bukti game-over sesi assignment."
 echo "- match_id lewat env OPENCUE_BACKEND_MATCH_ID adalah binding prototype uji ini, bukan bukti pengikatan sesi dedicated server produksi ke match backend."
 echo "- probe reporter memproduksi hash dari rekaman sesi lokalnya sendiri (mensimulasikan produksi hash dedicated server); rantai server_main -> backend pada game_over sungguhan BELUM dicakup uji ini."
 echo "- backend menyimpan replay_hash apa adanya dan tidak memverifikasi isi replay (lihat handler matches); uji ini membuktikan rantai tersimpan, bukan kebenaran isi replay."

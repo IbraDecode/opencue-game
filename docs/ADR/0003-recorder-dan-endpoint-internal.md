@@ -52,6 +52,80 @@
    asal-usul) dibangun; hash kanonik dari sisi producer saja tidak
    menutup gerbang itu.
 
+## Keputusan assignment sprint ini (tim-match-binding)
+
+Subseksi ini **melengkapi dan memperketat** butir 3 dan 4 di atas
+untuk pertandingan yang memakai mode assignment sprint binding ini.
+Jalur lama tanpa assignment (binding `match_id` lewat env saja)
+tetap dibaca sebagai prototype loopback seperti tertulis di atas.
+
+1. **Match backend memiliki assignment record.** Setiap match yang
+   memakai binding assignment mempunyai tepat satu assignment
+   record yang memuat kedua peserta, mode pertandingan, satu
+   token gabung (*join token*) mentah per pemain
+   (`join_token_player1`/`join_token_player2`), dan *expiry*
+   (masa berlaku satu jam sejak assignment dibuat). Record ini
+   dibuat secara *lazy* pada panggilan peserta pertama yang
+   mengembalikan assignment secara idempoten. Tabel
+   penyimpanannya, kolom `matches.replay_signature`, endpoint
+   peserta, dan endpoint internal assignment dicatat di
+   `docs/12-DATABASE.md` dan `docs/07-BACKEND.md`.
+2. **Server Godot mengambil assignment dan memverifikasi token saat
+   hello.** Pada mode assignment, dedicated server mengambil
+   assignment lewat endpoint internal
+   (`GET /internal/matches/{id}/assignment`, header
+   `X-Server-Token`) dan memverifikasi token gabung yang disajikan
+   klien saat hello dengan membandingkan SHA-256 token terhadap
+   `token_hash_player1`/`token_hash_player2` assignment. Pada mode
+   assignment, **slot ditentukan oleh token** yang lolos
+   verifikasi — bukan oleh urutan connect. Token yang salah atau
+   bukan milik peserta match itu tidak memberikan slot (peer
+   ditolak). Pengambilan assignment yang gagal membuat server
+   tetap listen pada mode loopback lama: assignment bersifat
+   opsional per konfigurasi sprint ini.
+3. **Replay server kini persisten ke berkas.** Pada game over,
+   replay server ditulis ke satu berkas JSON di dalam direktori
+   yang ditentukan env `OPENCUE_REPLAY_DIR` (default
+   `user://replays/server` bila env itu kosong), disertai berkas
+   `.sig` berisi tanda tangan hasil. Ini menutup batas "salinan
+   server hanya hidup di memori proses" dalam cakupan prototype
+   loopback sprint ini.
+4. **Hasil internal kini ditandatangani HMAC.** Laporan hasil ke
+   endpoint internal wajib membawa `replay_signature`, yaitu HMAC
+   atas tuple persis
+   `(match_id|winner|replay_hash|config_version)`. Backend
+   menyimpan tanda tangan itu pada kolom
+   `matches.replay_signature` (rincian field dan verifikasinya di
+   `docs/07-BACKEND.md`).
+
+### Batas yang masih terbuka setelah keputusan ini
+
+- **Token mentah assignment masih tersimpan di basis data pada
+  prototype ini.** Itu batas yang disengaja dicatat, bukan desain
+  akhir: desain targetnya token gabung hanya dikembalikan sekali
+  kepada peserta yang berhak dan basis data hanya menyimpan
+  hash-nya.
+- **Expiry assignment belum ditegakkan.** Masa berlaku satu jam
+  dicatat pada `expires_at` dan diteruskan ke dedicated server,
+  tetapi backend tidak memvalidasi ulang kedaluwarsa token pada
+  sprint ini dan server hanya mewajibkan field itu ada. Penegakan
+  expiry adalah pekerjaan lanjutan.
+- **Token lobby reconnect tetap dapat ditebak.** Token reconnect
+  per slot pada lobby loopback tetap penanda resync prototype,
+  bukan kontrol akses (lihat ADR 0002 dan `docs/06-MULTIPLAYER.md`).
+  Join token assignment pada subseksi ini tidak mengubah batas
+  token reconnect tersebut.
+- **Binding ini masih satu server loopback.** Sprint ini tidak
+  membangun assignment per-instance dengan peluncuran satu proses
+  server khusus per match; satu proses server loopback tetap
+  melayani binding assignment pada cakupan sprint ini.
+- **Replay belum terverifikasi backend terhadap isi.** Backend Go
+  tetap tidak mensimulasikan bola, tidak membaca berkas replay di
+  server, dan tidak membuktikan bahwa `replay_hash` cocok dengan
+  isi replay pertandingan tertentu. Tanda tangan HMAC di atas
+  hanya mengikat tuple hasil yang dikirimkan; ia bukan verifikasi
+  isi replay dan bukan bukti anti-cheat yang selesai.
+
 ## Konsekuensi
 
 - Recorder menangani aksi `place` (penempatan bola saat
@@ -114,3 +188,11 @@ mencantumkan angka jumlah pemeriksaan.
 - **Persistensi server**: rekaman server masih hanya hidup di
   memori proses; belum ada salinan server persisten yang dapat
   diaudit belakangan.
+
+Catatan pelengkap: tiga gerbang di atas adalah status sprint rantai
+bukti. Keputusan assignment sprint binding ini (subseksi
+"Keputusan assignment sprint ini" di atas) memperketat ketiganya
+untuk mode assignment — binding peserta lewat assignment record,
+tanda tangan HMAC hasil internal, dan persistensi replay server ke
+`OPENCUE_REPLAY_DIR` — dengan batas terbuka yang dinyatakan eksplisit
+di subseksi tersebut.

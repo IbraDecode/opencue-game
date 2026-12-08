@@ -17,6 +17,8 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -26,6 +28,12 @@ import (
 
 // RatingAwal adalah rating pemain baru.
 const RatingAwal = 1000
+
+// DurasiBerlakuAssignment adalah masa berlaku token join pada assignment
+// match (keputusan prototipe loopback: satu jam sejak assignment dibuat).
+// Token kedaluwarsa tidak divalidasi ulang oleh backend pada sprint ini;
+// field expires_at dicatat agar dedicated server/klien dapat menampilkannya.
+const DurasiBerlakuAssignment = time.Hour
 
 // Mode permainan yang valid.
 const (
@@ -113,7 +121,9 @@ type Player struct {
 // ResultSource mencatat asal hasil: "participants" untuk jalur peserta
 // biasa, "dedicated_server" untuk hasil dari server pertandingan.
 // ReplayHash hanya terisi pada jalur dedicated server; nil pada tempat
-// lain sehingga terserialisasi sebagai null.
+// lain sehingga terserialisasi sebagai null. ReplaySignature adalah
+// tanda tangan HMAC-SHA256 hex dari hasil dedicated server; nil pada
+// jalur peserta sehingga terserialisasi sebagai null.
 type Match struct {
 	ID               int64         `json:"id"`
 	Mode             string        `json:"mode"`
@@ -125,9 +135,30 @@ type Match struct {
 	ReportedByID     *int64        `json:"reported_by_id"`
 	ResultSource     string        `json:"result_source"`
 	ReplayHash       *string       `json:"replay_hash"`
+	ReplaySignature  *string       `json:"replay_signature"`
 	EloChanges       map[int64]int `json:"elo_changes"`
 	CreatedAt        time.Time     `json:"-"`
 	FinishedAt       *time.Time    `json:"-"`
+}
+
+// Assignment adalah pengikatan satu match backend ke sesi dedicated
+// server Godot: satu token join berbeda per pemain. Token mentah
+// disimpan apa adanya pada prototipe loopback ini (lihat README
+// backend — keterbatasan eksplisit) dan field token sengaja TIDAK
+// diserialisasi ke JSON (json:"-") agar handler tidak dapat
+// membocorkan token pemain lain secara tidak sengaja; handler
+// peserta hanya mengembalikan token milik pemanggil melalui DTO
+// sendiri, dan handler internal hanya mengembalikan hash SHA-256
+// token.
+type Assignment struct {
+	MatchID          int64     `json:"match_id"`
+	Player1ID        int64     `json:"player1_id"`
+	Player2ID        int64     `json:"player2_id"`
+	Mode             string    `json:"mode"`
+	JoinTokenPlayer1 string    `json:"-"`
+	JoinTokenPlayer2 string    `json:"-"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	CreatedAt        time.Time `json:"-"`
 }
 
 // Friendship adalah satu baris relasi pertemanan antar dua pemain.
@@ -226,11 +257,24 @@ type Store interface {
 	// (dedicated server Godot), dengan semantik penyelesaian yang sama
 	// persis seperti FinishMatch (Elo ranked, statistik, riwayat).
 	// Dalam transaksi yang sama, result_source disimpan
-	// "dedicated_server" dan replayHash disimpan apa adanya (string
-	// kosong disimpan sebagai NULL/null). Match yang sudah finished
-	// menghasilkan ErrMatchFinished; winner bukan peserta menghasilkan
-	// ErrInvalidWinner.
-	FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash string) (*Match, error)
+	// "dedicated_server" dan replayHash/replaySignature disimpan apa
+	// adanya (string kosong disimpan sebagai NULL/null).
+	// Verifikasi tanda tangan HMAC adalah tugas handler, bukan store.
+	// Match yang sudah finished menghasilkan ErrMatchFinished; winner
+	// bukan peserta menghasilkan ErrInvalidWinner.
+	FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash, replaySignature string) (*Match, error)
+
+	// CreateOrGetAssignment mengambil assignment match, atau membuat
+	// satu assignment baru (token join acak 32 byte hex per pemain,
+	// kedaluwarsa DurasiBerlakuAssignment) bila belum ada. Match yang
+	// tidak ada menghasilkan ErrNotFound; match yang sudah finished
+	// menghasilkan ErrMatchFinished (assignment hanya untuk match
+	// pending). Panggilan ulang bersifat idempoten: assignment dan
+	// token yang sama dikembalikan.
+	CreateOrGetAssignment(ctx context.Context, matchID int64) (*Assignment, error)
+	// GetAssignment mengambil assignment berdasarkan match ID.
+	// Assignment yang belum dibuat menghasilkan ErrNotFound.
+	GetAssignment(ctx context.Context, matchID int64) (*Assignment, error)
 
 	// CreateFriendRequest membuat permintaan pertemanan pending dari
 	// requesterID ke addresseeID. Requester sama dengan addressee
@@ -307,6 +351,10 @@ func copyMatch(m *Match) *Match {
 		h := *m.ReplayHash
 		c.ReplayHash = &h
 	}
+	if m.ReplaySignature != nil {
+		s := *m.ReplaySignature
+		c.ReplaySignature = &s
+	}
 	if m.EloChanges != nil {
 		c.EloChanges = make(map[int64]int, len(m.EloChanges))
 		for k, v := range m.EloChanges {
@@ -314,6 +362,26 @@ func copyMatch(m *Match) *Match {
 		}
 	}
 	return &c
+}
+
+// copyAssignment membuat salinan assignment agar pemanggil tidak dapat
+// memutasi keadaan internal store melalui pointer yang dikembalikan.
+func copyAssignment(a *Assignment) *Assignment {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	return &c
+}
+
+// buatTokenAssignment membuat satu token join assignment: 32 byte acak
+// kriptografis dari crypto/rand, dihex menjadi 64 karakter [0-9a-f].
+func buatTokenAssignment() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("membuat token assignment: %w", err)
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // pairKey membuat kunci pasangan dua pemain "<minID>:<maxID>" agar

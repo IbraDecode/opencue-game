@@ -34,7 +34,10 @@ players (id, email, username, display_name, password_hash, rating,
          wins, losses, draws, created_at)
 matches (id, mode, player1_id, player2_id, status, winner_id,
          reported_winner_id, reported_by_id, result_source,
-         replay_hash, created_at, finished_at)
+         replay_hash, replay_signature, created_at, finished_at)
+match_assignments (match_id, player1_id, player2_id, mode,
+                   join_token_player1, join_token_player2,
+                   expires_at, created_at)
 friendships (id, requester_id, addressee_id, status, pair_key,
              created_at, updated_at)
 ranking_history (id, match_id, player_id, rating_before, rating_after,
@@ -77,6 +80,8 @@ PATCH  /api/v1/players/me
 GET    /api/v1/players/{id}
 GET    /api/v1/players/{id}/matches
 POST   /api/v1/matches
+POST   /api/v1/matches/{id}/assignment
+GET    /api/v1/matches/{id}/assignment
 POST   /api/v1/matches/{id}/result
 POST   /api/v1/matchmaking/queue
 DELETE /api/v1/matchmaking/queue
@@ -110,12 +115,52 @@ dilindungi autentikasi token Bearer.
 
 ### Endpoint internal dedicated server (jalur integritas hasil target)
 
-Di luar `/api/v1/*`, backend menyediakan satu endpoint internal
-khusus dedicated server Godot:
+Di luar `/api/v1/*`, backend menyediakan endpoint internal khusus
+dedicated server Godot:
 
 ```text
+GET  /internal/matches/{id}/assignment
 POST /internal/matches/{id}/result
 ```
+
+Kedua endpoint internal ini memakai pengamanan yang sama: tanpa
+token Bearer pemain, wajib membawa header `X-Server-Token` yang
+harus sama dengan nilai lingkungan `GODOT_SERVER_TOKEN` pada
+backend, dan keduanya **dinonaktifkan** (membalas `503`) bila
+`GODOT_SERVER_TOKEN` kosong.
+
+- **`GET /internal/matches/{id}/assignment`** (sprint binding
+  assignment) adalah jalur dedicated server mengambil assignment
+  record satu match: `match_id`, `player1_id`, `player2_id`,
+  `mode`, `token_hash_player1`, `token_hash_player2` (hash SHA-256
+  hex token gabung mentah tiap pemain, dihitung backend handler),
+  dan `expires_at`. Respons jalur internal ini **tidak** membawa
+  token gabung mentah, dan membalas `404` bila assignment match
+  itu belum dibuat lewat endpoint peserta. Server memakai hash
+  inilah untuk memverifikasi token yang disajikan klien saat
+  hello — pada mode assignment, token yang lolos verifikasi
+  menentukan slot klien itu (`token_hash_player1` -> slot 1,
+  `token_hash_player2` -> slot 2), bukan urutan connect (lihat
+  `docs/06-MULTIPLAYER.md` dan ADR 0003). *Expiry* diteruskan
+  apa adanya; dedicated server hanya mewajibkan field itu ada
+  dan backend tidak memvalidasi ulang kedaluwarsanya pada sprint
+  ini.
+- **Endpoint assignment peserta**
+  `/api/v1/matches/{id}/assignment` berada di dalam `/api/v1/*`
+  sehingga dilindungi autentikasi Bearer seperti endpoint
+  peserta lain, dan hanya boleh dipakai peserta match itu
+  (pemanggil bukan peserta ditolak). Ia memakai satu pola
+  routing dengan dua metode: **`POST`** membuat assignment bila
+  belum ada dan selalu membalas `200` dengan token milik
+  pemanggil — panggilan ulang idempoten mengembalikan assignment
+  dan token yang sama, sedangkan match yang sudah selesai
+  ditolak konflik; **`GET`** hanya mengembalikan assignment yang
+  sudah dibuat lewat `POST` (`404` bila belum dibuat). Kedua
+  metode mengembalikan `match_id`, `player1_id`, `player2_id`,
+  `mode`, `join_token` milik pemanggil sendiri, dan
+  `expires_at`; token peserta lain tidak pernah dikembalikan
+  lewat endpoint ini. Token inilah yang disajikan klien kepada
+  dedicated server saat hello pada mode assignment.
 
 - Endpoint ini **bukan** endpoint pemain: ia tidak memakai token
   Bearer pemain, melainkan wajib membawa header `X-Server-Token`
@@ -124,29 +169,44 @@ POST /internal/matches/{id}/result
   internal ini **dinonaktifkan** dan membalas `503` — layanan
   tidak menerima penyelesaian hasil lewat jalur internal itu
   sama sekali. Body-nya memakai `winner_id` (0 berarti seri,
-  seperti jalur peserta) dan `replay_hash` yang **wajib berformat
+  seperti jalur peserta), `replay_hash` yang **wajib berformat
   SHA-256 hex lowercase 64 karakter** (tepat 64 karakter
   heksadesimal `[0-9a-f]{64}`, bentuk yang dihasilkan
   `BackendReporter.sha256_hex()` di sisi Godot) — sprint rantai
   bukti menggantikan aturan lama yang memperlakukan hash sebagai
-  string bebas. Hash yang tidak memenuhi format itu ditolak dan
-  match tidak diselesaikan lewat jalur internal.
+  string bebas — dan, sejak sprint binding assignment, dua field
+  wajib tambahan: `config_version` sesi yang menandatangani hasil
+  dan `replay_signature`. `replay_signature` adalah HMAC atas
+  tuple persis `(match_id|winner|replay_hash|config_version)`
+  dengan kunci token server (`GODOT_SERVER_TOKEN`), dalam bentuk
+  hex lowercase 64 karakter; `winner` pada tuple adalah nilai
+  `winner_id` yang dikirim pada body yang sama. Backend
+  menghitung ulang HMAC atas tuple yang diterima dan hanya
+  menyelesaikan match bila tanda tangan itu cocok; field yang
+  hilang atau berformat salah ditolak sebagai kesalahan validasi,
+  tanda tangan yang tidak cocok ditolak sebagai tidak valid, dan
+  dalam kedua kasus match tidak diselesaikan lewat jalur internal. Hash yang tidak
+  memenuhi format itu juga ditolak dan match tidak diselesaikan
+  lewat jalur internal.
 - Berbeda dari `POST /api/v1/matches/{id}/result` yang mencatat
   laporan peserta dan menunggu konfirmasi dua pihak, jalur
   internal menyelesaikan match secara langsung dengan semantik
   penyelesaian yang sama (Elo `K=32` dan `ranking_history` untuk
   ranked, statistik W/L/D, status `finished`). Dalam penyelesaian
-  yang sama backend menyimpan `result_source = 'dedicated_server'`
-  dan `replay_hash` terformat yang dikirim pemanggil. Diskusi
+  yang sama backend menyimpan `result_source = 'dedicated_server'`,
+  `replay_hash` terformat yang dikirim pemanggil, dan
+  `replay_signature` yang lolos verifikasi HMAC di atas pada
+  kolom `matches.replay_signature`. Diskusi
   konsistensi `result_source` yang perlu dijaga: label
   `dedicated_server` pada jalur internal kini **selalu** disertai
   `replay_hash` berformat SHA-256 hex 64 karakter — tidak ada lagi
   kasus hash kosong yang disimpan `NULL` pada jalur ini; jalur
   peserta biasa tetap `result_source = 'participants'` dengan
-  `replay_hash = NULL` (rincian kolom di `docs/12-DATABASE.md`).
-  Dengan kata lain, pasangan nilai (`dedicated_server` + hash) dan
-  (`participants` + `NULL`) adalah dua semantik penyelesaian yang
-  berbeda dan tidak boleh dicampur dalam dokumentasi.
+  `replay_hash = NULL` dan `replay_signature = NULL` (rincian kolom
+  di `docs/12-DATABASE.md`). Dengan kata lain, pasangan nilai
+  (`dedicated_server` + hash + tanda tangan) dan (`participants` +
+  `NULL`) adalah dua semantik penyelesaian yang berbeda dan tidak
+  boleh dicampur dalam dokumentasi.
 - Jalur ini adalah **jalur integritas hasil target**: hasil resmi
   ditujukan untuk berasal dari server pertandingan yang
   authoritative, bukan dari laporan sepihak peserta.
@@ -155,10 +215,14 @@ POST /internal/matches/{id}/result
   tidak membuktikan bahwa `replay_hash` yang diterima cocok
   dengan replay yang benar-benar dimainkan — kewajiban format
   SHA-256 hex 64 karakter hanyalah validasi bentuk, bukan
-  verifikasi isi terhadap rekaman, dan replay recorder sendiri
-  belum ditandatangani. Jadi endpoint ini menyediakan
-  sisi backend dari jalur tersebut, bukan klaim anti-cheat yang
-  sudah selesai.
+  verifikasi isi terhadap rekaman. Sejak sprint binding
+  assignment, `replay_signature` memang ditandatangani dan
+  diverifikasi backend atas tuple hasil, tetapi tanda tangan itu
+  hanya mengikat tuple yang dikirimkan — backend tetap tidak
+  membaca berkas replay server dan tidak membuktikan bahwa hash
+  yang diterima cocok dengan isi rekaman pertandingan tertentu.
+  Jadi endpoint ini menyediakan sisi backend dari jalur tersebut,
+  bukan klaim anti-cheat yang sudah selesai.
 
 Kelompok rancangan berikut **BELUM diimplementasikan**:
 
@@ -217,12 +281,27 @@ backend Go) kini pada format `opencue-replay` versi 2:
   `docs/06-MULTIPLAYER.md` dan ADR 0003).
 - Recorder playable lokal **belum terintegrasi**; integrasi sprint
   ini adalah jalur server loopback dan klien multiplayer-nya.
-- Replay **belum ditandatangani** (siapa pun dapat memfabrikasi
-  JSON yang konsisten), sehingga belum menjadi bukti anti-cheat —
-  batasan yang sama berlaku bagi `replay_hash` pada endpoint
-  internal di atas: kewajiban format SHA-256 hex 64 karakter
-  memvalidasi bentuk hash, bukan membuktikan isinya cocok dengan
-  rekaman pertandingan tertentu. Bagian ini tidak mengklaim hasil
+- Pada sprint binding assignment, jalur producer di atas diperketat
+  untuk mode assignment: peserta dan token gabung tidak lagi hanya
+  datang dari pemetaan env manual — dedicated server mengambil
+  assignment record lewat `GET /internal/matches/{id}/assignment`,
+  replay server ditulis persisten ke berkas pada game over
+  (direktori env `OPENCUE_REPLAY_DIR`, default
+  `user://replays/server` bila env itu kosong, disertai berkas
+  `.sig` berisi tanda tangan hasil), dan laporan internal wajib
+  membawa `replay_signature` atas
+  `(match_id|winner|replay_hash|config_version)`. Batasnya tetap
+  sama: binding ini masih satu server loopback (bukan assignment
+  per-instance dengan peluncuran server per match), token gabung
+  mentah assignment masih tersimpan di basis data prototype, dan
+  token lobby reconnect tetap dapat ditebak (lihat ADR 0003).
+- Isi replay **belum terverifikasi backend** (siapa pun dapat
+  memfabrikasi JSON yang konsisten), sehingga belum menjadi bukti
+  anti-cheat — batasan yang sama berlaku bagi `replay_hash` dan
+  `replay_signature` pada endpoint internal di atas: format hash
+  memvalidasi bentuknya dan tanda tangan hanya mengikat tuple
+  hasil, bukan membuktikan isinya cocok dengan rekaman
+  pertandingan tertentu. Bagian ini tidak mengklaim hasil
   pengujian apa pun; verifikasi dinyatakan oleh pemimpin tim.
 
 ## Peringatan jujur sprint ini

@@ -281,6 +281,95 @@ paths:
           $ref: '#/components/responses/MatchNotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+  /api/v1/matches/{id}/assignment:
+    post:
+      tags: [matches]
+      summary: Membuat atau mengambil assignment match pemanggil
+      description: >-
+        Hanya peserta. Membuat assignment (token join acak per pemain)
+        bila belum ada, atau mengembalikan assignment yang ada;
+        selalu membalas 200 (pembuatan pertama dan panggilan ulang
+        idempoten sama-sama 200). Balasan hanya memuat join_token
+        milik pemanggil. Match yang sudah selesai ditolak 409.
+      security:
+        - bearerAuth: []
+      operationId: createOrGetMatchAssignment
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Assignment dengan token milik pemanggil saja.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Assignment'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Hanya peserta yang dapat mengakses assignment ini.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: forbidden
+                  message: Hanya peserta pertandingan yang dapat mengakses assignment ini.
+        '404':
+          $ref: '#/components/responses/MatchNotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    get:
+      tags: [matches]
+      summary: Mengambil assignment match pemanggil
+      description: >-
+        Hanya peserta. Hanya mengembalikan assignment yang sudah
+        dibuat lewat POST; bila belum dibuat membalas 404. Balasan
+        hanya memuat join_token milik pemanggil.
+      security:
+        - bearerAuth: []
+      operationId: getMatchAssignment
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Assignment yang sudah dibuat, dengan token milik pemanggil saja.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Assignment'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Hanya peserta yang dapat mengakses assignment ini.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: forbidden
+                  message: Hanya peserta pertandingan yang dapat mengakses assignment ini.
+        '404':
+          description: Pertandingan tidak ditemukan, atau assignment belum dibuat.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: not_found
+                  message: Assignment pertandingan belum dibuat.
   /api/v1/matchmaking/queue:
     post:
       tags: [matchmaking]
@@ -570,9 +659,14 @@ paths:
       description: >-
         Di luar /api/v1 dan tanpa Bearer pemain. Header X-Server-Token
         dibandingkan constant-time dengan env GODOT_SERVER_TOKEN;
-        bila env kosong endpoint nonaktif (503 disabled). Hasil
-        diterapkan langsung (result_source dedicated_server,
-        replay_hash tersimpan) melewati konfirmasi dua pihak.
+        bila env kosong endpoint nonaktif (503 disabled). Body wajib
+        memuat winner_id, replay_hash (SHA-256 hex 64), config_version
+        (integer >= 1), dan replay_signature (HMAC-SHA256 hex 64 dengan
+        kunci byte GODOT_SERVER_TOKEN atas pesan
+        "<matchID>|<winnerID>|<replayHash>|<configVersion>"; format
+        salah 400, tanda tangan salah 401). Hasil diterapkan langsung
+        (result_source dedicated_server, replay_hash dan
+        replay_signature tersimpan) melewati konfirmasi dua pihak.
       security:
         - serverToken: []
       operationId: submitInternalMatchResult
@@ -599,7 +693,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
-          description: Token server tidak valid.
+          description: Token server tidak valid, atau tanda tangan hasil tidak valid (pesan generik).
           content:
             application/json:
               schema:
@@ -612,6 +706,63 @@ paths:
           $ref: '#/components/responses/MatchNotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '503':
+          description: Endpoint internal server tidak aktif (env token kosong).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: disabled
+                  message: Endpoint internal server tidak aktif.
+  /internal/matches/{id}/assignment:
+    get:
+      tags: [internal]
+      summary: Assignment match untuk dedicated server (hash token)
+      description: >-
+        Di luar /api/v1 dan tanpa Bearer pemain. Header X-Server-Token
+        dibandingkan constant-time dengan env GODOT_SERVER_TOKEN;
+        bila env kosong endpoint nonaktif (503 disabled). Balasan
+        memuat hash SHA-256 hex token kedua pemain (bukan token
+        mentah). Assignment yang belum dibuat membalas 404.
+      security:
+        - serverToken: []
+      operationId: getInternalMatchAssignment
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Assignment dengan hash SHA-256 token kedua pemain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InternalAssignment'
+        '401':
+          description: Token server tidak valid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: unauthorized
+                  message: Token server tidak valid.
+        '404':
+          description: Pertandingan tidak ditemukan, atau assignment belum dibuat.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: not_found
+                  message: Assignment pertandingan belum dibuat.
         '503':
           description: Endpoint internal server tidak aktif (env token kosong).
           content:
@@ -636,8 +787,10 @@ components:
       name: X-Server-Token
       description: >-
         Shared secret tunggal dedicated server Godot dari env
-        GODOT_SERVER_TOKEN, dibandingkan constant-time. Kosong berarti
-        endpoint internal nonaktif (503). Rotasi per-server belum ada.
+        GODOT_SERVER_TOKEN, dibandingkan constant-time; byte token yang
+        sama adalah kunci HMAC-SHA256 replay_signature pada hasil
+        internal. Kosong berarti endpoint internal nonaktif (503).
+        Rotasi per-server belum ada.
   parameters:
     PlayerId:
       name: id
@@ -701,7 +854,7 @@ components:
           example: 0
     Match:
       type: object
-      required: [id, mode, player1_id, player2_id, status, winner_id, result_source, replay_hash, elo_changes]
+      required: [id, mode, player1_id, player2_id, status, winner_id, result_source, replay_hash, replay_signature, elo_changes]
       properties:
         id:
           type: integer
@@ -736,10 +889,23 @@ components:
         replay_hash:
           type: string
           nullable: true
-          maxLength: 128
+          minLength: 64
+          maxLength: 64
+          pattern: '^[0-9a-f]{64}$'
           description: >-
             Hash replay SHA-256 hex lowercase 64 karakter ([0-9a-f]{64})
             dari dedicated server; null bila kosong/belum ada.
+          example: null
+        replay_signature:
+          type: string
+          nullable: true
+          minLength: 64
+          maxLength: 64
+          pattern: '^[0-9a-f]{64}$'
+          description: >-
+            Tanda tangan HMAC-SHA256 hex lowercase 64 karakter atas
+            "<matchID>|<winnerID>|<replayHash>|<configVersion>" dari
+            dedicated server; null bila kosong/belum ada (jalur peserta).
           example: null
         elo_changes:
           type: object
@@ -830,7 +996,7 @@ components:
           example: removed
     InternalMatchResultRequest:
       type: object
-      required: [winner_id]
+      required: [winner_id, replay_hash, config_version, replay_signature]
       properties:
         winner_id:
           type: integer
@@ -847,6 +1013,99 @@ components:
             dari dedicated server Godot; format lain ditolak 400.
             Hash yang valid disimpan apa adanya.
           example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        config_version:
+          type: integer
+          minimum: 1
+          description: >-
+            Wajib versi format konfigurasi fisika recorder server
+            (integer >= 1); hilang atau kurang dari 1 ditolak 400.
+            Nilai ini ikut dalam pesan HMAC replay_signature.
+          example: 2
+        replay_signature:
+          type: string
+          minLength: 64
+          maxLength: 64
+          pattern: '^[0-9a-f]{64}$'
+          description: >-
+            Wajib HMAC-SHA256 hex lowercase 64 karakter dengan kunci
+            byte GODOT_SERVER_TOKEN atas pesan
+            "<matchID>|<winnerID>|<replayHash>|<configVersion>".
+            Format salah ditolak 400; tanda tangan salah ditolak 401
+            dengan pesan "Tanda tangan hasil tidak valid.".
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    Assignment:
+      type: object
+      required: [match_id, player1_id, player2_id, mode, join_token, expires_at]
+      properties:
+        match_id:
+          type: integer
+          format: int64
+          example: 7
+        player1_id:
+          type: integer
+          format: int64
+          example: 1
+        player2_id:
+          type: integer
+          format: int64
+          example: 2
+        mode:
+          type: string
+          enum: [ranked, casual]
+          example: ranked
+        join_token:
+          type: string
+          minLength: 64
+          maxLength: 64
+          pattern: '^[0-9a-f]{64}$'
+          description: >-
+            Token join milik pemanggil saja (32 byte acak dihex);
+            token lawan tidak pernah dikembalikan pada endpoint ini.
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        expires_at:
+          type: string
+          format: date-time
+          description: Kedaluwarsa assignment dalam format RFC3339.
+          example: '2026-12-08T12:00:00Z'
+    InternalAssignment:
+      type: object
+      required: [match_id, player1_id, player2_id, mode, token_hash_player1, token_hash_player2, expires_at]
+      properties:
+        match_id:
+          type: integer
+          format: int64
+          example: 7
+        player1_id:
+          type: integer
+          format: int64
+          example: 1
+        player2_id:
+          type: integer
+          format: int64
+          example: 2
+        mode:
+          type: string
+          enum: [ranked, casual]
+          example: ranked
+        token_hash_player1:
+          type: string
+          minLength: 64
+          maxLength: 64
+          pattern: '^[0-9a-f]{64}$'
+          description: Hash SHA-256 hex dari join_token_player1 (bukan token mentah).
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        token_hash_player2:
+          type: string
+          minLength: 64
+          maxLength: 64
+          pattern: '^[0-9a-f]{64}$'
+          description: Hash SHA-256 hex dari join_token_player2 (bukan token mentah).
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        expires_at:
+          type: string
+          format: date-time
+          description: Kedaluwarsa assignment dalam format RFC3339.
+          example: '2026-12-08T12:00:00Z'
     AuthResponse:
       type: object
       required: [token, player]

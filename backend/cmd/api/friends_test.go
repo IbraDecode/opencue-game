@@ -309,7 +309,7 @@ func TestInternalResultServer(t *testing.T) {
 
 	// Jalur peserta biasa: match pending dari matchmaking berumber
 	// "participants" dan replay_hash null.
-	if match.ResultSource != "participants" || match.ReplayHash != nil || match.Status != "pending" {
+	if match.ResultSource != "participants" || match.ReplayHash != nil || match.ReplaySignature != nil || match.Status != "pending" {
 		t.Fatalf("match matchmaking harus participants/null/pending: %+v", match)
 	}
 
@@ -327,9 +327,15 @@ func TestInternalResultServer(t *testing.T) {
 		t.Fatalf("internal token salah: status %d body %s, ingin 401", code, raw)
 	}
 
-	// Winner bukan peserta -> 400; replay_hash >128 -> 400.
+	// Winner bukan peserta -> 400 (signature valid untuk winner itu
+	// agar validasi HMAC lolos dan penolakan terjadi di store);
+	// replay_hash >128 -> 400.
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathInternal,
-		map[string]any{"winner_id": c.Player.ID, "replay_hash": hashValid}, "token-server-rahasia-uji")
+		map[string]any{
+			"winner_id": c.Player.ID, "replay_hash": hashValid,
+			"config_version":   2,
+			"replay_signature": tandaTanganHasil("token-server-rahasia-uji", match.ID, c.Player.ID, hashValid, 2),
+		}, "token-server-rahasia-uji")
 	if code != http.StatusBadRequest {
 		t.Fatalf("internal winner bukan peserta: status %d body %s, ingin 400", code, raw)
 	}
@@ -362,16 +368,22 @@ func TestInternalResultServer(t *testing.T) {
 		}
 	}
 
-	// Token benar: match ranked selesai langsung (tanpa konfirmasi
-	// peserta), result_source dedicated_server, replay_hash tersimpan.
+	// Token header dan tanda tangan benar: match ranked selesai
+	// langsung (tanpa konfirmasi peserta), result_source
+	// dedicated_server, replay_hash dan replay_signature tersimpan.
+	sigBenar := tandaTanganHasil("token-server-rahasia-uji", match.ID, b.Player.ID, hashValid, 2)
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathInternal,
-		map[string]any{"winner_id": b.Player.ID, "replay_hash": hashValid}, "token-server-rahasia-uji")
+		map[string]any{
+			"winner_id": b.Player.ID, "replay_hash": hashValid,
+			"config_version": 2, "replay_signature": sigBenar,
+		}, "token-server-rahasia-uji")
 	if code != http.StatusOK {
 		t.Fatalf("internal token benar: status %d body %s, ingin 200", code, raw)
 	}
 	hasil := decodeJSON[matchJSON](t, raw)
 	if hasil.Status != "finished" || hasil.WinnerID == nil || *hasil.WinnerID != b.Player.ID ||
-		hasil.ResultSource != "dedicated_server" || hasil.ReplayHash == nil || *hasil.ReplayHash != hashValid {
+		hasil.ResultSource != "dedicated_server" || hasil.ReplayHash == nil || *hasil.ReplayHash != hashValid ||
+		hasil.ReplaySignature == nil || *hasil.ReplaySignature != sigBenar {
 		t.Fatalf("hasil internal tidak sesuai: %+v body %s", hasil, raw)
 	}
 	// Ranked lewat jalur server tetap menerapkan Elo K=32 (+16/-16).
@@ -381,9 +393,14 @@ func TestInternalResultServer(t *testing.T) {
 		t.Fatalf("elo_changes jalur server = %v, ingin A:-16 B:+16", hasil.EloChanges)
 	}
 
-	// Replay internal kedua -> 409.
+	// Replay internal kedua -> 409 (signature valid untuk winner a
+	// agar penolakan benar-benar dari store, bukan HMAC).
 	code, raw = doReqServerToken(t, h, http.MethodPost, pathInternal,
-		map[string]any{"winner_id": a.Player.ID, "replay_hash": hashValid}, "token-server-rahasia-uji")
+		map[string]any{
+			"winner_id": a.Player.ID, "replay_hash": hashValid,
+			"config_version":   2,
+			"replay_signature": tandaTanganHasil("token-server-rahasia-uji", match.ID, a.Player.ID, hashValid, 2),
+		}, "token-server-rahasia-uji")
 	if code != http.StatusConflict {
 		t.Fatalf("internal replay kedua: status %d body %s, ingin 409", code, raw)
 	}
@@ -395,7 +412,8 @@ func TestInternalResultServer(t *testing.T) {
 	}
 	lm := decodeJSON[matchesJSON](t, raw)
 	if len(lm.Matches) != 1 || lm.Matches[0].ResultSource != "dedicated_server" ||
-		lm.Matches[0].ReplayHash == nil || *lm.Matches[0].ReplayHash != hashValid {
-		t.Fatalf("daftar match tidak memuat sumber/hash server: %+v", lm.Matches)
+		lm.Matches[0].ReplayHash == nil || *lm.Matches[0].ReplayHash != hashValid ||
+		lm.Matches[0].ReplaySignature == nil || *lm.Matches[0].ReplaySignature != sigBenar {
+		t.Fatalf("daftar match tidak memuat sumber/hash/signature server: %+v", lm.Matches)
 	}
 }

@@ -66,6 +66,7 @@ Data satu pertandingan ranked/casual dan hasilnya.
 | `reported_by_id` | `BIGINT REFERENCES players(id)`, boleh `NULL` | Peserta yang mengirim laporan pertama |
 | `result_source` | `TEXT NOT NULL DEFAULT 'participants'` | Asal penyelesaian hasil: `participants` (jalur laporan peserta biasa) atau `dedicated_server` (jalur internal dedicated server, lihat `docs/07-BACKEND.md`) |
 | `replay_hash` | `TEXT`, boleh `NULL` | Hash replay yang dikirim dedicated server pada jalur internal; `NULL` pada jalur peserta biasa atau bila hash kosong |
+| `replay_signature` | `TEXT`, boleh `NULL` | Tanda tangan HMAC atas tuple `(match_id\|winner\|replay_hash\|config_version)` dari dedicated server pada jalur internal sprint binding assignment; `NULL` pada jalur peserta biasa (rincian di `docs/07-BACKEND.md` dan ADR 0003) |
 | `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | Waktu pertandingan dibuat |
 | `finished_at` | `TIMESTAMPTZ`, boleh `NULL` | Waktu pertandingan selesai |
 
@@ -99,6 +100,71 @@ yang sama menyimpan `result_source = 'dedicated_server'` serta
 `replay_hash` yang dikirim server (hash kosong disimpan sebagai
 `NULL`). Backend tidak memverifikasi hash itu terhadap simulasi
 apa pun di sprint ini; backend Go tidak mensimulasikan bola.
+
+Pada sprint binding assignment, jalur internal yang sama juga wajib
+membawa `replay_signature` (HMAC atas
+`(match_id|winner|replay_hash|config_version)`), dan nilai itu
+disimpan pada kolom `matches.replay_signature` dalam penyelesaian
+yang sama. Jalur peserta biasa tetap menyimpan
+`result_source = 'participants'`, `replay_hash = NULL`, dan
+`replay_signature = NULL`. Tanda tangan itu hanya mengikat tuple
+hasil yang dikirimkan; backend tetap tidak memverifikasi
+`replay_hash` terhadap isi berkas replay pertandingan (backend Go
+tidak mensimulasikan bola dan tidak membaca berkas replay server).
+
+### `match_assignments`
+
+Assignment record sprint binding assignment: tepat satu baris per
+match (`match_id` adalah kunci utama tabel ini). Baris inilah yang
+memuat kedua peserta, mode, token gabung (*join token*) mentah per
+pemain, dan masa berlakunya. Baris assignment dibuat secara lazily
+pada panggilan peserta pertama (`CreateOrGetAssignment`:
+panggilan ulang bersifat idempoten dan mengembalikan assignment
+yang sama), bukan otomatis saat match dibuat.
+
+| Kolom | Tipe & batasan | Peran |
+| --- | --- | --- |
+| `match_id` | `BIGINT PRIMARY KEY REFERENCES matches(id)` | Match yang diikat assignment ini; satu assignment per match |
+| `player1_id` | `BIGINT NOT NULL REFERENCES players(id)` | Peserta pertama (slot 1 pada mode assignment) |
+| `player2_id` | `BIGINT NOT NULL REFERENCES players(id)` | Peserta kedua (slot 2 pada mode assignment) |
+| `mode` | `TEXT NOT NULL` | Mode pertandingan assignment ini (`ranked`/`casual`, dari match) |
+| `join_token_player1` | `TEXT NOT NULL` | Token gabung mentah pemain pertama pada prototype ini (batas terbuka: lihat catatan di bawah) |
+| `join_token_player2` | `TEXT NOT NULL` | Token gabung mentah pemain kedua pada prototype ini (batas terbuka: lihat catatan di bawah) |
+| `expires_at` | `TIMESTAMPTZ NOT NULL` | Batas masa berlaku token gabung: satu jam sejak assignment dibuat |
+| `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | Waktu assignment dibuat |
+
+Tidak ada kolom hash token di tabel ini: hash SHA-256 token
+dihitung backend handler saat assignment dibaca untuk dedicated
+server (`token_hash_player1`/`token_hash_player2` pada respons
+internal, lihat `docs/07-BACKEND.md`).
+
+Semantik yang perlu dicatat:
+
+- Endpoint peserta (`POST`/`GET /api/v1/matches/{id}/assignment`,
+  lihat `docs/07-BACKEND.md`) hanya mengembalikan token gabung
+  milik pemanggil sendiri — bukan token lawan/peserta lain.
+  `POST` membuat assignment bila belum ada (idempoten; match yang
+  sudah selesai ditolak); `GET` hanya mengembalikan assignment
+  yang sudah dibuat (`404` bila belum). Endpoint internal server
+  (`GET /internal/matches/{id}/assignment`) hanya mengembalikan
+  hash SHA-256 token per pemain, bukan token mentah.
+- **Expiry belum ditegakkan pada sprint ini:** `expires_at`
+  (satu jam sejak assignment dibuat) dicatat dan diteruskan ke
+  dedicated server, tetapi backend tidak memvalidasi ulang
+  kedaluwarsa token dan dedicated server hanya mewajibkan field
+  itu ada — nilainya tidak ditafsir/ditagih di server. Penegakan
+  expiry adalah pekerjaan lanjutan.
+- **Batas terbuka prototype:** token gabung mentah
+  (`join_token_player1`/`join_token_player2`) masih tersimpan apa
+  adanya di basis data pada sprint ini. Desain targetnya basis
+  data hanya menyimpan hash token dan token mentah hanya
+  dikembalikan sekali kepada peserta yang berhak saat assignment
+  dibuat.
+- Token gabung di tabel ini berbeda dari token reconnect lobby
+  loopback: token reconnect tetap penanda resync prototype yang
+  dapat ditebak (lihat `docs/06-MULTIPLAYER.md`), sedangkan token
+  gabung assignment inilah yang menentukan slot pada mode
+  assignment.
 
 ### `friendships`
 
@@ -155,6 +221,9 @@ DDL startup membuat indeks berikut (`IF NOT EXISTS`):
 - `idx_friendships_requester_id` pada `friendships(requester_id)`,
 - `idx_friendships_addressee_id` pada `friendships(addressee_id)`,
 - `idx_friendships_status` pada `friendships(status)`.
+
+(`match_assignments` tidak mempunyai indeks tambahan: `match_id`
+adalah kunci utama tabel itu.)
 
 ## Yang BELUM dikerjakan
 

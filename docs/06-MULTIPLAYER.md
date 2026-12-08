@@ -32,8 +32,10 @@ permainan lokal abadi.
   per slot dan snapshot state v2 (lihat bagian "Snapshot state v2 dan
   reconnect (prototype)"). Reconnect ini **bukan** resume pertandingan
   yang sama: sesi di-reset saat lawan putus, dan token hanya memicu
-  pengiriman state terkini ke klien yang menyajikannya (penugasan
-  slot mengikuti urutan connect, bukan token).
+  pengiriman state terkini ke klien yang menyajikannya (pada mode
+  lobby tanpa assignment, penugasan slot mengikuti urutan connect,
+  bukan token; pada mode assignment sprint binding ini slot
+  ditentukan token gabung — lihat subseksi binding di bawah).
 - **Sudah dibangun sprint ini (prototype loopback):** recorder replay
   server — server merekam tembakan kanonik sesi dan hasil tembakan
   prototype disiarkan dengan `replay_json`; klien multiplayer loopback
@@ -54,6 +56,22 @@ permainan lokal abadi.
   memetakannya ke `player_id` backend lewat env
   `OPENCUE_BACKEND_PLAYER1_ID`/`OPENCUE_BACKEND_PLAYER2_ID` dan
   melewati pelaporan bila pemetaan itu belum lengkap.
+- **Sudah dibangun sprint binding assignment (prototype loopback):**
+  match backend kini memiliki satu assignment record per match
+  (kedua peserta + mode + token gabung per pemain + *expiry* satu
+  jam). Dedicated server
+  mengambil assignment itu lewat endpoint internal dan
+  memverifikasi join token (SHA-256) yang disajikan klien saat
+  hello; pada mode assignment slot ditentukan token, bukan urutan
+  connect. Replay server kini juga ditulis persisten ke berkas
+  (direktori env `OPENCUE_REPLAY_DIR`), dan hasil internal
+  ditandatangani HMAC atas
+  `(match_id|winner|replay_hash|config_version)`. Batas terbukanya
+  tetap dicatat: token mentah assignment masih tersimpan di basis
+  data prototype, *expiry* assignment belum ditegakkan
+  backend/server, token lobby reconnect tetap dapat ditebak, dan
+  binding ini masih satu server loopback — bukan assignment
+  per-instance dengan peluncuran server per match (lihat ADR 0003).
 - **Belum ada:** lobby publik, matchmaking, dan ranking backend,
   spectator/late-join penuh, multiplayer internet-ready (prototype ini
   loopback/LAN saja), serta enkripsi dan autentikasi. Dengan kata
@@ -186,6 +204,65 @@ Kuantisasi parameter tembakan sengaja tidak masuk daftar di atas:
 pekerjaan itu sudah masuk pada sprint ini (lihat subbagian
 kuantisasi).
 
+## Binding assignment loopback (sprint ini)
+
+**Status: prototype satu server loopback sprint binding assignment.**
+Bagian ini tidak menyatakan hasil uji lulus — verifikasi dinyatakan
+oleh pemimpin tim. Langkah uji manual lengkapnya ada di
+`docs/PLAYTEST.md` (bagian uji manual binding assignment); subseksi
+ini hanya merangkum alurnya tanpa perintah panjang.
+
+1. **Setup lewat API.** Match backend dibuat lebih dulu (alur
+   setup curl/python yang sama dengan harness bukti yang ada:
+   dua pemain terdaftar, lalu match dibuat/di-matchmakingkan).
+   Untuk match itu backend membuat (pada panggilan peserta
+   pertama) satu assignment record yang memuat kedua peserta,
+   mode, token gabung per pemain, dan *expiry* satu jam.
+2. **Token gabung ke klien.** Masing-masing peserta mengambil
+   token gabung **miliknya sendiri** lewat endpoint assignment
+   peserta (`POST` membuat/mengembalikan assignment-nya,
+   `GET` hanya membaca yang sudah dibuat —
+   `/api/v1/matches/{id}/assignment`, `docs/07-BACKEND.md`) dan
+   mengisinya ke config klien lokal `user://opencue_mp.cfg`
+   (bagian `multiplayer`, kunci `join_token`; diisi manual karena
+   belum ada UI untuk itu). Token peserta lain tidak dibagikan
+   lewat endpoint itu, dan bila `join_token` terisi klien
+   mengirimkannya saat hello (bukan token reconnect lobby).
+3. **Server membaca assignment lewat env + endpoint internal.**
+   Dedicated server dijalankan pada mode assignment dengan env
+   yang menunjuk backend dan match assignment-nya
+   (`OPENCUE_BACKEND_MATCH_ID`, `OPENCUE_BACKEND_URL`,
+   `GODOT_SERVER_TOKEN` yang sama dengan backend, dan
+   `OPENCUE_REPLAY_DIR` untuk berkas replay persisten — kosong
+   berarti default `user://replays/server`). Server mengambil
+   assignment lewat `GET /internal/matches/{id}/assignment`
+   (hanya hash token per pemain); bila pengambilan itu gagal,
+   server mencatat kegagalan tersebut dan tetap listen pada mode
+   loopback lama (assignment bersifat opsional per konfigurasi).
+4. **Join token menentukan slot.** Setelah assignment termuat,
+   peer yang terhubung menunggu dalam keadaan pending sampai
+   hello-nya terverifikasi: server membandingkan SHA-256 token
+   yang disajikan terhadap
+   `token_hash_player1`/`token_hash_player2` assignment. Pada mode
+   assignment, slot klien ditentukan token yang lolos verifikasi
+   itu — bukan urutan connect. Token salah ditolak (pesan lalu
+   putus); *expiry* pada assignment belum ditegakkan server
+   (field-nya hanya diwajibkan ada). Token reconnect lobby loopback tetap seperti
+   sebelumnya (penanda resync prototype yang dapat ditebak) dan
+   tidak berubah oleh binding ini.
+5. **Hasil bertanda tangan.** Saat game over, replay server
+   ditulis ke berkas pada `OPENCUE_REPLAY_DIR`, dan hasil internal
+   dikirim bertanda tangan HMAC atas
+   `(match_id|winner|replay_hash|config_version)`. Backend tetap
+   tidak memverifikasi isi replay terhadap berkas itu (lihat
+   subseksi recorder di bawah dan ADR 0003).
+
+Batas yang masih terbuka pada alur ini: token mentah assignment
+masih tersimpan di basis data prototype, *expiry* assignment belum
+ditegakkan backend/server, dan binding ini masih satu server
+loopback — belum ada assignment per-instance dengan peluncuran
+satu proses server khusus per match.
+
 ## Recorder replay server (prototype)
 
 **Status: prototype loopback yang dibangun sprint ini.** Bagian ini
@@ -241,7 +318,12 @@ kompetitif internet.
   `user://replays/last_match.json` oleh klien seperti di atas.
   Binding `match_id` lewat env ini adalah prototype loopback —
   bukan pengikatan sesi Godot ke match/peserta akun backend untuk
-  pertandingan sungguhan.
+  pertandingan sungguhan. Pada mode assignment sprint binding ini,
+  pengikatan itu diperketat lewat assignment record backend
+  (subseksi binding di atas): match_id, peserta, mode, dan expiry
+  datang dari assignment yang diambil server lewat endpoint
+  internal, dan hasil internal kini wajib bertanda tangan HMAC
+  atas `(match_id|winner|replay_hash|config_version)`.
 - **Batas jujur soal bukti rantai ini:** uji rantai bukti sprint ini
   memakai probe reporter (`tests/server/probe_reporter.gd`) yang
   memakai **rekaman sesi lokalnya sendiri**. Jadi keterhubungan
@@ -251,12 +333,16 @@ kompetitif internet.
 
 ### Batas jujur: replay belum menjadi bukti anti-cheat
 
-- **Replay belum ditandatangani.** Tidak ada tanda tangan server,
-  rantai hash, atau bukti asal-usul yang melekat pada
-  `replay_json`. Siapa pun dapat memfabrikasi berkas JSON yang
-  konsisten secara internal — `initial_state`, langkah-langkah,
-  dan `final_state` karangan yang saling cocok saat diputar
-  ulang.
+- **Isi replay belum ditandatangani sebagai bukti isi.** Tidak ada
+  tanda tangan server atau bukti asal-usul yang melekat pada isi
+  `replay_json` itu sendiri. Siapa pun dapat memfabrikasi berkas
+  JSON yang konsisten secara internal — `initial_state`,
+  langkah-langkah, dan `final_state` karangan yang saling cocok
+  saat diputar ulang. Tanda tangan HMAC sprint binding assignment
+  mengikat tuple hasil internal `(match_id|winner|replay_hash|config_version)`,
+  bukan isi berkas replay; backend tidak membaca berkas replay di
+  server untuk memverifikasi bahwa hash yang diterima cocok
+  dengan isinya.
 - Karena itu, untuk saat ini `replay()` hanya membuktikan
   **konsistensi reproduksi** (rekaman yang jujur berputar ulang ke
   state akhir yang sama), **bukan** bukti anti-cheat dan bukan
@@ -270,10 +356,16 @@ kompetitif internet.
   `replay_hash` berformat SHA-256 hex 64 karakter, tetapi backend
   tetap tidak mensimulasikan bola dan tidak membuktikan bahwa hash
   yang diterima cocok dengan isi rekaman pertandingan tertentu.
-  Rekaman server juga masih hanya hidup di memori proses (belum ada
-  salinan server persisten), dan binding `match_id` lewat env
-  `OPENCUE_BACKEND_MATCH_ID` masih prototype loopback. Lihat
-  subseksi "Status setelah sprint rantai bukti" di ADR 0003.
+  Sejak sprint binding assignment, rekaman server kini ditulis
+  persisten ke berkas pada direktori `OPENCUE_REPLAY_DIR` saat
+  pertandingan selesai, dan hasil internal wajib bertanda tangan
+  HMAC atas tuple hasil — tetapi kedua hal itu **tidak mengubah
+  batas verifikasi isi** di atas: backend tetap tidak
+  mensimulasikan bola, tidak membaca berkas replay tersebut, dan
+  binding assignment pun masih satu server loopback. Binding
+  `match_id` lewat env tanpa mode assignment masih prototype
+  loopback seperti sebelumnya. Lihat subseksi "Status setelah
+  sprint rantai bukti" dan subseksi binding assignment di ADR 0003.
 - **Recorder playable lokal belum terintegrasi.** Permainan lokal
   playable belum merekam atau memutar replay lewat recorder;
   integrasi sprint ini adalah jalur dedicated server loopback dan

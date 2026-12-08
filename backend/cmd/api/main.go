@@ -73,9 +73,10 @@ func buildHandler(st store.Store, secret string) http.Handler {
 // dilindungi middleware RequireAuth. Routing memakai pola {id} Go 1.22;
 // pemeriksaan metode dilakukan per handler agar metode yang salah
 // membalas 404 JSON sesuai perilaku fondasi. Endpoint
-// /internal/matches/{id}/result sengaja di luar /api/v1 dan tanpa
-// Bearer pemain: ia memakai header X-Server-Token (serverToken);
-// token kosong berarti endpoint itu nonaktif (503).
+// /internal/matches/{id}/result dan /internal/matches/{id}/assignment
+// sengaja di luar /api/v1 dan tanpa Bearer pemain: keduanya memakai
+// header X-Server-Token (serverToken); token kosong berarti endpoint
+// itu nonaktif (503).
 func buildHandlerWithServerToken(st store.Store, secret string, serverToken string) http.Handler {
 	authHandler := &auth.Handler{Store: st, Secret: secret}
 	playersHandler := &players.Handler{Store: st}
@@ -98,6 +99,7 @@ func buildHandlerWithServerToken(st store.Store, secret string, serverToken stri
 	mux.Handle("/api/v1/players/{id}/matches", protected(playersHandler.ListMatches))
 	mux.Handle("/api/v1/matches", protected(matchesHandler.Create))
 	mux.Handle("/api/v1/matches/{id}/result", protected(matchesHandler.Result))
+	mux.Handle("/api/v1/matches/{id}/assignment", protected(matchesHandler.Assignment))
 	mux.Handle("/api/v1/matchmaking/queue", protected(mmHandler.Queue))
 	mux.Handle("/api/v1/matchmaking/status", protected(mmHandler.StatusHandler))
 	mux.Handle("/api/v1/rankings", protected(rankingsHandler.List))
@@ -107,6 +109,7 @@ func buildHandlerWithServerToken(st store.Store, secret string, serverToken stri
 	mux.Handle("/api/v1/friends", protected(friendsHandler.ListFriends))
 	mux.Handle("/api/v1/friends/{player_id}", protected(friendsHandler.DeleteFriend))
 	mux.HandleFunc("/internal/matches/{id}/result", matchesHandler.InternalResult)
+	mux.HandleFunc("/internal/matches/{id}/assignment", matchesHandler.InternalAssignment)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteNotFound(w)
 	})

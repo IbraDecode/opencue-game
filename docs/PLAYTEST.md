@@ -277,6 +277,99 @@ Godot: [versi], OS: [os/perangkat], port server (OPENCUE_PORT): [7000/format lai
 - [ ] Perbedaan tampilan antarjendela dicatat sebagai temuan (atau tidak teramati)
 ```
 
+### Uji manual binding assignment (loopback)
+
+Bagian ini menguji **binding assignment sprint ini** (lihat
+subseksi binding di `docs/06-MULTIPLAYER.md` dan ADR 0003): match
+backend memiliki satu assignment record per match, dedicated server
+mengambilnya lewat endpoint internal, dan klien bergabung dengan
+join token masing-masing sehingga slot ditentukan token — bukan
+urutan connect. Ini tetap satu server loopback, bukan multiplayer
+internet dan bukan peluncuran satu server khusus per match.
+Panduan ini tidak menyatakan hasil uji lulus — catat apa yang
+benar-benar teramati, dan jangan pernah menulis token gabung penuh
+di laporan Anda.
+
+Prasyarat tambahan untuk uji ini:
+
+- Backend berjalan dan dapat diakses server, dengan
+  `GODOT_SERVER_TOKEN` yang sama antara backend dan server Godot.
+- Dua akun pemain peserta yang akan dibuat match-nya lewat API.
+
+Langkahnya:
+
+1. **Buat match lewat API.** Siapkan dua pemain dan satu match
+   antara keduanya memakai pengaturan backend yang sama seperti
+   harness bukti (pendaftaran/matchmaking atau pembuatan match
+   lewat API sesuai `docs/07-BACKEND.md`). Catat `match_id`-nya
+   (bukan token apa pun).
+2. **Ambil join token masing-masing peserta.** Setiap peserta,
+   dengan token Bearer akunnya sendiri, mengambil assignment-nya
+   sendiri lewat endpoint assignment peserta
+   (`POST /api/v1/matches/{id}/assignment` membuat assignment-nya
+   bila belum ada dan mengembalikan token milik pemanggil; `GET`
+   pada endpoint yang sama hanya membaca assignment yang sudah
+   dibuat). Isi token gabung itu ke config klien lokal
+   `user://opencue_mp.cfg` prosesnya sendiri — bagian
+   `multiplayer`, kunci `join_token` (diisi manual pada berkas
+   config itu; belum ada UI untuk mengisinya, dan HUD permainan
+   menampilkan penanda bahwa token gabung assignment dipakai bila
+   kunci itu terisi). Token pemain pertama hanya di klien pertama,
+   token pemain kedua hanya di klien kedua; jangan tertukar dan
+   jangan tertukar dengan token reconnect lobby (kunci `token`
+   pada config yang sama, yang diisi otomatis klien sesudah
+   bergabung).
+3. **Jalankan server pada mode assignment.** Jalankan server
+   headless seperti pada bagian loopback di atas, dengan env yang
+   menunjuk backend dan match assignment ini:
+   `OPENCUE_BACKEND_URL`, `GODOT_SERVER_TOKEN` (sama dengan
+   backend), `OPENCUE_BACKEND_MATCH_ID` (match dari langkah 1),
+   dan `OPENCUE_REPLAY_DIR` (direktori berkas replay persisten
+   server; bila env itu kosong server memakai default
+   `user://replays/server`). Catat juga: bila server gagal
+   mengambil assignment dari backend, ia mencatat kegagalan itu
+   dan tetap listen pada mode loopback lama — untuk uji binding
+   ini, anggap itu temuan bila Anda bermaksud menguji mode
+   assignment. Biarkan terminal server tetap terbuka.
+4. **Dua klien bergabung dengan token masing-masing.** Jalankan
+   dua instance permainan dan bergabunglah ke server yang sama
+   lewat menu **Multiplayer Loopback** seperti pada bagian
+   loopback di atas. Bila memungkinkan, hubungkan klien pemain
+   slot kedua **lebih dulu** — pada mode assignment slot yang
+   diterima tetap mengikuti token gabungnya, bukan urutan
+   connect. Catat slot yang diterima dan pesan terminal server
+   pada kedua klien apa adanya.
+5. **Satu klien dengan token salah harus ditolak.** Jalankan
+   instance permainan ketiga, isi kunci `join_token` pada config
+   `user://opencue_mp.cfg` klien itu dengan join token yang salah
+   (bukan token peserta match ini),
+   lalu coba bergabung ke server yang sama. Catat penolakan apa
+   adanya (pesan di jendela ketiga dan terminal server) dan
+   pastikan pertandingan dua pemain yang sah tidak berubah
+   karenanya. Bila klien ketiga justru masuk atau menerima slot,
+   itu temuan — catat sebagai kegagalan binding, bukan ditutup-tutupi.
+6. **Selesaikan pertandingan bila memungkinkan (opsional).**
+   Bila pertandingan dapat dimainkan sampai selesai, catat apakah
+   satu berkas replay muncul pada direktori `OPENCUE_REPLAY_DIR`
+   server dan apakah terminal server mencatat laporan hasil
+   internal. Jangan menulis nilai hash/tanda tangan penuh di
+   laporan bila terminal hanya mencetak prefiks — catat apa adanya.
+
+Salin blok ini ke laporan sesi Anda:
+
+```markdown
+Binding assignment loopback — [tanggal], penguji: [nama],
+Godot: [versi], OS: [os/perangkat]
+- [ ] Match dibuat lewat API dan match_id dicatat (token tidak dicatat)
+- [ ] Masing-masing peserta mengambil join token miliknya sendiri lewat endpoint assignment peserta (POST membuat/mengembalikan, GET membaca yang sudah dibuat) dan mengisinya ke kunci join_token pada user://opencue_mp.cfg prosesnya sendiri
+- [ ] Server dijalankan pada mode assignment dengan env backend/match/token server/OPENCUE_REPLAY_DIR (default user://replays/server bila kosong), assignment termuat teramati di terminal server, terminal server dibiarkan terbuka
+- [ ] Klien pemain slot kedua dihubungkan lebih dulu bila memungkinkan; slot yang diterima tetap mengikuti token gabungnya (dicatat apa adanya)
+- [ ] Kedua klien sah berada di pertandingan yang sama dengan slot masing-masing
+- [ ] Instance ketiga dengan join token salah mencoba bergabung dan ditolak (pesan jendela ketiga dan terminal server dicatat); pertandingan dua pemain tidak berubah
+- [ ] Bila sampai selesai: berkas replay persisten teramati pada OPENCUE_REPLAY_DIR dan laporan hasil internal tercatat di terminal server (atau dicatat bila tidak teramati)
+- [ ] Perbedaan perilaku antarjendela/terminal dicatat sebagai temuan (atau tidak teramati)
+```
+
 ## Sesi yang disarankan (±15–20 menit)
 
 Tidak wajib urut, tetapi urutan ini memudahkan perbandingan antar
