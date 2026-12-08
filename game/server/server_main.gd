@@ -40,16 +40,19 @@ extends Node
 ## snapshot_state_data() sesi terkini lewat match_state — state
 ## pertandingan sebelum putus TIDAK dipulihkan. Recorder replay
 ## hidup di memori selama pertandingan; replay_json pada shot_result
-## adalah snapshot rekaman terkini dari memori itu, dan saat game
-## over server menulis salinan persistennya ke OPENCUE_REPLAY_DIR
-## (beserta berkas .sig). Penolakan peer
+## adalah snapshot rekaman terkini dari memori itu, dan SETIAP
+## tembakan sukses server menulis salinan persistennya ke
+## OPENCUE_REPLAY_DIR (beserta berkas .sig) sesudah broadcast
+## shot_result, agar server yang mati di tengah menyisakan rekaman
+## tembakan terakhir yang dapat diverifikasi. Penolakan peer
 ## berlebih memakai disconnect_peer segera setelah
 ## slot_assigned(0, "") dikirim, sehingga pesan itu best-effort
 ## (bisa tidak sempat terkirim sebelum peer diputus). Backend Go
 ## tidak terlibat di sini dan tidak boleh mensimulasikan bola;
 ## simulasi hanya di proses server ini. Reporter hasil ke backend
 ## (game/server/backend_reporter.gd) mengirim winner_id sesi,
-## hash recorder, replay_signature HMAC, dan config_version ke
+## hash recorder, replay_json recorder yang sama persis,
+## replay_signature HMAC, dan config_version ke
 ## endpoint internal backend saat game over (bila
 ## OPENCUE_BACKEND_MATCH_ID disetel); ia tidak mensimulasikan bola
 ## dan backend tidak mensimulasikan di sini. Bila match_id itu
@@ -57,9 +60,9 @@ extends Node
 ## (GET /internal/matches/{id}/assignment): peer lalu wajib
 ## memverifikasi token gabung lewat client_hello — SHA-256 token
 ## harus cocok dengan token_hash slot assignment-nya — sebelum
-## menempati slot lobby. Fetch assignment yang gagal membuat server
-## tetap listen tanpa assignment (mode loopback lama, dengan log
-## SERVER_ASSIGNMENT_GAGAL yang jelas).
+## menempati slot lobby. Fetch assignment yang gagal dalam mode
+## binding membuat server fail-closed: log SERVER_ASSIGNMENT_GAGAL_FATAL
+## lalu keluar tanpa bind (audit arsitek), bukan turun diam-diam.
 
 var lobby: Lobby
 var session: MatchSession
@@ -86,13 +89,21 @@ var _pending_report_hash: String = ""
 ## yang sama. Tidak pernah dicetak.
 var _server_token: String = ""
 
-## Direktori salinan replay persisten server saat game over
-## (env OPENCUE_REPLAY_DIR, default "user://replays/server").
+## Direktori salinan replay persisten server (env
+## OPENCUE_REPLAY_DIR, default "user://replays/server"). Salinan
+## ditulis pada SETIAP tembakan sukses, bukan hanya game over.
 var _replay_dir: String = "user://replays/server"
 
-## Guard persist replay: salinan game over ditulis paling banyak
-## satu kali per pertandingan (di-reset saat match_started).
-var _replay_persisted: bool = false
+## Mode per-instance (satu proses server untuk satu match backend
+## lewat env, diorkestrasi dari luar proses):
+## - OPENCUE_EXIT_AFTER_REPORT=1: quit(0) sesudah laporan backend
+##   sukses (lihat _on_backend_report_completed()).
+## - OPENCUE_MATCH_DEADLINE_SEC>0: quit(2) bila batas waktu sejak
+##   _ready terlampaui sebelum pertandingan selesai (lihat _process()).
+var _exit_after_report: bool = false
+var _match_deadline_sec: int = 0
+var _ready_msec: int = 0
+var _quit_requested: bool = false
 
 ## Payload assignment backend yang sudah lolos validasi server_main
 ## ({} = mode lama tanpa assignment). Field int sudah dinormalisasi
@@ -119,10 +130,13 @@ var _pending_reclaim_token_by_peer: Dictionary = {}
 
 
 func _ready() -> void:
+	_ready_msec = Time.get_ticks_msec()
 	lobby = Lobby.new()
 	session = MatchSession.new()
 	_backend_match_id = _read_backend_match_id()
 	_replay_dir = _read_replay_dir()
+	_exit_after_report = _read_exit_after_report()
+	_match_deadline_sec = _read_match_deadline_sec()
 	_server_token = OS.get_environment("GODOT_SERVER_TOKEN").strip_edges()
 	_backend_reporter = BackendReporter.new()
 	add_child(_backend_reporter)
@@ -132,9 +146,9 @@ func _ready() -> void:
 	_port = _read_port()
 	if _backend_match_id > 0:
 		# Mode binding: tunda bind ENet/SERVER_READY sampai fetch
-		# assignment selesai atau gagal; handler
-		# _on_assignment_fetched yang memanggil _bind_server() pada
-		# kedua jalur (sukses maupun gagal).
+		# assignment selesai. Kegagalan fetch berarti fail-closed
+		# tanpa bind (audit arsitek) — bukan turun diam-diam ke mode
+		# loopback lama.
 		print("SERVER_ASSIGNMENT_FETCH match_id=%d" % _backend_match_id)
 		_backend_reporter.fetch_assignment_async(_backend_match_id)
 		return
@@ -208,28 +222,74 @@ func _read_replay_dir() -> String:
 	return raw
 
 
+## Mode exit-after-report dari env OPENCUE_EXIT_AFTER_REPORT;
+## hanya nilai persis "1" (setelah strip tepi) yang mengaktifkan.
+func _read_exit_after_report() -> bool:
+	return OS.get_environment("OPENCUE_EXIT_AFTER_REPORT").strip_edges() == "1"
+
+
+## Deadline pertandingan dari env OPENCUE_MATCH_DEADLINE_SEC
+## (detik, int). Kosong/tidak sah/<=0 menjadi 0 (tanpa deadline).
+## Ini konfigurasi operator server, bukan masukan klien.
+func _read_match_deadline_sec() -> int:
+	var raw := OS.get_environment("OPENCUE_MATCH_DEADLINE_SEC").strip_edges()
+	if raw.is_valid_int():
+		var parsed := int(raw)
+		if parsed > 0:
+			return parsed
+	return 0
+
+
+## Penegakan deadline mode per-instance di _process: bila deadline
+## aktif dan waktu sejak _ready sudah melampauinya, timeout HANYA
+## bila pertandingan belum selesai menurut sesi. Pertandingan yang
+## sudah game_over tetapi laporannya belum selesai tidak pernah
+## di-timeout di sini; proses menunggu laporan selesai lebih dulu.
+func _process(_delta: float) -> void:
+	if _quit_requested or _match_deadline_sec <= 0:
+		return
+	if session != null and session.is_game_over():
+		return
+	var elapsed_sec := float(Time.get_ticks_msec() - _ready_msec) / 1000.0
+	if elapsed_sec > float(_match_deadline_sec):
+		print("SERVER_TIMEOUT elapsed_sec=%d deadline_sec=%d" % [int(elapsed_sec), _match_deadline_sec])
+		_request_quit(2)
+
+
+## Minta quit yang tertunda (deferred) tepat satu kali; panggilan
+## berikutnya diabaikan agar proses tidak pernah diminta quit ganda.
+func _request_quit(code: int) -> void:
+	if _quit_requested:
+		return
+	_quit_requested = true
+	call_deferred("_quit_now", code)
+
+
+func _quit_now(code: int) -> void:
+	get_tree().quit(code)
+
+
 ## Selesai fetch assignment startup: validasi payload; sukses ->
 ## mode assignment aktif dan log SERVER_ASSIGNMENT_OK (hash token
 ## hanya prefix 12 karakter, tidak pernah penuh). Gagal apa pun
 ## (transport/HTTP/parse dari reporter, atau field assignment tidak
-## lengkap/tidak sah) -> log SERVER_ASSIGNMENT_GAGAL yang jelas dan
-## server TETAP bind tanpa assignment (mode loopback lama), sesuai
-## keputusan terkunci bahwa assignment bersifat opsional per
-## konfigurasi. Pada kedua jalur _bind_server() dipanggil agar
-## SERVER_READY tidak menggantung.
+## lengkap/tidak sah) -> log SERVER_ASSIGNMENT_GAGAL_FATAL dan
+## proses keluar 3 TANPA bind: mode binding yang disetel operator
+## tidak boleh turun diam-diam menjadi pertandingan anonim yang
+## tetap dapat melaporkan hasil (audit arsitek, fail-closed).
 func _on_assignment_fetched(data: Dictionary, error: String) -> void:
 	if error != "":
 		_assignment = {}
 		_assignment_loaded = false
-		print("SERVER_ASSIGNMENT_GAGAL match_id=%d error=%s server tetap listen tanpa assignment (mode loopback lama)" % [_backend_match_id, error])
-		_bind_server()
+		print("SERVER_ASSIGNMENT_GAGAL_FATAL match_id=%d error=%s mode binding fail-closed; proses keluar tanpa bind" % [_backend_match_id, error])
+		call_deferred("_quit_now", 3)
 		return
 	var validated := _validate_assignment(data)
 	if not bool(validated[0]):
 		_assignment = {}
 		_assignment_loaded = false
-		print("SERVER_ASSIGNMENT_GAGAL match_id=%d error=%s server tetap listen tanpa assignment (mode loopback lama)" % [_backend_match_id, str(validated[2])])
-		_bind_server()
+		print("SERVER_ASSIGNMENT_GAGAL_FATAL match_id=%d error=%s mode binding fail-closed; proses keluar tanpa bind" % [_backend_match_id, str(validated[2])])
+		call_deferred("_quit_now", 3)
 		return
 	_assignment = validated[1]
 	_assignment_loaded = true
@@ -366,7 +426,7 @@ func _on_peer_connected(peer_id: int) -> void:
 
 
 ## Mulai pertandingan bila kedua slot lobby terisi dan pertandingan
-## belum berjalan: reset sesi, recorder baru, flag laporan/persist
+## belum berjalan: reset sesi, recorder baru, flag laporan backend
 ## direset, lalu broadcast match_started. Dipakai jalur mode lama
 ## saat peer_connected dan jalur mode assignment saat slot kedua
 ## terverifikasi lewat client_hello.
@@ -378,7 +438,6 @@ func _maybe_start_match() -> void:
 	session.reset_match()
 	_begin_recorder()
 	_backend_report_skip_logged = false
-	_replay_persisted = false
 	_started = true
 	rpc("match_started", _snapshot_json())
 
@@ -539,7 +598,8 @@ func submit_shot_rpc(dir_x: float, dir_y: float, speed: float,
 			payload = (rules_result as Dictionary).duplicate()
 		payload["config_version"] = MatchSession.CONFIG_VERSION
 		payload["canonical_shot"] = result.get("canonical_shot")
-		payload["shot_index"] = int(session.snapshot_state_data().get("shot_index", 0))
+		var shot_index := int(session.snapshot_state_data().get("shot_index", 0))
+		payload["shot_index"] = shot_index
 		# Replay penuh dikirim tiap tembakan pada prototype loopback
 		# (ukuran kecil); broadcast untuk penonton-latency adalah
 		# pekerjaan lanjutan. Satu string ditangkap sinkron di sini dan
@@ -550,16 +610,18 @@ func submit_shot_rpc(dir_x: float, dir_y: float, speed: float,
 		rpc("shot_result", _snapshot_json(), JSON.stringify(payload),
 			shooter_slot)
 		# Broadcast shot_result selesai lebih dulu; persistensi replay
-		# server dan laporan backend di dalam _maybe_report_result
-		# berjalan sesudahnya (persist sinkron hanya tulis berkas
-		# lokal, laporan backend tetap asinkron; tidak ada await).
-		_maybe_report_result(result, replay_json)
+		# server (setiap tembakan sukses) dan, hanya saat game over,
+		# laporan backend di dalam _maybe_report_result berjalan
+		# sesudahnya (persist sinkron hanya tulis berkas lokal,
+		# laporan backend tetap asinkron; tidak ada await).
+		_maybe_report_result(result, replay_json, shot_index)
 	else:
 		rpc_id(sender_id, "error_notice",
 			str(result.get("error", "Tembakan ditolak.")))
 
 
-## Laporkan hasil ke backend TEPAT saat tembakan sukses ini
+## Persist replay server pada tembakan sukses ini, lalu laporkan
+## hasil ke backend TEPAT saat tembakan sukses ini
 ## mengakhiri pertandingan menurut amplop sesi: result.result
 ## adalah hasil rules (complete_shot menaruh game_over di sana)
 ## dan winner diambil dari session.winner_id(). Bila
@@ -574,9 +636,12 @@ func submit_shot_rpc(dir_x: float, dir_y: float, speed: float,
 ## match_id|winner|hash|config_version, dan config_version adalah
 ## MatchSession.CONFIG_VERSION sesi. Reporter mengirimnya asinkron
 ## dan handler _on_backend_report_completed yang mencatatnya.
-## Sebelum keputusan laporan itu, salinan replay persisten server
-## ditulis lebih dulu (_persist_replay_server), juga pada loopback
-## tanpa match_id. ID pemain backend untuk slot sesi diambil dari
+## Pada SETIAP tembakan sukses, sebelum keputusan laporan itu,
+## salinan replay persisten server ditulis lebih dulu
+## (_persist_replay_server, dengan shot_index dari payload
+## handler pemanggil), juga pada loopback tanpa match_id.
+## Laporan backend hanya dilanjutkan bila tembakan ini game_over.
+## ID pemain backend untuk slot sesi diambil dari
 ## assignment backend bila assignment termuat, selain itu dari env
 ## OPENCUE_BACKEND_PLAYER1_ID / OPENCUE_BACKEND_PLAYER2_ID (0 = belum
 ## dipetakan). Winner sesi adalah nomor slot; backend menuntut
@@ -608,31 +673,35 @@ func _backend_winner_for_slot(winner_slot: int) -> int:
 	return _read_backend_player_id(winner_slot)
 
 
-func _maybe_report_result(result: Dictionary, replay_json: String = "") -> void:
+func _maybe_report_result(result: Dictionary, replay_json: String = "",
+		shot_index: int = 0) -> void:
 	var inner_variant: Variant = result.get("result", {})
 	var game_over := false
 	if inner_variant is Dictionary:
 		game_over = bool((inner_variant as Dictionary).get("game_over", false))
-	if not game_over:
-		return
-	# Persist salinan server lebih dulu pada jalur ini (broadcast
-	# shot_result sudah dikirim pemanggil sebelum fungsi ini).
-	# Persist juga berjalan pada loopback tanpa match_id backend —
-	# nama berkasnya memakai 'loopback' — dan kegagalannya hanya
-	# dicatat SERVER_REPLAY_GAGAL, tidak menggagalkan laporan di bawah.
+	# Persist salinan server pada SETIAP tembakan sukses lebih dulu
+	# (broadcast shot_result sudah dikirim pemanggil sebelum fungsi
+	# ini), juga pada loopback tanpa match_id backend; nama berkasnya
+	# memakai 'loopback' dan kegagalannya hanya dicatat
+	# SERVER_REPLAY_GAGAL, tidak menggagalkan broadcast yang sudah
+	# terjadi. Laporan backend di bawah hanya untuk game_over.
 	var winner_slot: int = session.winner_id() if session != null else 0
 	var backend_winner := _backend_winner_for_slot(winner_slot)
-	var replay_hash := BackendReporter.sha256_hex(replay_json) \
-		if replay_json != "" else ""
+	var replay_hash := ""
 	var signature := ""
-	if replay_hash != "" and _backend_match_id > 0 and backend_winner > 0:
-		# Signature hanya dihitung untuk identitas backend yang
-		# benar-benar dapat dilaporkan; selain itu .sig kosong dan
-		# tidak ada HMAC atas id 0 yang tampak sah.
-		signature = BackendReporter.sign_result(_backend_match_id,
-			backend_winner, replay_hash, MatchSession.CONFIG_VERSION,
-			_server_token)
-	_persist_replay_server(replay_json, signature)
+	if _backend_match_id > 0 and backend_winner > 0 and replay_json != "":
+		# Hash + signature hanya dihitung untuk identitas backend yang
+		# benar-benar dapat dilaporkan (winner sesi saat ini sudah ada
+		# dan terpetakan); selain itu .sig kosong dan tidak ada HMAC
+		# atas id 0 yang tampak sah.
+		replay_hash = BackendReporter.sha256_hex(replay_json)
+		if replay_hash != "":
+			signature = BackendReporter.sign_result(_backend_match_id,
+				backend_winner, replay_hash, MatchSession.CONFIG_VERSION,
+				_server_token)
+	_persist_replay_server(replay_json, signature, shot_index)
+	if not game_over:
+		return
 	if _backend_match_id <= 0:
 		if not _backend_report_skip_logged:
 			_backend_report_skip_logged = true
@@ -664,32 +733,30 @@ func _maybe_report_result(result: Dictionary, replay_json: String = "") -> void:
 	_pending_report_match_id = _backend_match_id
 	_pending_report_hash = replay_hash
 	_backend_reporter.report_result_async(_backend_match_id, backend_winner,
-		replay_hash, signature, MatchSession.CONFIG_VERSION)
+		replay_hash, signature, MatchSession.CONFIG_VERSION, replay_json)
 
 
-## Tulis salinan persisten replay game over ke direktori
+## Tulis salinan persisten replay satu tembakan sukses ke direktori
 ## OPENCUE_REPLAY_DIR: berkas JSON berisi replay_json persis string
 ## tangkapan sinkron yang disiarkan/dihash pemanggil, dan berkas
 ## .sig berisi signature hex + newline (newline saja bila signature
-## kosong — token server kosong atau identitas backend belum
-## lengkap). Nama berkas match_<backend_match_id atau
-## 'loopback'>_<shot_index>.json; shot_index dibaca dari
-## snapshot_state_data() sesi, nilai yang sama dengan payload
-## shot_index pada shot_result pemanggil. Paling banyak satu kali
-## per pertandingan. Sukses hanya mencatat SERVER_REPLAY_SAVED
-## dengan path berkas JSON; kegagalan direktori/tulis mencatat
-## SERVER_REPLAY_GAGAL dan tidak melempar apa pun — broadcast sudah
-## terjadi sebelum ini dan laporan backend tetap berjalan sesudahnya.
-func _persist_replay_server(replay_json: String, signature: String) -> void:
-	if _replay_persisted:
-		return
-	_replay_persisted = true
+## kosong: match_id backend belum disetel, pemetaan winner sesi
+## saat ini belum lengkap, token server kosong, atau hash gagal).
+## Nama berkas match_<id backend atau 'loopback'>_<shot_index>.json;
+## shot_index adalah nilai payload shot_result yang sudah dihitung
+## handler pemanggil (parameter fungsi ini). Fungsi ini dipanggil
+## pada SETIAP tembakan sukses, bukan hanya game over, agar server
+## yang mati di tengah menyisakan rekaman tembakan terakhir.
+## Sukses mencatat SERVER_REPLAY_SAVED dengan path berkas JSON dan
+## ukuran byte replay; bila signature kosong, tambahan log
+## SERVER_REPLAY_PERSIST_LEWAT dicatat sesudah berkas tertulis.
+## Kegagalan direktori/tulis mencatat SERVER_REPLAY_GAGAL dan tidak
+## melempar apa pun: broadcast sudah terjadi sebelum ini.
+func _persist_replay_server(replay_json: String, signature: String,
+		shot_index: int) -> void:
 	if replay_json == "":
 		print("SERVER_REPLAY_GAGAL error=replay_json_kosong")
 		return
-	var shot_index := 0
-	if session != null:
-		shot_index = int(session.snapshot_state_data().get("shot_index", 0))
 	var dir := _replay_dir.strip_edges()
 	while dir.length() > 1 and dir.ends_with("/"):
 		dir = dir.left(dir.length() - 1)
@@ -698,13 +765,26 @@ func _persist_replay_server(replay_json: String, signature: String) -> void:
 		return
 	var dir_err := DirAccess.make_dir_recursive_absolute(dir)
 	if dir_err != OK:
+		# Fallback: path berbentuk resource (mis. user://) diglobalkan
+		# ke path filesystem absolut lalu dicoba sekali lagi.
+		var global_dir := ProjectSettings.globalize_path(dir)
+		if global_dir != "" and global_dir != dir:
+			dir = global_dir
+			dir_err = DirAccess.make_dir_recursive_absolute(dir)
+	if dir_err != OK:
 		print("SERVER_REPLAY_GAGAL path=%s error=buat_direktori_gagal_%d" % [dir, dir_err])
 		return
 	var match_label := str(_backend_match_id) if _backend_match_id > 0 else "loopback"
-	var base_name := "match_%s_%d" % [match_label, shot_index]
+	# Nama unik per proses agar dua instance untuk match yang sama
+	# (atau run loopback berurutan) tidak saling menimpa diam-diam.
+	var base_name := "match_%s_%d_%d" % [match_label, shot_index, OS.get_process_id()]
 	var json_path := dir + "/" + base_name + ".json"
 	var sig_path := dir + "/" + base_name + ".sig"
-	var json_file := FileAccess.open(json_path, FileAccess.WRITE)
+	# Tulis ke berkas temporer lalu rename atomik dalam direktori yang
+	# sama, agar pembaca/verifier tidak pernah melihat JSON parsial.
+	var json_tmp := json_path + ".tmp"
+	var sig_tmp := sig_path + ".tmp"
+	var json_file := FileAccess.open(json_tmp, FileAccess.WRITE)
 	if json_file == null:
 		print("SERVER_REPLAY_GAGAL path=%s error=buka_json_gagal_%d" % [json_path, FileAccess.get_open_error()])
 		return
@@ -713,7 +793,7 @@ func _persist_replay_server(replay_json: String, signature: String) -> void:
 	if not json_ok:
 		print("SERVER_REPLAY_GAGAL path=%s error=tulis_json_gagal" % json_path)
 		return
-	var sig_file := FileAccess.open(sig_path, FileAccess.WRITE)
+	var sig_file := FileAccess.open(sig_tmp, FileAccess.WRITE)
 	if sig_file == null:
 		print("SERVER_REPLAY_GAGAL path=%s error=buka_sig_gagal_%d" % [sig_path, FileAccess.get_open_error()])
 		return
@@ -722,13 +802,40 @@ func _persist_replay_server(replay_json: String, signature: String) -> void:
 	if not sig_ok:
 		print("SERVER_REPLAY_GAGAL path=%s error=tulis_sig_gagal" % sig_path)
 		return
-	print("SERVER_REPLAY_SAVED path=%s" % json_path)
+	if DirAccess.rename_absolute(json_tmp, json_path) != OK:
+		print("SERVER_REPLAY_GAGAL path=%s error=rename_json_gagal" % json_path)
+		return
+	if DirAccess.rename_absolute(sig_tmp, sig_path) != OK:
+		print("SERVER_REPLAY_GAGAL path=%s error=rename_sig_gagal" % sig_path)
+		return
+	var byte_count := replay_json.to_utf8_buffer().size()
+	print("SERVER_REPLAY_SAVED path=%s bytes=%d" % [json_path, byte_count])
+	if signature == "":
+		# .sig hanya berisi newline: tidak ada signature yang dapat
+		# dihitung untuk tembakan ini. Alasan paling spesifik yang
+		# berlaku dicatat tanpa token/hash penuh.
+		var alasan := "signature_kosong"
+		if _backend_match_id <= 0:
+			alasan = "match_id_backend_tidak_disetel"
+		else:
+			var winner_sesi_ini: int = session.winner_id() if session != null else 0
+			if _backend_winner_for_slot(winner_sesi_ini) <= 0:
+				alasan = "pemetaan_winner_belum_lengkap"
+			elif _server_token == "":
+				alasan = "token_server_kosong"
+		print("SERVER_REPLAY_PERSIST_LEWAT path=%s shot_index=%d alasan=%s" % [json_path, shot_index, alasan])
 
 
 ## Catat hasil satu laporan backend. Hanya log: SERVER_REPORT_OK
 ## atau SERVER_REPORT_GAGAL dengan match_id, status, dan
 ## hash_prefix 12 karakter pertama. Token server dan replay_hash
 ## penuh TIDAK pernah dicetak di sini.
+##
+## Mode per-instance OPENCUE_EXIT_AFTER_REPORT=1: handler ini
+## mencetak SERVER_REPORT_DONE lalu meminta quit(0) yang deferred
+## HANYA bila laporan sukses dan _backend_match_id>0. Laporan
+## gagal tidak pernah quit di sini (lihat komentar di badan
+## fungsi); proses tetap hidup untuk timeout-kill orkestrator.
 func _on_backend_report_completed(result: Dictionary) -> void:
 	var match_id := _pending_report_match_id
 	if match_id <= 0:
@@ -741,12 +848,24 @@ func _on_backend_report_completed(result: Dictionary) -> void:
 			if rh != null:
 				hash_source = str(rh)
 	var hash_prefix := hash_source.left(12) if hash_source != "" else "-"
-	if bool(result.get("ok", false)):
+	var report_ok := bool(result.get("ok", false))
+	if report_ok:
 		print("SERVER_REPORT_OK match_id=%d status=%d hash_prefix=%s" % [match_id, int(result.get("status", 0)), hash_prefix])
 	else:
 		print("SERVER_REPORT_GAGAL match_id=%d status=%d error=%s hash_prefix=%s" % [match_id, int(result.get("status", 0)), str(result.get("error", "")), hash_prefix])
 	_pending_report_match_id = 0
 	_pending_report_hash = ""
+	# Keputusan mode per-instance: quit(0) HANYA pada laporan sukses
+	# bila OPENCUE_EXIT_AFTER_REPORT aktif dan match backend valid.
+	# Laporan gagal (termasuk gagal total) sengaja TIDAK quit: proses
+	# tetap hidup dan orkestrator luar proses yang timeout-kill;
+	# kegagalan tidak disamarkan sebagai selesai sukses. Deadline
+	# internal _process() juga tidak menembak pertandingan yang
+	# sudah game_over, jadi jalur gagal ini memang menunggu kill
+	# eksternal orkestrator.
+	if report_ok and _exit_after_report and _backend_match_id > 0:
+		print("SERVER_REPORT_DONE match_id=%d status=%d hash_prefix=%s" % [match_id, int(result.get("status", 0)), hash_prefix])
+		_request_quit(0)
 
 
 @rpc("any_peer", "reliable")

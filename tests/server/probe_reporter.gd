@@ -10,8 +10,12 @@ extends Node
 ## Alur: buat MatchSession + MatchRecorder lokal, reset sesi, begin
 ## recorder, submit satu break sah lewat recorder, serialisasi
 ## to_json -> replay_hash via BackendReporter.sha256_hex, lalu
-## BackendReporter.sign_result + report_result_async(match_id,
-## winner_id, hash, signature, config_version) dan await sinyalnya.
+## BackendReporter.sign_result(match_id, winner_id, hash,
+## MatchSession.CONFIG_VERSION, token) + report_result_async(
+## match_id, winner_id, hash, signature, config_version,
+## replay_json) dan await sinyalnya. Backend kini menyimpan
+## replay_json itu; probe hanya mencetak panjangnya (replay_len),
+## tidak pernah isi rekaman maupun token.
 ## Sukses mensyaratkan: ok == true, data.result_source ==
 ## "dedicated_server", dan data.replay_hash == hash yang dihitung
 ## probe. Sukses mencetak "PROBE_REPORTER_OK match_id=.. hash_prefix=..
@@ -104,9 +108,8 @@ func _run() -> void:
 		return
 	print("PROBE_REPORTER_REPLAY_OK replay_len=%d hash_prefix=%s" % [replay_json.length(), replay_hash.left(12)])
 
-	var config_version := MatchSession.CONFIG_VERSION
 	var signature := BackendReporter.sign_result(
-		match_id, winner_id, replay_hash, config_version, token)
+		match_id, winner_id, replay_hash, MatchSession.CONFIG_VERSION, token)
 	if signature.length() != 64:
 		_fail("sign_result harus menghasilkan 64 karakter, dihasilkan %d (token kosong?)" % signature.length())
 		return
@@ -115,7 +118,8 @@ func _run() -> void:
 	_reporter = BackendReporter.new()
 	_reporter.configure(base_url, token)
 	add_child(_reporter)
-	_reporter.report_result_async(match_id, winner_id, replay_hash, signature, config_version)
+	_reporter.report_result_async(match_id, winner_id, replay_hash, signature,
+		MatchSession.CONFIG_VERSION, replay_json)
 	var res: Dictionary = await _reporter.report_completed
 	if _finished:
 		return
@@ -138,6 +142,12 @@ func _run() -> void:
 		_fail("data.replay_hash tidak sama dengan hash probe: respons_prefix=%s kunci_data=%s"
 			% [response_hash.left(12) if response_hash != "" else "<kosong>", str(data.keys())])
 		return
+
+	# Backend kini menyimpan replay_json; bila respons menyertakannya,
+	# hanya panjangnya yang dicetak (isinya tidak pernah dicetak).
+	var stored_replay: Variant = data.get("replay_json", null)
+	if stored_replay is String:
+		print("PROBE_REPORTER_STORED_REPLAY replay_len=%d" % str(stored_replay).length())
 
 	_stage = "selesai"
 	_succeed("PROBE_REPORTER_OK match_id=%d hash_prefix=%s replay_len=%d"

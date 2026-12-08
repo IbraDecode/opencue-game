@@ -124,6 +124,13 @@ type Player struct {
 // lain sehingga terserialisasi sebagai null. ReplaySignature adalah
 // tanda tangan HMAC-SHA256 hex dari hasil dedicated server; nil pada
 // jalur peserta sehingga terserialisasi sebagai null.
+// ReplayJSON adalah isi replay dari dedicated server (opsional pada
+// body hasil internal; string kosong disimpan sebagai nil/NULL). ReplayJSON
+// dan ConfigVersion sengaja TIDAK diserialisasi ke JSON (json:"-"):
+// keduanya tidak pernah muncul pada respons match biasa/daftar match;
+// hanya endpoint internal GET /internal/matches/{id}/replay yang
+// membacanya. ConfigVersion adalah config_version dari body hasil
+// internal (>= 1 pada jalur dedicated server); nil pada jalur peserta.
 type Match struct {
 	ID               int64         `json:"id"`
 	Mode             string        `json:"mode"`
@@ -136,6 +143,8 @@ type Match struct {
 	ResultSource     string        `json:"result_source"`
 	ReplayHash       *string       `json:"replay_hash"`
 	ReplaySignature  *string       `json:"replay_signature"`
+	ConfigVersion    *int          `json:"-"`
+	ReplayJSON       *string       `json:"-"`
 	EloChanges       map[int64]int `json:"elo_changes"`
 	CreatedAt        time.Time     `json:"-"`
 	FinishedAt       *time.Time    `json:"-"`
@@ -258,11 +267,16 @@ type Store interface {
 	// persis seperti FinishMatch (Elo ranked, statistik, riwayat).
 	// Dalam transaksi yang sama, result_source disimpan
 	// "dedicated_server" dan replayHash/replaySignature disimpan apa
-	// adanya (string kosong disimpan sebagai NULL/null).
+	// adanya (string kosong disimpan sebagai NULL/null). replayJSON
+	// (string kosong disimpan sebagai NULL) dan configVersion
+	// (0 disimpan sebagai NULL; handler wajib sudah memvalidasi >= 1)
+	// disimpan dalam transaksi yang sama agar dapat dibaca kemudian
+	// lewat endpoint internal replay. Isi replay TIDAK diverifikasi
+	// store terhadap replayHash — store hanya menyimpannya.
 	// Verifikasi tanda tangan HMAC adalah tugas handler, bukan store.
 	// Match yang sudah finished menghasilkan ErrMatchFinished; winner
 	// bukan peserta menghasilkan ErrInvalidWinner.
-	FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash, replaySignature string) (*Match, error)
+	FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash, replaySignature, replayJSON string, configVersion int) (*Match, error)
 
 	// CreateOrGetAssignment mengambil assignment match, atau membuat
 	// satu assignment baru (token join acak 32 byte hex per pemain,
@@ -354,6 +368,14 @@ func copyMatch(m *Match) *Match {
 	if m.ReplaySignature != nil {
 		s := *m.ReplaySignature
 		c.ReplaySignature = &s
+	}
+	if m.ConfigVersion != nil {
+		v := *m.ConfigVersion
+		c.ConfigVersion = &v
+	}
+	if m.ReplayJSON != nil {
+		r := *m.ReplayJSON
+		c.ReplayJSON = &r
 	}
 	if m.EloChanges != nil {
 		c.EloChanges = make(map[int64]int, len(m.EloChanges))

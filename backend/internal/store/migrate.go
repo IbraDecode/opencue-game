@@ -36,6 +36,8 @@ var migrationStatements = []string{
 		result_source TEXT NOT NULL DEFAULT 'participants',
 		replay_hash TEXT,
 		replay_signature TEXT,
+		config_version INT,
+		replay_json TEXT,
 		created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
 		finished_at TIMESTAMPTZ
 	)`,
@@ -44,6 +46,8 @@ var migrationStatements = []string{
 	`ALTER TABLE matches ADD COLUMN IF NOT EXISTS result_source TEXT NOT NULL DEFAULT 'participants'`,
 	`ALTER TABLE matches ADD COLUMN IF NOT EXISTS replay_hash TEXT`,
 	`ALTER TABLE matches ADD COLUMN IF NOT EXISTS replay_signature TEXT`,
+	`ALTER TABLE matches ADD COLUMN IF NOT EXISTS config_version INT`,
+	`ALTER TABLE matches ADD COLUMN IF NOT EXISTS replay_json TEXT`,
 	`CREATE TABLE IF NOT EXISTS match_assignments (
 		match_id           BIGINT PRIMARY KEY REFERENCES matches(id),
 		player1_id         BIGINT NOT NULL REFERENCES players(id),

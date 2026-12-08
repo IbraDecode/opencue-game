@@ -8,6 +8,7 @@
 package httputil
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,14 +55,38 @@ func WriteInternalError(w http.ResponseWriter) {
 	WriteError(w, http.StatusInternalServerError, "internal_error", "Terjadi kesalahan pada server.")
 }
 
+// ErrBodyTooLarge berarti body permintaan melebihi batas ukuran yang
+// diberikan ke DecodeJSONWithLimit. Handler dapat memetakannya menjadi
+// pesan ukuran yang spesifik bila konteksnya memang punya batas field.
+var ErrBodyTooLarge = errors.New("body permintaan melebihi batas ukuran")
+
 // DecodeJSON membaca satu objek JSON dari body permintaan (maks. 1 MiB)
 // ke dst. Field tak dikenal diabaikan agar client lama tidak langsung
 // rusak; JSON yang rusak/truncated/trailing data menghasilkan error.
 func DecodeJSON(r *http.Request, dst any) error {
+	return DecodeJSONWithLimit(r, dst, 1<<20)
+}
+
+// DecodeJSONWithLimit sama seperti DecodeJSON tetapi dengan batas
+// ukuran body maxBytes byte. Body dibaca paling banyak maxBytes+1 byte
+// untuk mendeteksi kelebihan secara eksplisit: bila lebih besar,
+// dikembalikan ErrBodyTooLarge dan dst tidak disentuh. Dipakai khusus
+// endpoint internal hasil server yang replay_json-nya sah hingga
+// 1.000.000 karakter sehingga bentuk JSON-nya yang ter-escape dapat
+// melewati batas umum 1 MiB; token server sudah diverifikasi handler
+// sebelum body dibaca pada endpoint itu.
+func DecodeJSONWithLimit(r *http.Request, dst any, maxBytes int64) error {
 	if r.Body == nil {
 		return errors.New("body permintaan kosong")
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > maxBytes {
+		return ErrBodyTooLarge
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
 	if err := dec.Decode(dst); err != nil {
 		return err
 	}
