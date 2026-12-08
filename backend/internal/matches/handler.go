@@ -3,17 +3,24 @@
 // melalui store.FinishMatch yang transaksional).
 //
 // Catatan kejujuran cakupan: endpoint result mencatat hasil yang
-// dilaporkan peserta (winner_id). Backend domain ini TIDAK mensimulasikan
-// bola/tembakan — simulasi server-authoritative adalah domain dedicated
-// server Godot (lihat docs/06-MULTIPLAYER.md), terpisah dari backend Go
-// sesuai pemisahan tanggung jawab AGENTS.md. Integrasi replay/simulasi
-// sebagai bukti hasil adalah pekerjaan lanjutan, bukan sprint ini.
+// dilaporkan peserta (winner_id). Endpoint internal
+// POST /internal/matches/{id}/result menerima hasil dari dedicated
+// server Godot (diverifikasi header X-Server-Token, lihat
+// InternalResult) beserta replay_hash yang disimpan apa adanya.
+// Backend domain ini tetap TIDAK mensimulasikan bola/tembakan dan
+// TIDAK memverifikasi isi replay — simulasi server-authoritative
+// adalah domain dedicated server Godot (lihat
+// docs/06-MULTIPLAYER.md), terpisah dari backend Go sesuai pemisahan
+// tanggung jawab AGENTS.md.
 package matches
 
 import (
+	"crypto/subtle"
 	"errors"
 	"log"
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"opencue/backend/internal/httputil"
 	"opencue/backend/internal/store"
@@ -22,6 +29,10 @@ import (
 // Handler adalah handler domain pertandingan.
 type Handler struct {
 	Store store.Store
+	// ServerToken adalah shared secret endpoint internal hasil server
+	// (env GODOT_SERVER_TOKEN). Kosong berarti endpoint internal
+	// nonaktif dan membalas 503.
+	ServerToken string
 }
 
 type createRequest struct {
@@ -33,6 +44,14 @@ type resultRequest struct {
 	// Pointer agar field yang hilang (nil -> 400) dapat dibedakan dari
 	// winner_id 0 yang berarti seri.
 	WinnerID *int64 `json:"winner_id"`
+}
+
+// internalResultRequest adalah body endpoint internal hasil server.
+// replay_hash adalah string bukti replay dari dedicated server
+// (maks. 128 karakter) yang disimpan apa adanya oleh backend.
+type internalResultRequest struct {
+	WinnerID   *int64 `json:"winner_id"`
+	ReplayHash string `json:"replay_hash"`
 }
 
 func modeValid(mode string) bool {
@@ -165,6 +184,76 @@ func (h *Handler) Result(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		log.Printf("gagal menyelesaikan match %d: %v", matchID, err)
+		httputil.WriteInternalError(w)
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, hasil)
+}
+
+// InternalResult menangani POST /internal/matches/{id}/result: hasil
+// resmi dari dedicated server Godot, di luar /api/v1 dan TANPA Bearer
+// pemain. Akses memakai header X-Server-Token yang dibandingkan
+// secara constant-time dengan ServerToken (env GODOT_SERVER_TOKEN).
+// Bila token lingkungan kosong endpoint nonaktif (503 disabled);
+// token salah membalas 401. Hasil diterapkan langsung lewat
+// store.FinishMatchFromServer (melewati konfirmasi dua pihak, karena
+// sumbernya server pertandingan) dengan result_source
+// "dedicated_server" dan replay_hash tersimpan dalam transaksi yang
+// sama. Backend tidak mensimulasikan atau memverifikasi isi replay.
+func (h *Handler) InternalResult(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		httputil.WriteNotFound(w)
+		return
+	}
+	tokenHarapan := strings.TrimSpace(h.ServerToken)
+	if tokenHarapan == "" {
+		httputil.WriteError(w, http.StatusServiceUnavailable, "disabled", "Endpoint internal server tidak aktif.")
+		return
+	}
+	diberikan := r.Header.Get("X-Server-Token")
+	if subtle.ConstantTimeCompare([]byte(diberikan), []byte(tokenHarapan)) != 1 {
+		httputil.WriteError(w, http.StatusUnauthorized, "unauthorized", "Token server tidak valid.")
+		return
+	}
+	matchID, ok := httputil.ParseIDParam(r, "id")
+	if !ok {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Pertandingan tidak ditemukan.")
+		return
+	}
+	var req internalResultRequest
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "Format permintaan tidak valid.")
+		return
+	}
+	if req.WinnerID == nil {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "winner_id wajib diisi (0 berarti seri).")
+		return
+	}
+	if utf8.RuneCountInString(req.ReplayHash) > 128 {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_hash maksimal 128 karakter.")
+		return
+	}
+	if strings.TrimSpace(req.ReplayHash) == "" {
+		// Label dedicated_server tanpa bukti replay adalah semantik
+		// yang encer (audit arsitek): hash wajib disertakan.
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "replay_hash wajib disertakan untuk hasil dedicated_server.")
+		return
+	}
+	hasil, err := h.Store.FinishMatchFromServer(r.Context(), matchID, *req.WinnerID, req.ReplayHash)
+	if errors.Is(err, store.ErrMatchFinished) {
+		httputil.WriteError(w, http.StatusConflict, "conflict", "Pertandingan sudah selesai.")
+		return
+	}
+	if errors.Is(err, store.ErrInvalidWinner) {
+		httputil.WriteError(w, http.StatusBadRequest, "validation_error", "Winner harus salah satu peserta, atau 0 untuk hasil seri.")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		httputil.WriteError(w, http.StatusNotFound, "not_found", "Pertandingan tidak ditemukan.")
+		return
+	}
+	if err != nil {
+		log.Printf("gagal menyelesaikan match %d dari server internal: %v", matchID, err)
 		httputil.WriteInternalError(w)
 		return
 	}

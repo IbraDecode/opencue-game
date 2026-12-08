@@ -15,27 +15,33 @@ import (
 // mutex; FinishMatch mengambil lock tulis penuh sehingga semantik
 // atomiknya sama dengan transaksi Postgres.
 type MemoryStore struct {
-	mu            sync.RWMutex
-	players       map[int64]*Player
-	byEmail       map[string]int64
-	byUsername    map[string]int64
-	matches       map[int64]*Match
-	history       []*RankingHistory
-	nextPlayerID  int64
-	nextMatchID   int64
-	nextHistoryID int64
+	mu               sync.RWMutex
+	players          map[int64]*Player
+	byEmail          map[string]int64
+	byUsername       map[string]int64
+	matches          map[int64]*Match
+	history          []*RankingHistory
+	friendships      map[int64]*Friendship
+	byPairKey        map[string]int64
+	nextPlayerID     int64
+	nextMatchID      int64
+	nextHistoryID    int64
+	nextFriendshipID int64
 }
 
 // NewMemoryStore membuat MemoryStore kosong.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		players:       make(map[int64]*Player),
-		byEmail:       make(map[string]int64),
-		byUsername:    make(map[string]int64),
-		matches:       make(map[int64]*Match),
-		nextPlayerID:  1,
-		nextMatchID:   1,
-		nextHistoryID: 1,
+		players:          make(map[int64]*Player),
+		byEmail:          make(map[string]int64),
+		byUsername:       make(map[string]int64),
+		matches:          make(map[int64]*Match),
+		friendships:      make(map[int64]*Friendship),
+		byPairKey:        make(map[string]int64),
+		nextPlayerID:     1,
+		nextMatchID:      1,
+		nextHistoryID:    1,
+		nextFriendshipID: 1,
 	}
 }
 
@@ -134,6 +140,10 @@ func (s *MemoryStore) CreateMatch(ctx context.Context, match *Match) (*Match, er
 	baru.WinnerID = nil
 	baru.ReportedWinnerID = nil
 	baru.ReportedByID = nil
+	if baru.ResultSource == "" {
+		baru.ResultSource = ResultSourceParticipants
+	}
+	baru.ReplayHash = nil
 	baru.EloChanges = nil
 	baru.FinishedAt = nil
 	baru.CreatedAt = time.Now().UTC()
@@ -186,6 +196,33 @@ func (s *MemoryStore) FinishMatch(ctx context.Context, matchID, winnerID int64) 
 	if err := validasiWinner(m, winnerID); err != nil {
 		return nil, err
 	}
+	return s.selesaikanMatchLocked(m, winnerID, ResultSourceParticipants, nil)
+}
+
+// FinishMatchFromServer menyelesaikan match langsung dari jalur server
+// pertandingan (lihat Store). Sumber dan replay_hash disimpan bersama
+// penyelesaian dalam kunci/mutex yang sama.
+func (s *MemoryStore) FinishMatchFromServer(ctx context.Context, matchID, winnerID int64, replayHash string) (*Match, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	m, ok := s.matches[matchID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if m.Status == StatusFinished {
+		return nil, ErrMatchFinished
+	}
+	if err := validasiWinner(m, winnerID); err != nil {
+		return nil, err
+	}
+	return s.selesaikanMatchLocked(m, winnerID, ResultSourceDedicatedServer, &replayHash)
+}
+
+// selesaikanMatchLocked menerapkan penyelesaian satu match. Pemanggil
+// wajib sudah memegang s.mu dan sudah memvalidasi status/winner.
+// replayHash nil atau string kosong disimpan sebagai nil (JSON null).
+func (s *MemoryStore) selesaikanMatchLocked(m *Match, winnerID int64, resultSource string, replayHash *string) (*Match, error) {
 	p1, ok1 := s.players[m.Player1ID]
 	p2, ok2 := s.players[m.Player2ID]
 	if !ok1 || !ok2 {
@@ -228,6 +265,16 @@ func (s *MemoryStore) FinishMatch(ctx context.Context, matchID, winnerID int64) 
 	} else {
 		w := winnerID
 		m.WinnerID = &w
+	}
+	if resultSource == "" {
+		resultSource = ResultSourceParticipants
+	}
+	m.ResultSource = resultSource
+	if replayHash != nil && *replayHash != "" {
+		h := *replayHash
+		m.ReplayHash = &h
+	} else {
+		m.ReplayHash = nil
 	}
 
 	hasil := copyMatch(m)
@@ -315,9 +362,127 @@ func (s *MemoryStore) ReportResult(ctx context.Context, matchID, reporterID, win
 		w := winnerID
 		m.WinnerID = &w
 	}
+	m.ResultSource = ResultSourceParticipants
+	m.ReplayHash = nil
 	hasil := copyMatch(m)
 	hasil.EloChanges = eloChanges
 	return hasil, true, nil
+}
+
+func (s *MemoryStore) CreateFriendRequest(ctx context.Context, requesterID, addresseeID int64) (*Friendship, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if requesterID == addresseeID {
+		return nil, ErrInvalidFriendship
+	}
+	if _, ok := s.players[requesterID]; !ok {
+		return nil, ErrNotFound
+	}
+	if _, ok := s.players[addresseeID]; !ok {
+		return nil, ErrNotFound
+	}
+	kunci := pairKey(requesterID, addresseeID)
+	if _, ada := s.byPairKey[kunci]; ada {
+		return nil, ErrDuplicateFriendRequest
+	}
+	now := time.Now().UTC()
+	baru := &Friendship{
+		ID:          s.nextFriendshipID,
+		RequesterID: requesterID,
+		AddresseeID: addresseeID,
+		Status:      FriendshipPending,
+		PairKey:     kunci,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	s.nextFriendshipID++
+	s.friendships[baru.ID] = baru
+	s.byPairKey[kunci] = baru.ID
+	return copyFriendship(baru), nil
+}
+
+func (s *MemoryStore) GetFriendship(ctx context.Context, id int64) (*Friendship, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	f, ok := s.friendships[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return copyFriendship(f), nil
+}
+
+func (s *MemoryStore) GetFriendshipByPair(ctx context.Context, playerA, playerB int64) (*Friendship, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id, ok := s.byPairKey[pairKey(playerA, playerB)]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return copyFriendship(s.friendships[id]), nil
+}
+
+func (s *MemoryStore) SetFriendshipStatus(ctx context.Context, id int64, status string) (*Friendship, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, ok := s.friendships[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if err := validasiTransisiFriendship(f.Status, status); err != nil {
+		return nil, err
+	}
+	f.Status = status
+	f.UpdatedAt = time.Now().UTC()
+	return copyFriendship(f), nil
+}
+
+func (s *MemoryStore) ListFriendRequests(ctx context.Context, playerID int64) ([]*Friendship, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	daftar := make([]*Friendship, 0)
+	for _, f := range s.friendships {
+		if f.AddresseeID == playerID && f.Status == FriendshipPending {
+			daftar = append(daftar, copyFriendship(f))
+		}
+	}
+	sort.Slice(daftar, func(i, j int) bool { return daftar[i].ID < daftar[j].ID })
+	return daftar, nil
+}
+
+func (s *MemoryStore) ListFriends(ctx context.Context, playerID int64) ([]*Player, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	baris := make([]*Friendship, 0)
+	for _, f := range s.friendships {
+		if f.Status == FriendshipAccepted && (f.RequesterID == playerID || f.AddresseeID == playerID) {
+			baris = append(baris, f)
+		}
+	}
+	sort.Slice(baris, func(i, j int) bool { return baris[i].ID < baris[j].ID })
+	daftar := make([]*Player, 0, len(baris))
+	for _, f := range baris {
+		lawanID := f.AddresseeID
+		if lawanID == playerID {
+			lawanID = f.RequesterID
+		}
+		if p, ok := s.players[lawanID]; ok {
+			daftar = append(daftar, copyPlayer(p))
+		}
+	}
+	return daftar, nil
+}
+
+func (s *MemoryStore) DeleteFriendship(ctx context.Context, id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, ok := s.friendships[id]
+	if !ok {
+		return ErrNotFound
+	}
+	delete(s.byPairKey, f.PairKey)
+	delete(s.friendships, id)
+	return nil
 }
 
 func (s *MemoryStore) InsertRankingHistory(ctx context.Context, h *RankingHistory) (*RankingHistory, error) {

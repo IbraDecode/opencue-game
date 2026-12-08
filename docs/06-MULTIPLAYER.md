@@ -34,6 +34,14 @@ permainan lokal abadi.
   yang sama: sesi di-reset saat lawan putus, dan token hanya memicu
   pengiriman state terkini ke klien yang menyajikannya (penugasan
   slot mengikuti urutan connect, bukan token).
+- **Sudah dibangun sprint ini (prototype loopback):** recorder replay
+  server — server merekam tembakan kanonik sesi dan hasil tembakan
+  prototype disiarkan dengan `replay_json`; klien multiplayer loopback
+  menyimpan replay pertandingan terakhir ke
+  `user://replays/last_match.json` saat pertandingan selesai
+  (*game over*). Rincian dan batas kejujurannya ada di bagian
+  "Recorder replay server (prototype)" di bawah. Recorder playable
+  lokal **belum terintegrasi**.
 - **Belum ada:** lobby publik, matchmaking, dan ranking backend,
   spectator/late-join penuh, multiplayer internet-ready (prototype ini
   loopback/LAN saja), serta enkripsi dan autentikasi. Dengan kata
@@ -165,6 +173,69 @@ menyebutnya sebagai belum dikerjakan).
 Kuantisasi parameter tembakan sengaja tidak masuk daftar di atas:
 pekerjaan itu sudah masuk pada sprint ini (lihat subbagian
 kuantisasi).
+
+## Recorder replay server (prototype)
+
+**Status: prototype loopback yang dibangun sprint ini.** Bagian ini
+tidak menyatakan hasil uji lulus — verifikasi dinyatakan oleh
+pemimpin tim. Cakupannya tetap jalur server loopback, bukan bukti
+kompetitif internet.
+
+### Cara kerja sprint ini
+
+- **Server merekam tembakan kanonik.** Sesi server tetap pemilik
+  simulasi dan rules; recorder server merekam langkah-langkah
+  pertandingan dari jalur kanonik itu — tembakan yang sudah
+  terkuantisasi (`canonical_shot` yang benar-benar dipukul sesi,
+  bukan parameter mentah klien) dan penempatan bola saat
+  ball-in-hand.
+- **`replay_json` pada hasil tembakan prototype.** Setiap hasil
+  tembakan (`shot_result`) pada jalur loopback kini disiarkan
+  bersama `replay_json`: serialisasi rekaman pertandingan sampai
+  saat itu, dalam format `opencue-replay` versi 2. Versi 2 memakai
+  kunci `actions` untuk langkah yang dapat diputar ulang —
+  `{"type": "shot", "canonical": ...}` untuk tembakan kanonik dan
+  `{"type": "place", "pos": [x, y]}` untuk penempatan ball-in-hand —
+  dan menyimpan `physics_config`
+  penuh yang membekukan konfigurasi sesi, bukan hanya
+  `config_version`. Rekaman format versi 1 yang lama (kunci
+  `shots`) tetap dapat diputar ulang oleh `replay()`.
+- **Klien multiplayer menyimpan replay terakhir.** Klien multiplayer
+  loopback menyimpan replay pertandingan terakhir ke
+  `user://replays/last_match.json` (di folder data pengguna proses
+  klien itu sendiri) saat pertandingan selesai (*game over*), dari
+  `replay_json` terakhir yang diterimanya dari server. Bila
+  `replay_json` terakhir kosong/tidak tersedia dari server, klien
+  tidak menulis berkas itu dan hanya menampilkan pesan di HUD.
+- **`replay()` memverifikasi reproduksi state akhir.** Pemutaran
+  ulang oleh recorder (`MatchRecorder.replay()`) membangun sesi
+  baru, memuat `initial_state` (dan, untuk format v2,
+  `physics_config` rekaman), mengulang tiap langkah, lalu
+  membandingkan snapshot akhir hasil putaran dengan `final_state`
+  rekaman. Ketidakcocokan dilaporkan dengan nama kunci pertama
+  yang berbeda; keberhasilan hanya berarti kedua state akhir itu
+  sama setelah putaran, dalam satu build/proses yang sama.
+
+### Batas jujur: replay belum menjadi bukti anti-cheat
+
+- **Replay belum ditandatangani.** Tidak ada tanda tangan server,
+  rantai hash, atau bukti asal-usul yang melekat pada
+  `replay_json`. Siapa pun dapat memfabrikasi berkas JSON yang
+  konsisten secara internal — `initial_state`, langkah-langkah,
+  dan `final_state` karangan yang saling cocok saat diputar
+  ulang.
+- Karena itu, untuk saat ini `replay()` hanya membuktikan
+  **konsistensi reproduksi** (rekaman yang jujur berputar ulang ke
+  state akhir yang sama), **bukan** bukti anti-cheat dan bukan
+  bukti bahwa server otoritatif benar-benar memainkan
+  pertandingan itu. Jalur integritas hasil target — dedicated
+  server menyampaikan hasil resmi dan hash replay yang tercatat
+  ke backend — dirancang terpisah di `docs/07-BACKEND.md` dan
+  tidak boleh dibaca sebagai sudah menutup celah ini.
+- **Recorder playable lokal belum terintegrasi.** Permainan lokal
+  playable belum merekam atau memutar replay lewat recorder;
+  integrasi sprint ini adalah jalur dedicated server loopback dan
+  klien multiplayer-nya saja.
 
 ## Dua sistem progres yang berbeda
 

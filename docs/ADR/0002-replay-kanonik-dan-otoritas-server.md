@@ -42,6 +42,9 @@ Sudah dikerjakan: `MatchSession` menjadi jalur tunggal playable
 (manusia + AI) dan jalur otoritatif server loopback Phase 5;
 `config_version` hadir di sesi dan wire snapshot/hasil; kuantisasi
 grid parameter sudah dikerjakan (direction 1e-4, speed/offset 0,01)
-dengan `canonical_shot` tercatat di hasil; recorder replay
-persisten belum ada dan klaim lintas-platform tetap terbuka
-(lihat `docs/RESEARCH.md` untuk pola pencatatan bukti).
+dengan `canonical_shot` tercatat di hasil; recorder replay kini
+hidup di memori server loopback dan disiarkan sebagai
+`replay_json` (keputusan dan batas buktinya di ADR 0003;
+persistensi berkas server dan tanda tangan belum ada), dan klaim
+lintas-platform tetap terbuka (lihat `docs/RESEARCH.md` untuk
+pola pencatatan bukti).

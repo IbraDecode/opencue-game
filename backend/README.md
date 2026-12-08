@@ -35,7 +35,47 @@ Acuan rancangan yang tidak berubah:
 | `GET /api/v1/matchmaking/status` | Status antrean/pairing pemanggil (`queued`/`matched`, `match_id`, `position`). |
 | `DELETE /api/v1/matchmaking/queue` | Keluar antrean. Match yang sudah dibuat tetap ada. |
 | `GET /api/v1/rankings?limit=10` | Papan peringkat: rating desc, wins desc, id asc. Limit clamp 1..50. |
+| `POST /api/v1/friends/requests` | Kirim permintaan pertemanan `{"addressee_id": …}` → 201 pending. Diri sendiri → 400; addressee tak ada → 404; pasangan sudah ada barisnya (termasuk declined) → 409. |
+| `GET /api/v1/friends/requests` | Permintaan masuk pemanggil yang masih `pending`: `{"requests":[…]}`. |
+| `POST /api/v1/friends/requests/{id}/accept` | Hanya addressee; `pending → accepted`. Non-addressee → 403; sudah ditanggapi → 409. |
+| `POST /api/v1/friends/requests/{id}/decline` | Hanya addressee; `pending → declined` (baris dipertahankan, lihat seksi Friends). Non-addressee → 403; sudah ditanggapi → 409. |
+| `GET /api/v1/friends` | Teman `accepted` pemanggil sebagai profil publik **tanpa email**: `{"friends":[PublicPlayer…]}`. |
+| `DELETE /api/v1/friends/{player_id}` | Hapus relasi `accepted` dengan pemain itu → `{"status":"removed"}`. Tidak ada `accepted` → 404. |
+| `POST /internal/matches/{id}/result` | **Khusus server**, di luar `/api/v1`, tanpa Bearer pemain: header `X-Server-Token` (env `GODOT_SERVER_TOKEN`). Hasil dedikasi server diterapkan langsung dengan `result_source="dedicated_server"` + `replay_hash`. Env kosong → 503 `disabled`; token salah → 401. |
 | `GET /healthz`, `GET /readyz` | Liveness selalu ok; readiness me-Ping PostgreSQL bila `DATABASE_URL` terisi (401/503 sesuai bentuk error standar). |
+
+### Friends
+
+Relasi disimpan di tabel `friendships` dengan `pair_key` unik
+`"<minID>:<maxID>"` kedua pemain, sehingga pasangan yang sama tidak
+dapat memiliki dua baris dari arah mana pun. Status hanya bergerak
+`pending → accepted|declined`, dan hanya addressee yang boleh
+menanggapi.
+
+Keputusan anti-spam yang disengaja: baris **declined dipertahankan**.
+Karena `pair_key`-nya unik dan tetap ada, permintaan baru untuk
+pasangan yang sama — dari arah mana pun — ditolak 409. Tidak ada
+jalur membuka kembali request declined pada sprint ini. Sebaliknya,
+unfriend atas relasi `accepted` menghapus barisnya, sehingga pasangan
+itu dapat saling mengirim permintaan baru sesudahnya.
+
+### Endpoint internal hasil server (`POST /internal/matches/{id}/result`)
+
+Jalur ini adalah satu-satunya jalur hasil selain laporan peserta:
+dedicated server Godot mengirim `{"winner_id": …, "replay_hash": …}`
+(`winner_id: 0` = seri, `replay_hash` maks. 128 karakter). Hasil
+diterapkan langsung lewat `FinishMatchFromServer` — melewati
+konfirmasi dua pihak karena sumbernya server pertandingan — dengan
+Elo ranked/statistik/riwayat yang sama persis seperti `FinishMatch`,
+dan dalam transaksi yang sama menyimpan
+`result_source="dedicated_server"` serta `replay_hash`. Jalur peserta
+biasa memakai `result_source="participants"` (default kolom) dengan
+`replay_hash` null; kedua field selalu muncul pada respons match.
+Match yang sudah selesai ditolak 409, winner bukan peserta 400.
+
+Backend tidak mensimulasikan bola dan tidak memverifikasi isi replay:
+`replay_hash` disimpan apa adanya sebagai penanda bukti dari server
+pertandingan, bukan bukti yang diverifikasi backend.
 
 Kontrak rinci (skema Player/Match/Error, securityScheme Bearer): lihat
 `api/openapi.yaml`.
@@ -50,7 +90,8 @@ backend/
 │   ├── httputil/            Error JSON, decode body, konteks auth, logging, rate limiter
 │   ├── auth/                Bcrypt, token HS256 buatan sendiri, middleware Bearer, register/login
 │   ├── players/             Profil diri/publik dan daftar match pemain
-│   ├── matches/             Buat match + lapor hasil (Elo diterapkan store secara transaksional)
+│   ├── matches/             Buat match + lapor hasil peserta + hasil internal server (Elo diterapkan store secara transaksional)
+│   ├── friends/             Permintaan pertemanan, tanggapan addressee, daftar teman, unfriend
 │   ├── ranking/elo.go       Matematika Elo K=32 murni (tanpa I/O)
 │   ├── rankings/            Handler papan peringkat (GET /rankings)
 │   ├── matchmaking/         Antrean in-memory per proses + pairing terdekat rating
@@ -62,7 +103,9 @@ backend/
 └── docker-compose.yml       api (DATABASE_URL ke postgres) + postgres + redis (redis belum dipakai kode)
 ```
 
-Skema database (`players`, `matches`, `ranking_history`) dibuat idempoten
+Skema database (`players`, `matches` — termasuk `result_source`
+default `'participants'` dan `replay_hash` —, `friendships`,
+`ranking_history`) dibuat idempoten
 saat startup bila `DATABASE_URL` terisi. `FinishMatch` pada PostgresStore
 berjalan dalam satu transaksi: kunci baris match dan kedua pemain
 (`FOR UPDATE`, urutan ID naik), hitung Elo dari rating terkunci, perbarui
@@ -77,6 +120,7 @@ dengan satu mutex tulis penuh.
 | `PORT` | Port dengar HTTP | `8080` |
 | `DATABASE_URL` | DSN PostgreSQL, mis. `postgres://user:pass@host:5432/db?sslmode=disable`. Kosong → store memori per proses | kosong (memori + peringatan keras di log `STORE MEMORI`) |
 | `AUTH_SECRET` | Secret penandatanganan token HS256. Kosong → server **menolak start**, kecuali `OPENCUE_DEV_MODE=1` khusus development lokal (secret dev terpublikasi) | wajib diisi |
+| `GODOT_SERVER_TOKEN` | Shared secret tunggal dedicated server Godot untuk `POST /internal/matches/{id}/result` (header `X-Server-Token`, dibandingkan constant-time). Kosong → endpoint internal nonaktif (503 `disabled`) | kosong (nonaktif) |
 | `TEST_DATABASE_URL` | Hanya untuk tes integrasi store; kosong → tes di-skip | kosong |
 
 Jangan pernah menulis rahasia asli ke repositori (`.env` sudah
@@ -183,17 +227,34 @@ sprint ini (lihat BELUM TERVERIFIKASI).
 - **Token HS256 buatan sendiri** di `internal/auth/token.go` (tanpa library
   JWT): tanpa refresh token, tanpa revocation/logout, tanpa daftar blokir.
   Verifikator mengunci `alg=HS256`. Umur token 7 hari.
-- **Hasil match adalah laporan peserta** (`winner_id` dari peserta), bukan
-  bukti replay/simulasi. Backend Go memang tidak mensimulasikan bola
-  (domain dedicated server Godot); penipuan/kejadian curang oleh peserta
-  yang melaporkan hasil fiktif **belum** dicegah sprint ini. Hanya
-  kepesertaan dan penyelesaian-tunggal (409) yang ditegakkan.
+- **Hasil match jalur peserta adalah laporan peserta** (`winner_id` dari
+  peserta), bukan bukti replay/simulasi. Backend Go memang tidak
+  mensimulasikan bola (domain dedicated server Godot); penipuan oleh
+  peserta yang melaporkan hasil fiktif **belum** dicegah pada jalur itu.
+  Hanya kepesertaan dan penyelesaian-tunggal (409) yang ditegakkan.
+- **Token server adalah shared secret tunggal.** `GODOT_SERVER_TOKEN`
+  adalah satu kredensial bersama untuk semua dedicated server: tidak
+  ada identitas per-server, tidak ada rotasi token, dan tidak ada
+  pencabutan per-server pada sprint ini. Siapa pun yang memegang token
+  itu dapat mengirim hasil resmi (`dedicated_server`) untuk match
+  mana pun; token wajib diperlakukan sebagai rahasia produksi. Rotasi
+  token saat ini hanya berarti mengganti env dan restart layanan
+  (semua server lama otomatis kehilangan akses).
+- **`replay_hash` tidak diverifikasi backend.** Hash disimpan apa
+  adanya (maks. 128 karakter) bersama hasil server; backend tidak
+  memeriksa formatnya terhadap replay dan tidak dapat membuktikan
+  bahwa hash itu benar-benar hash replay pertandingan tersebut.
+- **Friends: declined memblokir permanen pasangan itu.** Baris declined
+  dipertahankan agar spam ulang tertolak 409 (lihat seksi Friends);
+  konsekuensinya pasangan yang pernah menolak tidak dapat berteman
+  lewat API ini sebelum ada mekanisme reset/kedaluwarsa request,
+  yang **belum ada**.
 - **Rate limiter kasar per proses per IP** (1200 request/menit, healthz/
   readyz dibebaskan; batas longgar agar polling status matchmaking tidak
   mudah ter-throttle), bukan limiter terdistribusi.
 - **Migrasi hanya `CREATE TABLE/INDEX IF NOT EXISTS` saat startup**, bukan
   sistem migrasi berversi; perubahan skema destruktif belum ada jalurnya.
-- Tidak ada: password reset, ubah email, friends/inventory/tournament/
+- Tidak ada: password reset, ubah email, inventory/tournament/
   achievement/analytics/moderation (masih rancangan `docs/07-BACKEND.md`),
   WebSocket realtime, backup/restore, dan load test.
 

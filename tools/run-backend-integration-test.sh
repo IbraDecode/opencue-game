@@ -23,16 +23,30 @@
 #      compose sudah dipakai proses lain di host dan API_PORT tidak
 #      diset pemanggil, port host bebas mulai 18080 dipilih melalui
 #      variabel API_PORT compose dan dilaporkan pada output.
-#   5. PROBE        : OPENCUE_BACKEND_URL=http://127.0.0.1:<port api> \
+#   5. INTERNAL_AUTH: sesudah API_HEALTH lulus, POST \
+#        http://127.0.0.1:<port api>/internal/matches/999999/result \
+#        TANPA header token apa pun — termasuk tanpa header
+#        X-Server-Token yang dipakai endpoint internal (nilai
+#        env GODOT_SERVER_TOKEN pada layanan api). Skrip ini tidak
+#        membaca, tidak menyimpan, dan tidak pernah mencetak nilai
+#        token tersebut; request memang sengaja dikirim tanpa
+#        token yang benar.
+#        Tahap ini LULUS hanya bila status HTTP 401 atau 503.
+#        Status 200 -> GAGAL; status 404 -> BLOCKED (endpoint internal
+#        belum terdaftar/terimplementasi di backend yang diuji,
+#        bukan lulus); status lain/tanpa balasan -> GAGAL.
+#        PROBE hanya dijalankan bila tahap ini lulus kriteria ini.
+#   6. PROBE        : OPENCUE_BACKEND_URL=http://127.0.0.1:<port api> \
 #        timeout 180 godot --headless --path game \
 #        <tests/backend/probe_backend_client.tscn absolut dari root repo>
 #      Exit probe diteruskan. Scene yang belum ada dilaporkan BLOCKED.
-#   6. CLEANUP      : trap EXIT selalu menjalankan
+#   7. CLEANUP      : trap EXIT selalu menjalankan
 #        docker compose down -v   (proyek yang sama)
 #      hanya bila stack memang dimulai oleh skrip ini.
 #
-# Output per tahap: DATABASE, GO_TEST, API_HEALTH, PROBE (plus GODOT_IMPORT
-# dan CLEANUP). Exit code akhir adalah kegagalan pertama yang terjadi
+# Output per tahap: DATABASE, GO_TEST, API_HEALTH, INTERNAL_AUTH, PROBE
+# (plus GODOT_IMPORT dan CLEANUP). Exit code akhir adalah kegagalan
+# pertama yang terjadi
 # (kegagalan prasyarat/BLOCKED bernilai 2, mengikuti konvensi runner loopback;
 # kegagalan perintah pada tahapnya diteruskan apa adanya).
 # Semua pesan skrip berbahasa Indonesia.
@@ -368,7 +382,53 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Tahap 5: PROBE — probe GDScript backend terhadap api yang sedang jalan.
+# Tahap 5: INTERNAL_AUTH — endpoint internal server-to-server tidak boleh
+# dapat diakses tanpa token server yang benar. Request di bawah sengaja
+# dikirim TANPA header token apa pun (tanpa Authorization dan tanpa
+# header X-Server-Token): skrip ini tidak tahu token server Compose
+# (env GODOT_SERVER_TOKEN pada layanan api), tidak membaca variabel
+# token itu, dan tidak pernah mencetaknya — nilai token tidak pernah
+# masuk ke skrip ini sama sekali.
+# Id 999999 hanya contoh; hasil yang diharapkan adalah penolakan di
+# gerbang auth (401) atau token belum terkonfigurasi (503), BUKAN
+# keberhasilan (200) dan bukan tidak-terdaftar (404). PROBE hanya
+# diteruskan bila tahap ini lulus (401/503); 404 dilaporkan BLOCKED
+# secara eksplisit (domain internal belum mendarat pada backend yang
+# diuji), status 200/lainnya dilaporkan GAGAL. Isi balasan sengaja
+# dibuang agar tidak ada risiko membocorkan data lewat log skrip.
+# ---------------------------------------------------------------------------
+echo "=== [INTERNAL_AUTH] POST /internal/matches/999999/result tanpa header token (harap 401/503) ==="
+INTERNAL_AUTH_OK=0
+if [ "$API_OK" -ne 1 ]; then
+  echo "INTERNAL_AUTH: SKIPPED — tahap API_HEALTH belum lulus, jadi api belum terbukti sehat untuk diuji gerbang internalnya." >&2
+elif ! command -v curl >/dev/null 2>&1; then
+  echo "INTERNAL_AUTH: BLOCKED — biner curl tidak ditemukan; gerbang internal tidak dapat diuji dan tidak dinyatakan lulus." >&2
+  catat_kegagalan 2
+else
+  echo "INTERNAL_AUTH: mengirim POST http://127.0.0.1:$API_PORT/internal/matches/999999/result tanpa header token apa pun ..."
+  KODE_INTERNAL="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H 'Content-Type: application/json' --data '{}' "http://127.0.0.1:$API_PORT/internal/matches/999999/result" 2>/dev/null)" || KODE_INTERNAL=""
+  case "$KODE_INTERNAL" in
+    401|503)
+      INTERNAL_AUTH_OK=1
+      echo "INTERNAL_AUTH: LULUS (POST tanpa token ditolak dengan status HTTP $KODE_INTERNAL)"
+      ;;
+    200)
+      echo "INTERNAL_AUTH: GAGAL — POST /internal/matches/999999/result tanpa token membalas 200; endpoint internal dapat ditembus tanpa autentikasi server." >&2
+      catat_kegagalan 1
+      ;;
+    404)
+      echo "INTERNAL_AUTH: BLOCKED — POST /internal/matches/999999/result membalas 404; endpoint internal belum terdaftar/terimplementasi pada backend yang sedang diuji (domain internal/friends belum mendarat), sehingga tahap ini TIDAK dinyatakan lulus." >&2
+      catat_kegagalan 2
+      ;;
+    *)
+      echo "INTERNAL_AUTH: GAGAL — POST /internal/matches/999999/result tanpa token membalas status '${KODE_INTERNAL:-tidak ada balasan}', bukan 401/503 yang diharapkan." >&2
+      catat_kegagalan 1
+      ;;
+  esac
+fi
+
+# ---------------------------------------------------------------------------
+# Tahap 6: PROBE — probe GDScript backend terhadap api yang sedang jalan.
 # Lokasi mengikuti kesepakatan probe server: scene di tests/backend/ root
 # repo dijalankan sebagai path berkas absolut; bila scene berada di dalam
 # proyek game/, bentuk res://-nya dipakai.
@@ -380,6 +440,8 @@ elif [ "$DATABASE_OK" -ne 1 ]; then
   echo "PROBE: SKIPPED — tahap DATABASE belum lulus." >&2
 elif [ "$API_OK" -ne 1 ]; then
   echo "PROBE: SKIPPED — tahap API_HEALTH belum lulus, jadi probe tidak dijalankan terhadap api yang belum terbukti sehat." >&2
+elif [ "$INTERNAL_AUTH_OK" -ne 1 ]; then
+  echo "PROBE: SKIPPED — tahap INTERNAL_AUTH belum lulus (harap 401/503 tanpa token), jadi probe tidak diteruskan." >&2
 else
   PROBE_SCENE=""
   if [ -f "$ROOT/game/tests/backend/probe_backend_client.tscn" ]; then

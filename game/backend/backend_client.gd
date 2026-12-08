@@ -24,6 +24,12 @@ extends Node
 ##   POST   /api/v1/matchmaking/queue        {"mode"}
 ##   GET    /api/v1/matchmaking/status
 ##   DELETE /api/v1/matchmaking/queue
+##   POST   /api/v1/friends/requests         {"addressee_id"} (Bearer)
+##   GET    /api/v1/friends/requests         (Bearer)
+##   POST   /api/v1/friends/requests/{id}/accept   (Bearer)
+##   POST   /api/v1/friends/requests/{id}/decline  (Bearer)
+##   GET    /api/v1/friends                  (Bearer)
+##   DELETE /api/v1/friends/{player_id}      (Bearer)
 ## Register/login membalas {"token","player":{...}}; error membalas
 ## {"error":{"code","message"}} dengan HTTP status terkait.
 ##
@@ -153,6 +159,44 @@ func fetch_matchmaking_status() -> Dictionary:
 func leave_matchmaking() -> Dictionary:
 	return await _request(HTTPClient.METHOD_DELETE,
 		"/api/v1/matchmaking/queue", {}, true)
+
+## Kirim permintaan pertemanan ke addressee_id
+## (POST /friends/requests, Bearer).
+func send_friend_request(addressee_id: int) -> Dictionary:
+	return await _request(HTTPClient.METHOD_POST,
+		"/api/v1/friends/requests",
+		{"addressee_id": addressee_id}, true)
+
+## Ambil daftar permintaan pertemanan masuk pemain yang sedang
+## masuk (GET /friends/requests, Bearer).
+func list_friend_requests() -> Dictionary:
+	return await _request(HTTPClient.METHOD_GET,
+		"/api/v1/friends/requests", {}, true)
+
+## Terima permintaan pertemanan berdasarkan id permintaan
+## (POST /friends/requests/{id}/accept, Bearer).
+func accept_friend_request(id: int) -> Dictionary:
+	return await _request(HTTPClient.METHOD_POST,
+		"/api/v1/friends/requests/%d/accept" % id, {}, true)
+
+## Tolak permintaan pertemanan berdasarkan id permintaan
+## (POST /friends/requests/{id}/decline, Bearer).
+func decline_friend_request(id: int) -> Dictionary:
+	return await _request(HTTPClient.METHOD_POST,
+		"/api/v1/friends/requests/%d/decline" % id, {}, true)
+
+## Ambil daftar teman pemain yang sedang masuk
+## (GET /friends, Bearer). Respons server berisi profil publik
+## pemain (PublicPlayer) tanpa email.
+func list_friends() -> Dictionary:
+	return await _request(HTTPClient.METHOD_GET,
+		"/api/v1/friends", {}, true)
+
+## Hapus teman berdasarkan player_id
+## (DELETE /friends/{player_id}, Bearer).
+func remove_friend(player_id: int) -> Dictionary:
+	return await _request(HTTPClient.METHOD_DELETE,
+		"/api/v1/friends/%d" % player_id, {}, true)
 
 
 ## Helper privat: satu request HTTP JSON, dipakai ulang berurutan

@@ -112,6 +112,10 @@ var _mp_anim_to: Dictionary = {}
 var _mp_pending_result: Dictionary = {}
 var _mp_pending_action: String = ""
 var _mp_server_error_seen: bool = false
+## String JSON replay sesi server dari shot_result MP terakhir;
+## hanya disimpan di memori sampai game_over MP, lalu ditulis
+## ke user://replays/last_match.json oleh _mp_write_last_replay().
+var _mp_last_replay_json: String = ""
 
 const PLAYER1_COLOR := Color(0.13, 0.48, 0.95)
 const PLAYER2_COLOR := Color(0.95, 0.52, 0.13)
@@ -128,6 +132,10 @@ const MP_ANIM_DURATION := 0.45
 ## (section "multiplayer", key "token"); hanya di user:// lokal
 ## perangkat ini, bukan kredensial akun.
 const MP_CONFIG_PATH := "user://opencue_mp.cfg"
+## Berkas replay pertandingan MP terakhir di perangkat ini;
+## ditulis dari replay_json server saat game_over MP.
+const MP_REPLAY_PATH := "user://replays/last_match.json"
+const MP_REPLAY_DIR := "user://replays"
 
 const SOLID_COLORS: Array[Color] = [
 	Color(0.95, 0.80, 0.15), Color(0.15, 0.30, 0.85), Color(0.85, 0.15, 0.15),
@@ -1375,6 +1383,7 @@ func _teardown_mp() -> void:
 	_mp_pending_result = {}
 	_mp_pending_action = ""
 	_mp_server_error_seen = false
+	_mp_last_replay_json = ""
 	if _mp_client != null:
 		_mp_client.disconnect_client()
 		_mp_client.queue_free()
@@ -1476,6 +1485,7 @@ func _on_mp_match_started(snapshot: Array) -> void:
 	_mp_animating = false
 	_mp_pending_action = ""
 	_mp_pending_result = {}
+	_mp_last_replay_json = ""
 	_charging = false
 	_charge = 0.0
 	_strike_offset = Vector2.ZERO
@@ -1601,12 +1611,62 @@ func _mp_rules_result(result: Dictionary) -> Dictionary:
 	return result
 
 
+## Simpan replay_json dari payload shot_result server bila
+## berupa string non-kosong. Kunci ditoleransi di top-level
+## amplop maupun di dalam result rules; kunci absen/rusak
+## membiarkan replay terakhir apa adanya.
+func _mp_capture_replay_json(result: Dictionary) -> void:
+	var replay_raw: Variant = result.get("replay_json", null)
+	if replay_raw is String and str(replay_raw) != "":
+		_mp_last_replay_json = str(replay_raw)
+		return
+	var rules_res := _mp_rules_result(result)
+	var nested_raw: Variant = rules_res.get("replay_json", null)
+	if nested_raw is String and str(nested_raw) != "":
+		_mp_last_replay_json = str(nested_raw)
+
+## Tambahkan satu baris ke _message HUD (baris baru bila pesan
+## sebelumnya sudah ada) tanpa menimpa pesan hasil tembakan.
+func _mp_append_message(line: String) -> void:
+	if _message == "":
+		_message = line
+		return
+	_message += "\n" + line
+
+## Tulis replay MP terakhir ke user://replays/last_match.json
+## saat game_over MP. Kegagalan apa pun hanya menjadi satu
+## baris pesan HUD; fungsi ini tidak pernah crash/abort alur.
+func _mp_write_last_replay() -> void:
+	if not _mode_mp:
+		return
+	if _mp_last_replay_json == "":
+		_mp_append_message("Replay pertandingan tidak tersedia dari server; berkas replay tidak ditulis.")
+		return
+	var dir_err := DirAccess.make_dir_recursive_absolute("user://replays")
+	if dir_err != OK:
+		dir_err = DirAccess.make_dir_recursive_absolute(
+			ProjectSettings.globalize_path("user://replays"))
+	if dir_err != OK:
+		_mp_append_message("Replay gagal disimpan: direktori user://replays tidak dapat dibuat (Error=%d)." % dir_err)
+		return
+	var file := FileAccess.open("user://replays/last_match.json", FileAccess.WRITE)
+	if file == null:
+		_mp_append_message("Replay gagal disimpan: berkas user://replays/last_match.json tidak dapat dibuka (Error=%d)." % FileAccess.get_open_error())
+		return
+	if not file.store_string(_mp_last_replay_json):
+		_mp_append_message("Replay gagal disimpan ke user://replays/last_match.json.")
+		file.close()
+		return
+	file.close()
+	_mp_append_message("Replay tersimpan: user://replays/last_match.json")
+
 func _on_mp_shot_resolved(snapshot: Array, result: Dictionary,
 		shooter: int) -> void:
 	if not _mode_mp or _session == null:
 		return
 	_mp_server_error_seen = false
 	_mp_pending_action = ""
+	_mp_capture_replay_json(result)
 	# Titik awal animasi adalah posisi node SAAT INI, ditangkap
 	# sebelum snapshot dimuat ke mirror (snapshot = posisi final).
 	_mp_anim_from.clear()
@@ -1685,6 +1745,7 @@ func _mp_apply_shot_result(result: Dictionary) -> void:
 	# result adalah amplop submit_shot() server; kunci yang dibaca
 	# di bawah (next_player/game_over/ball_in_hand/message) adalah
 	# kunci rules di dalamnya.
+	_mp_capture_replay_json(result)
 	result = _mp_rules_result(result)
 	_strike_offset = Vector2.ZERO
 	if not result.is_empty():
@@ -1698,6 +1759,7 @@ func _mp_apply_shot_result(result: Dictionary) -> void:
 		_mp_waiting = false
 		_mp_my_turn = false
 		_sync_nodes()
+		_mp_write_last_replay()
 	elif bool(result.get("ball_in_hand", false)) and _mp_my_turn:
 		_phase = Phase.BALL_IN_HAND
 		_mp_waiting = false

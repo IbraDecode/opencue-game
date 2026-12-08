@@ -101,6 +101,9 @@ wajib=(
   "tools/run-recorder-tests.sh"
   "tools/run-backend-integration-test.sh"
   "docs/12-DATABASE.md"
+  "backend/internal/friends/handler.go"
+  "backend/internal/store/store.go"
+  "docs/ADR/0003-recorder-dan-endpoint-internal.md"
 )
 
 for f in "${wajib[@]}"; do

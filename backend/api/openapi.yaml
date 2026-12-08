@@ -23,6 +23,8 @@ tags:
   - name: matches
   - name: matchmaking
   - name: rankings
+  - name: friends
+  - name: internal
 paths:
   /healthz:
     get:
@@ -368,6 +370,258 @@ paths:
                 $ref: '#/components/schemas/RankingsResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+  /api/v1/friends/requests:
+    post:
+      tags: [friends]
+      summary: Mengirim permintaan pertemanan
+      description: >-
+        Pemanggil adalah requester. Permintaan ke diri sendiri ditolak 400,
+        addressee tak ada 404, dan pasangan yang sudah memiliki baris
+        pertemanan (termasuk yang sudah declined) ditolak 409.
+      security:
+        - bearerAuth: []
+      operationId: createFriendRequest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateFriendRequestRequest'
+      responses:
+        '201':
+          description: Permintaan pertemanan pending dibuat.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Friendship'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/PlayerNotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    get:
+      tags: [friends]
+      summary: Daftar permintaan pertemanan masuk yang pending
+      security:
+        - bearerAuth: []
+      operationId: listFriendRequests
+      responses:
+        '200':
+          description: Permintaan masuk (addressee = pemanggil) yang masih pending.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FriendRequestsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/friends/requests/{id}/accept:
+    post:
+      tags: [friends]
+      summary: Menerima permintaan pertemanan
+      description: Hanya addressee; transisi pending ke accepted. Selain itu 403/409.
+      security:
+        - bearerAuth: []
+      operationId: acceptFriendRequest
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Permintaan pertemanan accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Friendship'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Hanya penerima permintaan pertemanan yang dapat menanggapi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: forbidden
+                  message: Hanya penerima permintaan pertemanan yang dapat menanggapi permintaan ini.
+        '404':
+          description: Permintaan pertemanan tidak ditemukan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: not_found
+                  message: Permintaan pertemanan tidak ditemukan.
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/friends/requests/{id}/decline:
+    post:
+      tags: [friends]
+      summary: Menolak permintaan pertemanan
+      description: >-
+        Hanya addressee; transisi pending ke declined. Baris declined
+        dipertahankan agar pair_key uniknya memblokir permintaan baru
+        pasangan yang sama dengan 409 (anti-spam).
+      security:
+        - bearerAuth: []
+      operationId: declineFriendRequest
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Permintaan pertemanan declined.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Friendship'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Hanya penerima permintaan pertemanan yang dapat menanggapi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: forbidden
+                  message: Hanya penerima permintaan pertemanan yang dapat menanggapi permintaan ini.
+        '404':
+          description: Permintaan pertemanan tidak ditemukan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: not_found
+                  message: Permintaan pertemanan tidak ditemukan.
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/friends:
+    get:
+      tags: [friends]
+      summary: Daftar teman pemanggil
+      description: Relasi accepted milik pemanggil sebagai profil publik tanpa email.
+      security:
+        - bearerAuth: []
+      operationId: listFriends
+      responses:
+        '200':
+          description: Daftar teman accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FriendsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/friends/{player_id}:
+    delete:
+      tags: [friends]
+      summary: Menghapus teman
+      description: Menghapus relasi accepted antara pemanggil dan player_id; bila tidak ada accepted, 404.
+      security:
+        - bearerAuth: []
+      operationId: deleteFriend
+      parameters:
+        - name: player_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Teman dihapus.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RemovedResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Pertemanan accepted antara kedua pemain tidak ditemukan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: not_found
+                  message: Pertemanan tidak ditemukan.
+  /internal/matches/{id}/result:
+    post:
+      tags: [internal]
+      summary: Hasil resmi dari dedicated server
+      description: >-
+        Di luar /api/v1 dan tanpa Bearer pemain. Header X-Server-Token
+        dibandingkan constant-time dengan env GODOT_SERVER_TOKEN;
+        bila env kosong endpoint nonaktif (503 disabled). Hasil
+        diterapkan langsung (result_source dedicated_server,
+        replay_hash tersimpan) melewati konfirmasi dua pihak.
+      security:
+        - serverToken: []
+      operationId: submitInternalMatchResult
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InternalMatchResultRequest'
+      responses:
+        '200':
+          description: Match selesai dari dedicated server.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Match'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Token server tidak valid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: unauthorized
+                  message: Token server tidak valid.
+        '404':
+          $ref: '#/components/responses/MatchNotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          description: Endpoint internal server tidak aktif (env token kosong).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: disabled
+                  message: Endpoint internal server tidak aktif.
 components:
   securitySchemes:
     bearerAuth:
@@ -376,6 +630,14 @@ components:
       bearerFormat: >-
         Token HS256 buatan sendiri (header.payload.sig, base64url tanpa
         padding, klaim sub/email/exp 7 hari). Diterbitkan register/login.
+    serverToken:
+      type: apiKey
+      in: header
+      name: X-Server-Token
+      description: >-
+        Shared secret tunggal dedicated server Godot dari env
+        GODOT_SERVER_TOKEN, dibandingkan constant-time. Kosong berarti
+        endpoint internal nonaktif (503). Rotasi per-server belum ada.
   parameters:
     PlayerId:
       name: id
@@ -439,7 +701,7 @@ components:
           example: 0
     Match:
       type: object
-      required: [id, mode, player1_id, player2_id, status, winner_id, elo_changes]
+      required: [id, mode, player1_id, player2_id, status, winner_id, result_source, replay_hash, elo_changes]
       properties:
         id:
           type: integer
@@ -466,6 +728,17 @@ components:
           format: int64
           nullable: true
           example: null
+        result_source:
+          type: string
+          enum: [participants, dedicated_server]
+          description: Asal hasil; participants adalah jalur peserta biasa (default), dedicated_server dari server pertandingan.
+          example: participants
+        replay_hash:
+          type: string
+          nullable: true
+          maxLength: 128
+          description: Hash replay dari dedicated server; null bila kosong/belum ada.
+          example: null
         elo_changes:
           type: object
           nullable: true
@@ -475,6 +748,98 @@ components:
           example:
             "1": -16
             "2": 16
+    PublicPlayer:
+      type: object
+      required: [id, username, display_name, rating, wins, losses, draws]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 2
+        username:
+          type: string
+          example: budi_2
+        display_name:
+          type: string
+          example: Budi
+        rating:
+          type: integer
+          example: 1000
+        wins:
+          type: integer
+          example: 0
+        losses:
+          type: integer
+          example: 0
+        draws:
+          type: integer
+          example: 0
+    Friendship:
+      type: object
+      required: [id, requester_id, addressee_id, status]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 3
+        requester_id:
+          type: integer
+          format: int64
+          example: 1
+        addressee_id:
+          type: integer
+          format: int64
+          example: 2
+        status:
+          type: string
+          enum: [pending, accepted, declined]
+          example: pending
+    CreateFriendRequestRequest:
+      type: object
+      required: [addressee_id]
+      properties:
+        addressee_id:
+          type: integer
+          format: int64
+          example: 2
+    FriendRequestsResponse:
+      type: object
+      required: [requests]
+      properties:
+        requests:
+          type: array
+          items:
+            $ref: '#/components/schemas/Friendship'
+    FriendsResponse:
+      type: object
+      required: [friends]
+      properties:
+        friends:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublicPlayer'
+    RemovedResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [removed]
+          example: removed
+    InternalMatchResultRequest:
+      type: object
+      required: [winner_id]
+      properties:
+        winner_id:
+          type: integer
+          format: int64
+          description: ID pemenang (peserta), atau 0 untuk seri.
+          example: 2
+        replay_hash:
+          type: string
+          maxLength: 128
+          description: Hash replay dari dedicated server; disimpan apa adanya.
+          example: abc123replay
     AuthResponse:
       type: object
       required: [token, player]

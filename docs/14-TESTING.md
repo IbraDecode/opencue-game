@@ -105,8 +105,33 @@
   hasil diverifikasi pemimpin tim**. Hasil verifikasi pemimpin tim
   8 Des 2026: `go test ./...` hijau termasuk integrasi PostgreSQL
   sungguhan, probe GDScript selesai (rating A 1016 sesudah
-  konfirmasi dua pihak), harness exit 0. Suite recorder
-  (`tests/core/run_recorder_tests.gd`, 4 lulus) juga terverifikasi.
+  konfirmasi dua pihak; alur friends request→accept→list terbukti di
+  probe yang sama; endpoint internal tanpa token ditolak HTTP 503 di
+  harness), harness exit 0. Suite recorder
+  (`tests/core/run_recorder_tests.gd`) juga terverifikasi; cakupan
+  recorder v2 sprint ini dicatat pada bullet berikutnya.
+- **Recorder format v2, ball-in-hand, dan `physics_config`**
+  (`tests/core/run_recorder_tests.gd`): **ditambahkan sprint ini,
+  hasil diverifikasi pemimpin tim**. Cakupan barunya adalah
+  pencatatan dan pemutaran ulang penempatan bola saat ball-in-hand
+  sebagai langkah `actions`, penyimpanan `physics_config` penuh
+  pada rekaman v2, kemampuan memutar rekaman format v1 yang lama,
+  dan verifikasi `replay()` bahwa putaran ulang mereproduksi
+  `final_state`. Hasil verifikasi pemimpin tim 8 Des 2026 pada kode
+  final: 7 lulus, 0 gagal.
+- **Go tests friends dan endpoint internal backend**: **ditambahkan
+  sprint ini, hasil diverifikasi pemimpin tim**. Cakupannya adalah
+  domain friends fondasi (termasuk semantik status permintaan) dan
+  jalur hasil internal khusus dedicated server, lewat unit/handler
+  tests Go yang ada di suite backend di atas. Dokumen ini tidak
+  mencantumkan angka jumlah pemeriksaan untuk bullet ini.
+- **Probe friends klien GDScript** (`tests/backend/`): **ditambahkan
+  sprint ini, hasil diverifikasi pemimpin tim**. Probe ini
+  menjalankan alur friends fondasi lewat HTTP sungguhan — kirim
+  permintaan, daftar permintaan masuk, terima (accept), lalu daftar
+  teman — sebagai pelengkap Go tests di atas. Dokumen ini tidak
+  mencantumkan angka jumlah pemeriksaan atau nilai hasil untuk
+  bullet ini.
 
 ## Target performa (target engineering — BUKAN hasil terukur)
 
